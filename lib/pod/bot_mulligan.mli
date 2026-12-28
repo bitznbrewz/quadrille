@@ -108,4 +108,23 @@ module For_testing : sig
     -> Card.Oracle_card.t list
     -> Card.Mana_cost.t
     -> int list option * int list option * bool * bool
+
+  (** Return [(prio_hand, mana_colors, has_mana_source)] for [o] with optional
+      [deck_lands] for fetch-land target resolution. *)
+  val card_info_summary
+    :  ?commander_identity:Card.Color.Set.t
+    -> ?deck_lands:Card.Oracle_card.t list
+    -> Card.Oracle_card.t
+    -> int * Card.Color.t list * bool
+
+  (** Evaluate whether [o] enters tapped in the opening mulligan simulator. *)
+  val land_enters_tapped
+    :  controlled_lands:int
+    -> controlled_basic_types:Quadrille_rules.Cr_types.Basic_land_type.t list
+    -> controlled_basic_land_count:int
+    -> num_alive_opponents:int
+    -> turn:int
+    -> ?deck_lands:Card.Oracle_card.t list
+    -> Card.Oracle_card.t
+    -> bool
 end

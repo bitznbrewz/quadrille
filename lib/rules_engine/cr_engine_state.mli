@@ -37,7 +37,7 @@ type internal_action =
 
 type x_action =
   | Cast of Dsl.Cast_plan.t * Card.Color.t list
-  | Activate of activation_plan
+  | Activate of activation_plan * Card.Color.t list
 [@@deriving sexp]
 
 (* CR 113.7a, 608.2h. An ability outlives its source. Record only
@@ -91,6 +91,7 @@ type stack_choice =
 type target_version =
   { stamp : Timestamp.t
   ; controller_at_choice : Seat.t
+  ; public_id_at_choice : Ids.Card_instance_id.t option
   }
 [@@deriving sexp]
 
@@ -214,6 +215,8 @@ type resolution_context =
   { resolving : stack_item
   ; deeds_rev : Event.Resolution_deed.t list
   ; final_summary : string option
+  ; final_legacy_summary : string option [@sexp.option]
+  ; returned_legacy_summary : string option [@sexp.option]
   ; previous : Eval_filter.result option
   }
 [@@deriving sexp]
@@ -462,7 +465,7 @@ module Zone_frame : sig
     | Entry_controller of batch * entrant * Seat.t list
     | Entry_mode of batch * entry * Dsl.Land_etb_condition.t * string
     | Entry_life of batch * entry * string * int
-    | Entry_reveal of batch * entry * card_id list
+    | Entry_reveal of batch * entry * Basic_land_type.t list * card_id list
     | Order_entries of entry_order * Seat.t * entry list
     | Aura_attachment of aura_returns * card_id * card_id list
     | Commander of commanders * card_id * Zone.t * bool
@@ -609,7 +612,13 @@ module Effect_frame : sig
     | Designate_bearer of card_id list
     | Choose_branch of Seat.t list * string * (string * Dsl.Core_effect.t) list
     | Modal of Dsl.Core_effect.t list * int list
-    | Discard of card_id list * card_id list list * (Seat.t * int * card_id list) list
+    | Discard of
+        { filter : Object_filter.t
+        ; requested : int
+        ; candidates : card_id list
+        ; chosen : (Seat.t * int * card_id list) list
+        ; rest : (Seat.t * int * card_id list) list
+        }
     | Tuck of card_id
     | Select_cards of selection collection * card_id list
     | Sacrifice of sacrifice * card_id list
@@ -957,7 +966,9 @@ module Loop : sig
 
   type progress =
     { repetitions : int
-    ; minima : int list
+    ; player_minima : int list
+    ; permanent_minima : (card_id * int list) list
+    ; token_minima : int list
     }
   [@@deriving sexp_of]
 
@@ -985,7 +996,11 @@ type eval_cache_key =
 [@@deriving sexp_of, equal]
 
 type eval_cache_entry =
-  { key : eval_cache_key
+  { active_seat : Seat.t
+  ; creatures_died : int
+  ; levels : int Int.Map.t
+  ; phase_history : Int.Set.t Int.Map.t
+  ; damage_history : Int.Set.t Int.Map.t
   ; map : Evaluated_characteristics.t Ids.Card_instance_id.Map.t
   ; battlefield_ref : Ids.Card_instance_id.t list
   ; active_effects_ref : Cr_layers.Continuous_effect.t list
@@ -1024,11 +1039,21 @@ type t =
   ; mutable phased_static_grants : Int.Set.t Ids.Card_instance_id.Map.t
   ; mutable effect_provenance : (Seat.t * string * Ids.Stack_item_id.t option) Int.Map.t
   ; mutable commanders_pending_cz_sba : Ids.Card_instance_id.t list
+  ; mutable departed_tokens : Ids.Card_instance_id.t list
+  ; mutable public_id_aliases : (Ids.Card_instance_id.t * Timestamp.t) Ids.Card_instance_id.Map.t
+  ; mutable next_public_id : int
+  ; mutable next_foretell_public_id : int
+  ; mutable public_id_allocator :
+      [ `Disjoint_all | `Disjoint_no_foretell | `Shared_card_no_foretell ]
+  ; mutable record_legacy_summaries : [ `Pre_redacted | `Ba0d59a ] option
+  ; mutable legacy_summary_overrides : string Ids.Event_seq.Map.t
+  ; mutable legacy_pre_track_b_rules : bool
   ; mutable extra_turns : Seat.t list
   ; mutable combats_started : int
   ; mutable extra_combats : pending_trigger option list
   ; mutable resume_turn : Seat.t option
   ; mutable turn : int
+  ; mutable turn_id : int
   ; mutable active_seat : Seat.t
   ; mutable priority_seat : Seat.t
   ; mutable phase : Phase.t
@@ -1116,6 +1141,24 @@ val target_versions
 val same_target_object : t -> stack_item -> Action.Target.t -> bool
 val retarget : t -> stack_item -> Action.Target.t option -> stack_item
 val find_obj : t -> Ids.Card_instance_id.t -> Cr_object.t option
+val assign_public_id : t -> Cr_object.t -> unit
+val assign_foretell_public_id : t -> Cr_object.t -> unit
+val refresh_public_id_timestamp : t -> Cr_object.t -> unit
+val retire_public_id : t -> Cr_object.t -> unit
+val projected_id : t -> viewer:Seat.t option -> Ids.Card_instance_id.t -> Ids.Card_instance_id.t
+val projected_target : t -> viewer:Seat.t option -> Action.Target.t -> Action.Target.t
+val resolve_viewer_card_id
+  :  t
+  -> viewer:Seat.t option
+  -> Ids.Card_instance_id.t
+  -> (Ids.Card_instance_id.t, string) Result.t
+val resolve_any_public_id : t -> Ids.Card_instance_id.t -> Ids.Card_instance_id.t
+val format_object_for_viewer
+  :  t
+  -> viewer:Seat.t option
+  -> ?name:string
+  -> Ids.Card_instance_id.t
+  -> string
 val lookup_def : t -> Card.Oracle_card.t -> Dsl.Card_def.t
 val prune_effect_provenance : t -> unit
 val emit : t -> Event.Payload.t -> Ids.Event_seq.t
@@ -1184,5 +1227,7 @@ val choose_order
 
 val defer_if_suspended : t -> step_frame -> bool
 val start_resolution : t -> stack_item -> unit
-val report_resolution : t -> string -> unit
+val report_resolution : ?legacy:string -> t -> string -> unit
+val set_returned_legacy_summary : t -> string option -> unit
+val returned_legacy_summary : t -> string option
 val finish_resolution : t -> string -> unit

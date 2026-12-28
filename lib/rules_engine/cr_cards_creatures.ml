@@ -388,7 +388,7 @@ let defs : Card_def.t list =
         ; trig
             ~label:"Exemplar draw"
             ~once_per_turn:true
-            (Trigger_event.Counter_added (Self, None))
+            (Trigger_event.Counter_added (Self, Some Plus_one))
             (Core (Draw (Controller, Const 1)))
         ]
   ; base_def
@@ -636,7 +636,7 @@ let defs : Card_def.t list =
             (Core
                (Sequence
                   [ Lose_life (Each Affected_player, Const 2)
-                  ; Gain_life (Controller, Previous_count)
+                  ; Gain_life (Controller, Const 2)
                   ]))
         ]
   ; base_def
@@ -1094,7 +1094,7 @@ let defs : Card_def.t list =
             (Core (Draw (Controller, Const 1)))
         ; trig
             ~label:"Council of Four Knight"
-            (Trigger_event.cast ~caster:Any ~nth_this_turn:2 Any)
+            (Trigger_event.cast ~caster:Active_player ~nth_this_turn:2 Any)
             (Core (create_token Token_spec.knight_2_2))
         ]
   ; base_def

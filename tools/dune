@@ -1,3 +1,9 @@
 (executable
  (name gen_land_types)
+ (modules gen_land_types)
  (libraries core quadrille_core))
+
+(executable
+ (name bench_perf)
+ (modules bench_perf)
+ (libraries core core_unix quadrille_protocol quadrille_rules quadrille_pod))

@@ -36,7 +36,7 @@ type internal_action =
 
 type x_action =
   | Cast of Dsl.Cast_plan.t * Card.Color.t list
-  | Activate of activation_plan
+  | Activate of activation_plan * Card.Color.t list
 [@@deriving sexp]
 
 (* CR 113.7a, 608.2h. An ability outlives its source. Record only
@@ -90,6 +90,8 @@ type stack_choice =
 type target_version =
   { stamp : Timestamp.t
   ; controller_at_choice : Seat.t
+  ; public_id_at_choice : Ids.Card_instance_id.t option
+      [@sexp.default None] [@sexp_drop_if Option.is_none]
   }
 [@@deriving sexp]
 
@@ -213,6 +215,8 @@ type resolution_context =
   { resolving : stack_item
   ; deeds_rev : Event.Resolution_deed.t list
   ; final_summary : string option
+  ; final_legacy_summary : string option [@sexp.option]
+  ; returned_legacy_summary : string option [@sexp.option]
   ; previous : Eval_filter.result option
   }
 [@@deriving sexp]
@@ -461,7 +465,7 @@ module Zone_frame = struct
     | Entry_controller of batch * entrant * Seat.t list
     | Entry_mode of batch * entry * Dsl.Land_etb_condition.t * string
     | Entry_life of batch * entry * string * int
-    | Entry_reveal of batch * entry * card_id list
+    | Entry_reveal of batch * entry * Basic_land_type.t list * card_id list
     | Order_entries of entry_order * Seat.t * entry list
     | Aura_attachment of aura_returns * card_id * card_id list
     | Commander of commanders * card_id * Zone.t * bool
@@ -608,7 +612,13 @@ module Effect_frame = struct
     | Designate_bearer of card_id list
     | Choose_branch of Seat.t list * string * (string * Dsl.Core_effect.t) list
     | Modal of Dsl.Core_effect.t list * int list
-    | Discard of card_id list * card_id list list * (Seat.t * int * card_id list) list
+    | Discard of
+        { filter : Object_filter.t
+        ; requested : int
+        ; candidates : card_id list
+        ; chosen : (Seat.t * int * card_id list) list
+        ; rest : (Seat.t * int * card_id list) list
+        }
     | Tuck of card_id
     | Select_cards of selection collection * card_id list
     | Sacrifice of sacrifice * card_id list
@@ -962,7 +972,9 @@ module Loop = struct
 
   type progress =
     { repetitions : int
-    ; minima : int list
+    ; player_minima : int list
+    ; permanent_minima : (card_id * int list) list
+    ; token_minima : int list
     }
   [@@deriving sexp_of]
 
@@ -990,7 +1002,11 @@ type eval_cache_key =
 [@@deriving sexp_of, equal]
 
 type eval_cache_entry =
-  { key : eval_cache_key
+  { active_seat : Seat.t
+  ; creatures_died : int
+  ; levels : int Int.Map.t
+  ; phase_history : Int.Set.t Int.Map.t
+  ; damage_history : Int.Set.t Int.Map.t
   ; map : Evaluated_characteristics.t Ids.Card_instance_id.Map.t
   ; battlefield_ref : Ids.Card_instance_id.t list
   ; active_effects_ref : Cr_layers.Continuous_effect.t list
@@ -1009,8 +1025,27 @@ type eval_cache_entry =
   }
 
 let sexp_of_eval_cache_entry e =
+  let player_filter_state =
+    Array.to_list
+      (Array.mapi e.player_keys ~f:(fun i pk ->
+         let graveyard_cards =
+           Array.to_list (Array.map e.player_gy_objs.(i) ~f:snd)
+         in
+         { pk with graveyard_cards }))
+  in
+  let key : eval_cache_key =
+    { active_seat = e.active_seat
+    ; creatures_died = e.creatures_died
+    ; player_filter_state
+    ; levels = e.levels
+    ; phase_history = e.phase_history
+    ; damage_history = e.damage_history
+    ; effect_states = Array.to_list e.effect_states
+    ; objects = Array.to_list e.obj_keys
+    }
+  in
   [%sexp_of: eval_cache_key * Evaluated_characteristics.t Ids.Card_instance_id.Map.t]
-    (e.key, e.map)
+    (key, e.map)
 ;;
 
 type object_table = Cr_object.t Ids.Card_instance_id.Table.t
@@ -1053,11 +1088,29 @@ type t =
   ; mutable phased_static_grants : Int.Set.t Ids.Card_instance_id.Map.t
   ; mutable effect_provenance : (Seat.t * string * Ids.Stack_item_id.t option) Int.Map.t
   ; mutable commanders_pending_cz_sba : Ids.Card_instance_id.t list
+  ; mutable departed_tokens : Ids.Card_instance_id.t list [@sexp_drop_if List.is_empty]
+  ; mutable public_id_aliases :
+      (Ids.Card_instance_id.t * Timestamp.t) Ids.Card_instance_id.Map.t
+      [@sexp_drop_if Map.is_empty]
+  ; mutable next_public_id : int [@sexp_drop_if fun n -> n = 1_000_000]
+  ; mutable next_foretell_public_id : int [@sexp_drop_if fun n -> n = 2_000_000]
+  ; mutable public_id_allocator :
+      [ `Disjoint_all | `Disjoint_no_foretell | `Shared_card_no_foretell ]
+      [@sexp_drop_if
+        function
+        | `Disjoint_all -> true
+        | `Disjoint_no_foretell | `Shared_card_no_foretell -> false]
+  ; mutable record_legacy_summaries : [ `Pre_redacted | `Ba0d59a ] option
+      [@sexp_drop_if Option.is_none]
+  ; mutable legacy_summary_overrides : string Ids.Event_seq.Map.t
+      [@sexp_drop_if Map.is_empty]
+  ; mutable legacy_pre_track_b_rules : bool [@sexp_drop_if not]
   ; mutable extra_turns : Seat.t list
   ; mutable combats_started : int
   ; mutable extra_combats : pending_trigger option list
   ; mutable resume_turn : Seat.t option
   ; mutable turn : int
+  ; mutable turn_id : int
   ; mutable active_seat : Seat.t
   ; mutable priority_seat : Seat.t
   ; mutable phase : Phase.t
@@ -1201,11 +1254,110 @@ let next_eff_id t =
 let obj_exn t id = Hashtbl.find_exn t.objects id
 let find_obj t id = Hashtbl.find t.objects id
 
+let assign_public_id t (obj : Cr_object.t) =
+  let pid =
+    match t.public_id_allocator with
+    | `Disjoint_all | `Disjoint_no_foretell ->
+      let id = Ids.Card_instance_id.of_int t.next_public_id in
+      t.next_public_id <- t.next_public_id + 1;
+      id
+    | `Shared_card_no_foretell ->
+      let id = t.next_card_id in
+      t.next_card_id <- Ids.Card_instance_id.succ id;
+      id
+  in
+  obj.public_id <- Some pid;
+  t.public_id_aliases <- Map.set t.public_id_aliases ~key:pid ~data:(obj.id, obj.timestamp)
+;;
+
+(* Under legacy replay allocators ([`Disjoint_no_foretell] / [`Shared_card_no_foretell]),
+   Foretell must still receive an opaque public ID so restored legacy sessions never leak
+   physical deck-slot IDs on live Foretells, while leaving [next_public_id] and
+   [next_card_id] untouched so historical Disguise alias numbering stays bit-identical. *)
+let assign_foretell_public_id t (obj : Cr_object.t) =
+  match t.public_id_allocator with
+  | `Disjoint_all -> assign_public_id t obj
+  | `Disjoint_no_foretell | `Shared_card_no_foretell ->
+    let pid = Ids.Card_instance_id.of_int t.next_foretell_public_id in
+    t.next_foretell_public_id <- t.next_foretell_public_id + 1;
+    obj.public_id <- Some pid;
+    t.public_id_aliases
+    <- Map.set t.public_id_aliases ~key:pid ~data:(obj.id, obj.timestamp)
+;;
+
+let refresh_public_id_timestamp t (obj : Cr_object.t) =
+  Option.iter obj.public_id ~f:(fun pid ->
+    t.public_id_aliases <- Map.set t.public_id_aliases ~key:pid ~data:(obj.id, obj.timestamp))
+;;
+
+let retire_public_id t (obj : Cr_object.t) =
+  Option.iter obj.public_id ~f:(fun pid ->
+    t.public_id_aliases <- Map.remove t.public_id_aliases pid;
+    obj.public_id <- None)
+;;
+
+let projected_id t ~viewer id =
+  match find_obj t id with
+  | Some obj -> Cr_object.public_id_for_viewer ~viewer obj
+  | None -> id
+;;
+
+let projected_target t ~viewer (target : Action.Target.t) : Action.Target.t =
+  match target with
+  | Permanent id -> Permanent (projected_id t ~viewer id)
+  | (Player _ | Stack_item _) as other -> other
+;;
+
+let resolve_viewer_card_id t ~viewer id =
+  match Map.find t.public_id_aliases id with
+  | Some (phys_id, ts) ->
+    (match find_obj t phys_id with
+     | Some obj
+       when Timestamp.equal obj.timestamp ts
+            && Option.equal Ids.Card_instance_id.equal obj.public_id (Some id) ->
+       Ok phys_id
+     | _ -> Error "Stale or invalid face-down permanent reference")
+  | None ->
+    (match find_obj t id with
+     | Some obj
+       when Option.is_some obj.public_id
+            && not (Option.exists viewer ~f:(Seat.equal obj.owner)) ->
+       Error "Cannot reference a face-down permanent by its hidden deck identifier"
+     | _ -> Ok id)
+;;
+
+let resolve_any_public_id t id =
+  match Map.find t.public_id_aliases id with
+  | Some (phys_id, _) -> phys_id
+  | None -> id
+;;
+
+let format_object_for_viewer t ~viewer ?name id =
+  let pid = projected_id t ~viewer id in
+  let label =
+    match name with
+    | Some n -> n
+    | None ->
+      (match find_obj t id with
+       | Some obj ->
+         if obj.face_down
+         then
+           if Zone.equal obj.zone Exile
+           then "Face-down card"
+           else "Face-down creature"
+         else Cr_object.name obj
+       | None -> "Permanent")
+  in
+  sprintf "%s (#%d)" label (Ids.Card_instance_id.to_int pid)
+;;
+
 let is_bearer t (obj : Cr_object.t) =
   Option.exists (player t obj.controller).ring_bearer ~f:(fun (id, timestamp) ->
     Ids.Card_instance_id.equal obj.id id && Timestamp.equal obj.timestamp timestamp)
 ;;
-let lookup_def t oracle = Dsl.lookup ~extra_defs:t.extra_defs oracle
+let lookup_def t oracle =
+  Dsl.lookup ~legacy_pre_track_b:t.legacy_pre_track_b_rules ~extra_defs:t.extra_defs oracle
+;;
 
 (* Protocol cards encode a planeswalker as an artifact or enchantment. *)
 let track_source (obj : Cr_object.t) =
@@ -1236,7 +1388,12 @@ let target_versions t target choice =
   List.filter_map (Option.to_list target @ additional_targets choice) ~f:(function
     | Action.Target.Permanent id ->
       let o = obj_exn t id in
-      Some (id, { stamp = o.timestamp; controller_at_choice = o.controller })
+      Some
+        ( id
+        , { stamp = o.timestamp
+          ; controller_at_choice = o.controller
+          ; public_id_at_choice = o.public_id
+          } )
     | Player _ | Stack_item _ -> None)
 ;;
 
@@ -1362,6 +1519,7 @@ let conceal_reordered_cards t ids =
     | Hidden_from_all -> ()
     | Public | Only _ ->
       assert (Zone.equal obj.zone Library);
+      retire_public_id t obj;
       Cr_object.reset_for_zone_change obj ~new_zone:Library ~new_timestamp:(next_ts t))
 ;;
 
@@ -1527,7 +1685,7 @@ let choose_cards ?(suggested = []) ?replacement ?suspend_sbas t seat header ~min
         if List.mem suggested id ~equal:Ids.Card_instance_id.equal
         then Action.Prompt_kind.suggested_prefix else ""
       in
-      sprintf "%s%s (#%d)" prefix (Cr_object.name (obj_exn t id)) (Ids.Card_instance_id.to_int id))
+      prefix ^ format_object_for_viewer t ~viewer:(Some seat) id)
   in
   choose ?replacement ?suspend_sbas t seat header ~min ~max options decision
 ;;
@@ -1569,14 +1727,36 @@ let defer_if_suspended t frame =
 let start_resolution t resolving =
   assert (Option.is_none t.resolving_stack_context);
   t.resolving_stack_context
-  <- Some { resolving; deeds_rev = []; final_summary = None
-          ; previous = (match resolving.kind with Activated { paid; _ } -> paid | _ -> None) }
+  <- Some
+       { resolving
+       ; deeds_rev = []
+       ; final_summary = None
+       ; final_legacy_summary = None
+       ; returned_legacy_summary = None
+       ; previous = (match resolving.kind with Activated { paid; _ } -> paid | _ -> None)
+       }
 ;;
 
-let report_resolution t text =
+let report_resolution ?legacy t text =
+  let final_legacy_summary =
+    if Option.is_some t.record_legacy_summaries then legacy else None
+  in
   t.resolving_stack_context
   <- Option.map t.resolving_stack_context ~f:(fun ctx ->
-       { ctx with final_summary = Some text })
+       { ctx with final_summary = Some text; final_legacy_summary })
+;;
+
+let set_returned_legacy_summary t legacy =
+  let returned_legacy_summary =
+    if Option.is_some t.record_legacy_summaries then legacy else None
+  in
+  t.resolving_stack_context
+  <- Option.map t.resolving_stack_context ~f:(fun ctx ->
+       { ctx with returned_legacy_summary })
+;;
+
+let returned_legacy_summary t =
+  Option.bind t.resolving_stack_context ~f:(fun ctx -> ctx.returned_legacy_summary)
 ;;
 
 let finish_resolution t summary =
@@ -1584,14 +1764,24 @@ let finish_resolution t summary =
     let context = Option.value_exn t.resolving_stack_context in
     t.resolving_stack_context <- None;
     let item = context.resolving in
-    ignore
-      (emit t
-         (Stack_resolved
-            { stack_id = item.origin_stack_id
-            ; card_name = item.card_name
-            ; controller = item.controller
-            ; effect_summary = Option.value context.final_summary ~default:summary
-            ; deeds = List.rev context.deeds_rev
-            })
-       : Ids.Event_seq.t))
+    let live_summary, legacy_summary_opt =
+      match context.final_summary with
+      | Some s -> s, context.final_legacy_summary
+      | None -> summary, context.returned_legacy_summary
+    in
+    let seq =
+      emit t
+        (Stack_resolved
+           { stack_id = item.origin_stack_id
+           ; card_name = item.card_name
+           ; controller = item.controller
+           ; effect_summary = live_summary
+           ; deeds = List.rev context.deeds_rev
+           })
+    in
+    if Option.is_some t.record_legacy_summaries
+    then
+      Option.iter legacy_summary_opt ~f:(fun legacy_summary ->
+        t.legacy_summary_overrides
+        <- Map.set t.legacy_summary_overrides ~key:seq ~data:legacy_summary))
 ;;

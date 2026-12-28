@@ -20,6 +20,10 @@ let remote_slot_to_seat_agent ~agent_name (slot : remote_seat_slot) : Seat_agent
   in
   let decide ~decision_id ~tier ~view ~prompt ~retry_error =
     let t0 = Time_ns.now () in
+    (* A new request strictly supersedes any earlier timed-out decision or speech for
+       this seat, so drop all stale pending Ivars immediately. *)
+    Hashtbl.clear slot.pending_decisions;
+    Hashtbl.clear slot.pending_speeches;
     let ivar = Ivar.create () in
     Hashtbl.set slot.pending_decisions ~key:decision_id ~data:ivar;
     send (Decision_request { decision_id; tier; view; prompt; retry_error });
@@ -39,6 +43,8 @@ let remote_slot_to_seat_agent ~agent_name (slot : remote_seat_slot) : Seat_agent
     action, meta
   in
   let speak ~window_id ~trigger ~view ~max_chars =
+    Hashtbl.clear slot.pending_decisions;
+    Hashtbl.clear slot.pending_speeches;
     let ivar = Ivar.create () in
     Hashtbl.set slot.pending_speeches ~key:window_id ~data:ivar;
     send (Talk_request { window_id; trigger; view; max_chars });
@@ -49,6 +55,8 @@ let remote_slot_to_seat_agent ~agent_name (slot : remote_seat_slot) : Seat_agent
     send (Deal_status_changed { deal; culprit; reason })
   in
   let on_game_over ~game_id ~outcome =
+    Hashtbl.clear slot.pending_decisions;
+    Hashtbl.clear slot.pending_speeches;
     send (Game_over { game_id; outcome });
     Pipe.close slot.writer;
     return ()
@@ -381,6 +389,8 @@ let run_async_rpc_seat_client ~host ~port ?preferred_seat ~(agent : Seat_agent.t
       | Ok (Ok (pipe, _metadata)) ->
         let assigned_seat = ref None in
         let final_outcome = ref None in
+        let match_ended = ref false in
+        let latest_request_seq = ref 0 in
         let%bind () =
           Pipe.iter pipe ~f:(fun msg ->
             match msg with
@@ -388,29 +398,51 @@ let run_async_rpc_seat_client ~host ~port ?preferred_seat ~(agent : Seat_agent.t
               assigned_seat := Some seat;
               agent.on_seat_assigned ~game_id ~seat ~deck_name ~deck_primer
             | Decision_request { decision_id; tier; view; prompt; retry_error } ->
-              let%bind action, _meta =
-                agent.decide ~decision_id ~tier ~view ~prompt ~retry_error
-              in
-              let seat = Option.value !assigned_seat ~default:view.for_seat in
-              let%map _ =
-                Rpc.Rpc.dispatch
-                  Rpc_protocol.submit_action_rpc
-                  conn
-                  (seat, decision_id, action)
-              in
-              ()
+              (* Do not block the pipe reader on a slow or timed-out agent decision so
+                 subsequent requests and [Game_over] remain deliverable. Fence stale and
+                 post-match completions with a single monotonic sequence across both
+                 decisions and speeches. *)
+              incr latest_request_seq;
+              let my_seq = !latest_request_seq in
+              don't_wait_for
+                (let%bind action, _meta =
+                   agent.decide ~decision_id ~tier ~view ~prompt ~retry_error
+                 in
+                 if !match_ended
+                    || Rpc.Connection.is_closed conn
+                    || !latest_request_seq <> my_seq
+                 then return ()
+                 else (
+                   let seat = Option.value !assigned_seat ~default:view.for_seat in
+                   let%map _ =
+                     Rpc.Rpc.dispatch
+                       Rpc_protocol.submit_action_rpc
+                       conn
+                       (seat, decision_id, action)
+                   in
+                   ()));
+              return ()
             | Talk_request { window_id; trigger; view; max_chars } ->
-              let%bind { submission; intent } =
-                agent.speak ~window_id ~trigger ~view ~max_chars
-              in
-              let seat = Option.value !assigned_seat ~default:view.for_seat in
-              let%map _ =
-                Rpc.Rpc.dispatch
-                  Rpc_protocol.submit_speech_rpc
-                  conn
-                  (seat, window_id, submission, intent)
-              in
-              ()
+              incr latest_request_seq;
+              let my_seq = !latest_request_seq in
+              don't_wait_for
+                (let%bind { submission; intent } =
+                   agent.speak ~window_id ~trigger ~view ~max_chars
+                 in
+                 if !match_ended
+                    || Rpc.Connection.is_closed conn
+                    || !latest_request_seq <> my_seq
+                 then return ()
+                 else (
+                   let seat = Option.value !assigned_seat ~default:view.for_seat in
+                   let%map _ =
+                     Rpc.Rpc.dispatch
+                       Rpc_protocol.submit_speech_rpc
+                       conn
+                       (seat, window_id, submission, intent)
+                   in
+                   ()));
+              return ()
             | Deal_agreed { deal } ->
               agent.on_deal_agreed ~deal;
               return ()
@@ -418,9 +450,11 @@ let run_async_rpc_seat_client ~host ~port ?preferred_seat ~(agent : Seat_agent.t
               agent.on_deal_status_changed ~deal ~culprit ~reason;
               return ()
             | Game_over { game_id; outcome } ->
+              match_ended := true;
               final_outcome := Some outcome;
               agent.on_game_over ~game_id ~outcome)
         in
+        match_ended := true;
         (match !final_outcome with
          | Some outcome -> return (Ok outcome)
          | None -> return (Error "Server closed stream before Game_over"))

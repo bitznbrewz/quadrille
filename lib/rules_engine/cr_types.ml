@@ -1090,6 +1090,7 @@ module Cr_object = struct
     ; mutable summoning_sick : bool
     ; mutable phased_out : bool
     ; mutable face_down : bool
+    ; mutable public_id : Ids.Card_instance_id.t option [@sexp.option]
     ; mutable prepared : bool
     ; mutable prepared_from : Printed_characteristics.t option [@sexp.option]
     ; mutable counters : int Counter_kind.Map.t
@@ -1142,6 +1143,13 @@ module Cr_object = struct
   end
 
   let base_controller t = Option.value t.control_origin ~default:t.controller
+
+  let public_id_for_viewer ~viewer t =
+    match t.public_id with
+    | Some pid when not (Option.exists viewer ~f:(Seat.equal t.owner)) -> pid
+    | _ -> t.id
+  ;;
+
   let counter_count t kind = Map.find t.counters kind |> Option.value ~default:0
 
   let add_counters t kind n =
@@ -1174,6 +1182,7 @@ module Cr_object = struct
     t.summoning_sick <- false;
     t.phased_out <- false;
     t.face_down <- false;
+    t.public_id <- None;
     t.prepared <- false;
     t.prepared_from <- None;
     t.counters <- Counter_kind.Map.empty;

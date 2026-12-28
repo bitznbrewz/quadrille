@@ -1542,12 +1542,1595 @@ let%test_unit "Rules_session restore preserves negotiated bot deals with identic
       |> Rules_session.Persisted_state.t_of_yojson
     in
     Rules_session.close session;
-    let%map restored =
+    let%bind restored =
       Rules_session.restore ~room_code ~persisted ~on_update ~on_bots_changed ()
       >>| Result.ok_or_failwith
     in
     List.iter live_ledgers ~f:(fun (idx, live_opt) ->
       let restored_opt = Rules_session.For_testing.bot_social_ledger restored idx in
       [%test_eq: P_talk.Social_ledger.t option] live_opt restored_opt);
-    Rules_session.close restored)
+    (* #24: Every seated bot (including witnesses) receives public deals in both live
+       play and restore replay! *)
+    let all_deals_of (l : P_talk.Social_ledger.t) =
+      List.map (l.active_deals @ l.past_deals) ~f:(fun d ->
+        d.proposer, d.counterparty, d.created_seq)
+      |> List.sort ~compare:[%compare: P_seat.t * P_seat.t * int]
+    in
+    let ref_deals =
+      List.hd_exn live_ledgers |> snd |> Option.value_exn |> all_deals_of
+    in
+    List.iter live_ledgers ~f:(fun (_, l_opt) ->
+      [%test_eq: (P_seat.t * P_seat.t * int) list]
+        ref_deals
+        (all_deals_of (Option.value_exn l_opt)));
+    (* #24: Witness betrayal (-0.15 trust) and 7th-deal eviction across all 4 seated bots. *)
+    let%bind fresh =
+      Rules_session.create
+        ~room_code:"deal-witness-evict"
+        ~seed:9
+        ~max_turns:4
+        ~seats
+        ~bot_think_delay:Time_ns.Span.zero
+        ~on_update
+        ~on_bots_changed
+        ()
+      >>| Result.ok_or_failwith
+    in
+    let mk_deal i ~proposer ~counterparty : P_talk.Deal_entry.t =
+      { proposer
+      ; counterparty
+      ; kind = P_talk.Deal_kind.Truce
+      ; summary = sprintf "Truce #%d" i
+      ; turn_made = 1
+      ; expires_turn = 10
+      ; status = P_talk.Deal_status.Active
+      ; created_seq = i
+      }
+    in
+    let d1 = mk_deal 1 ~proposer:P_seat.Seat_1 ~counterparty:P_seat.Seat_2 in
+    Rules_session.For_testing.record_public_deal fresh d1;
+    (* Witness Seat 0 must hold the Seat_1 <-> Seat_2 deal and apply -0.15 trust penalty
+       when Seat_2 attacks Seat_1. *)
+    let witness_before =
+      Rules_session.For_testing.bot_social_ledger fresh 0 |> Option.value_exn
+    in
+    [%test_eq: int] 1 (List.length witness_before.active_deals);
+    let trust_before =
+      P_talk.Social_ledger.trust_of witness_before P_seat.Seat_2
+    in
+    let betrayal_deed =
+      P_talk.Public_deed.Combat_damage
+        { seq = 2; attacker = P_seat.Seat_2; victim = P_seat.Seat_1; amount = 3 }
+    in
+    let witness_after, verdicts =
+      P_talk.Social_ledger.reconcile_with_deeds
+        witness_before
+        ~self:P_seat.Seat_0
+        ~current_turn:2
+        ~max_seq:2
+        ~deeds:[ betrayal_deed ]
+    in
+    [%test_eq: int] 1 (List.length verdicts);
+    let trust_after =
+      P_talk.Social_ledger.trust_of witness_after P_seat.Seat_2
+    in
+    assert Float.(abs ((trust_before -. trust_after) -. 0.15) < 1e-6);
+    (* Recording an Attack_seat deal and evicting it with 6 more distinct deals applies
+       the -0.08 Expired reputation penalty identically to the session ledger (P2 #2). *)
+    let attack_deal =
+      { (mk_deal 10 ~proposer:P_seat.Seat_0 ~counterparty:P_seat.Seat_1) with
+        kind = P_talk.Deal_kind.Attack_seat { target = P_seat.Seat_2 }
+      }
+    in
+    Rules_session.For_testing.record_public_deal fresh attack_deal;
+    let extra_deals =
+      [ 11, P_seat.Seat_0, P_seat.Seat_1, P_talk.Deal_kind.Truce
+      ; 12, P_seat.Seat_0, P_seat.Seat_2, P_talk.Deal_kind.Truce
+      ; 13, P_seat.Seat_0, P_seat.Seat_3, P_talk.Deal_kind.Truce
+      ; 14, P_seat.Seat_1, P_seat.Seat_3, P_talk.Deal_kind.Truce
+      ; 15, P_seat.Seat_2, P_seat.Seat_3, P_talk.Deal_kind.Truce
+      ; 16, P_seat.Seat_0, P_seat.Seat_1, P_talk.Deal_kind.Spare_board
+      ]
+    in
+    List.iter extra_deals ~f:(fun (i, proposer, counterparty, kind) ->
+      Rules_session.For_testing.record_public_deal
+        fresh
+        { (mk_deal i ~proposer ~counterparty) with kind });
+    let seat0_ledger =
+      Rules_session.For_testing.bot_social_ledger fresh 0 |> Option.value_exn
+    in
+    assert Float.(abs (P_talk.Social_ledger.trust_of seat0_ledger P_seat.Seat_1 -. 0.42) < 1e-6);
+    for seat_idx = 0 to 3 do
+      let l =
+        Rules_session.For_testing.bot_social_ledger fresh seat_idx |> Option.value_exn
+      in
+      [%test_eq: int] 6 (List.length l.active_deals);
+      assert (not (List.is_empty l.past_deals))
+    done;
+    Rules_session.close fresh;
+    Rules_session.close restored;
+    return ())
+;;
+
+let%test_unit "Shared public_rules_snapshot matches independent projections across \
+               all seats and spectator (#22)"
+  =
+  Async.Thread_safe.block_on_async_exn (fun () ->
+    let open Async in
+    let prepared_of_deck (deck : Quadrille_rules.Deck.t) : Rules_deck.prepared_deck =
+      { deck
+      ; card_art = String.Map.empty
+      ; commander_name = deck.commander.name
+      ; deck_name = deck.name
+      }
+    in
+    let bot_spec : Rules_session.Bot_spec.t =
+      { persona = Protocol.Bot_persona.Politician
+      ; engine = Protocol.Bot_engine.Heuristic
+      ; sparky_config = Bot_seat.Sparky_config.default ()
+      }
+    in
+    let seats =
+      List.map Quadrille_rules.Sample_decks.default_pod ~f:(fun (s, deck) ->
+        let idx = P_seat.to_int s in
+        { Rules_session.Seat_setup.seat = idx
+        ; deck = prepared_of_deck deck
+        ; name = sprintf "Seat_%d" idx
+        ; bot = if idx = 0 then None else Some bot_spec
+        })
+    in
+    let on_update ~new_logs:_ = ()
+    and on_bots_changed () = () in
+    let%bind session =
+      Rules_session.create
+        ~room_code:"shared-public-snapshot"
+        ~seed:79000
+        ~max_turns:4
+        ~seats
+        ~bot_think_delay:Time_ns.Span.zero
+        ~on_update
+        ~on_bots_changed
+        ()
+      >>| Result.ok_or_failwith
+    in
+    let viewers =
+      [ Viewer.Seat 0; Viewer.Seat 1; Viewer.Seat 2; Viewer.Seat 3; Viewer.Spectator ]
+    in
+    let assert_matches () =
+      let snap = Rules_session.public_rules_snapshot session in
+      List.iter viewers ~f:(fun viewer ->
+        let direct =
+          Rules_session.project_rules_state ~viewer ~seats_readiness:[] session
+        in
+        let shared =
+          Rules_session.project_rules_state
+            ~viewer
+            ~seats_readiness:[]
+            ~public_snapshot:snap
+            session
+        in
+        [%test_eq: Protocol.Rules_state_view.t] direct shared)
+    in
+    assert_matches ();
+    let%bind () = Rules_session.advance_until_human_or_done session in
+    assert_matches ();
+    (* Cross-session snapshot reuse must raise invalid_arg. *)
+    let%bind other_session =
+      Rules_session.create
+        ~room_code:"other-public-snapshot"
+        ~seed:79001
+        ~max_turns:4
+        ~seats:(List.take seats 2)
+        ~bot_think_delay:Time_ns.Span.zero
+        ~on_update
+        ~on_bots_changed
+        ()
+      >>| Result.ok_or_failwith
+    in
+    let other_snap = Rules_session.public_rules_snapshot other_session in
+    assert (
+      Exn.does_raise (fun () ->
+        ignore
+          (Rules_session.project_rules_state
+             ~viewer:(Viewer.Seat 0)
+             ~seats_readiness:[]
+             ~public_snapshot:other_snap
+             session
+           : Protocol.Rules_state_view.t)));
+    Rules_session.close other_session;
+    Rules_session.close session;
+    return ())
+;;
+
+let%test_unit "VTT Disguise hides physical IDs in public logs (P1 #2), matches stack \
+               arrows per viewer (P2 #7), and flags Turn_face_up as special action (Nit \
+               #4)"
+  =
+  Async.Thread_safe.block_on_async_exn (fun () ->
+    let open Async in
+    let playgroup =
+      Quadrille_rules.Deck.load_pod_json "../../data/playgroup_pod.json"
+      |> Result.ok_or_failwith
+    in
+    let find_card name =
+      List.concat_map playgroup ~f:(fun (_, (d : Quadrille_rules.Deck.t)) ->
+        d.commander :: d.mainboard)
+      |> List.find_exn ~f:(fun c -> String.equal c.name name)
+    in
+    let commander0 = (List.nth_exn playgroup 0 |> snd).commander in
+    let falcon = find_card "Coveted Falcon" in
+    let island = find_card "Island" in
+    let sol_ring = find_card "Sol Ring" in
+    let plains = find_card "Plains" in
+    let swords = find_card "Swords to Plowshares" in
+    let mk_prepared ~name ~commander mainboard : Rules_deck.prepared_deck =
+      { deck =
+          { name
+          ; commander
+          ; partner = None
+          ; mainboard
+          ; attractions = []
+          ; wishboard = []
+          ; primer = ""
+          }
+      ; card_art = String.Map.empty
+      ; commander_name = commander.name
+      ; deck_name = name
+      }
+    in
+    let deck0 =
+      mk_prepared
+        ~name:"DisguiseSeat"
+        ~commander:commander0
+        (List.init 35 ~f:(fun _ -> island)
+         @ List.init 32 ~f:(fun _ -> sol_ring)
+         @ List.init 32 ~f:(fun _ -> falcon))
+    in
+    let deck1 =
+      mk_prepared
+        ~name:"RemovalSeat"
+        ~commander:commander0
+        (List.init 55 ~f:(fun _ -> plains) @ List.init 44 ~f:(fun _ -> swords))
+    in
+    let seats =
+      [ { Rules_session.Seat_setup.seat = 0; deck = deck0; name = "Seat_0"; bot = None }
+      ; { Rules_session.Seat_setup.seat = 1; deck = deck1; name = "Seat_1"; bot = None }
+      ]
+    in
+    let on_update ~new_logs:_ = ()
+    and on_bots_changed () = () in
+    let%bind session =
+      Rules_session.create
+        ~room_code:"vtt-disguise-review2"
+        ~seed:11
+        ~max_turns:6
+        ~seats
+        ~bot_think_delay:Time_ns.Span.zero
+        ~on_update
+        ~on_bots_changed
+        ()
+      >>| Result.ok_or_failwith
+    in
+    let%bind () = Rules_session.advance_until_human_or_done session in
+    let state_of seat =
+      Rules_session.project_rules_state ~viewer:(Viewer.Seat seat) ~seats_readiness:[] session
+    in
+    let submit seat action =
+      let st = state_of seat in
+      let decision_id = Option.value_exn st.decision_id in
+      Rules_session.apply_human_action session ~seat ~decision_id action
+      |> Result.ok_or_failwith;
+      Rules_session.advance_until_human_or_done session
+    in
+    (* Both humans keep opening hands. *)
+    let%bind () = submit 0 (Choose_option_indices { indices = [ 0 ] }) in
+    let%bind () = submit 1 (Choose_option_indices { indices = [ 0 ] }) in
+    let find_choice (choices : Protocol.Rules_legal_choice.t list) ~f =
+      List.find_map choices ~f:(fun c -> Option.some_if (f c.kind) c.index)
+    in
+    let find_cast_substr choices sub =
+      find_choice choices ~f:(function
+        | Protocol.Rules_legal_choice.Cast_spell { card_name; _ } ->
+          String.is_substring card_name ~substring:sub
+        | _ -> false)
+    in
+    let find_land choices name =
+      find_choice choices ~f:(function
+        | Protocol.Rules_legal_choice.Play_land { card_name; _ } ->
+          String.equal card_name name
+        | _ -> false)
+    in
+    let checked_turn_up_preview = ref false in
+    let checked_stack_arrows = ref false in
+    let checked_attack_log = ref false in
+    let rec loop steps =
+      if steps > 120 || (!checked_turn_up_preview && !checked_stack_arrows && !checked_attack_log)
+      then return ()
+      else (
+        let st0 = state_of 0 in
+        let st1 = state_of 1 in
+        let acting_seat, st =
+          if Option.is_some st0.pending_prompt then 0, st0 else 1, st1
+        in
+        match st.pending_prompt with
+        | None -> return ()
+        | Some (Priority { choices }) ->
+          if acting_seat = 0
+          then (
+            (* Check Nit #4: Payment_preview for Turn_face_up sets is_special_action=true *)
+            (match find_cast_substr choices "Turn face up" with
+             | Some idx when not !checked_turn_up_preview ->
+               let decision_id = Option.value_exn st.decision_id in
+               let preview =
+                 Rules_session.preview_payment
+                   session
+                   ~seat:0
+                   ~decision_id
+                   { index = idx; leave_open = [] }
+                 |> Result.ok_or_failwith
+               in
+               assert preview.is_special_action;
+               assert (not preview.is_activation);
+               checked_turn_up_preview := true
+             | _ -> ());
+            let action =
+              match find_land choices "Island" with
+              | Some idx -> Protocol.Rules_action.Choose_legal_index { index = idx }
+              | None ->
+                (match find_cast_substr choices "Sol Ring" with
+                 | Some idx -> Choose_legal_index { index = idx }
+                 | None ->
+                   (match find_cast_substr choices "Disguise" with
+                    | Some idx -> Choose_legal_index { index = idx }
+                    | None -> Pass { standing_yield = None }))
+            in
+            let%bind () = submit 0 action in
+            loop (steps + 1))
+          else (
+            Rules_session.set_hold_priority session ~seat:1 true |> Result.ok_or_failwith;
+            let action =
+              match find_land choices "Plains" with
+              | Some idx -> Protocol.Rules_action.Choose_legal_index { index = idx }
+              | None ->
+                (match
+                   find_choice choices ~f:(function
+                     | Cast_spell { card_name; target = Some (Permanent tid); _ } ->
+                       String.is_substring card_name ~substring:"Swords to Plowshares"
+                       && tid >= 1_000_000
+                     | _ -> false)
+                 with
+                 | Some idx when !checked_attack_log && not !checked_stack_arrows ->
+                   Choose_legal_index { index = idx }
+                 | _ -> Pass { standing_yield = None })
+            in
+            let%bind () = submit 1 action in
+            (* Right after Swords is put on the stack targeting face-down Falcon, verify
+               owner vs opponent/spectator stack arrow target IDs match battlefield IDs! *)
+            let cat0 = View.Card_catalog.create () in
+            let v0, _ =
+              Rules_session.project_view_interned ~catalog:cat0 ~viewer:(Viewer.Seat 0) session
+            in
+            if !checked_attack_log
+               && (not !checked_stack_arrows)
+               && List.exists v0.stack ~f:(fun s ->
+                 String.is_substring s.label ~substring:"Swords to Plowshares")
+            then (
+              let cat1 = View.Card_catalog.create () in
+              let v1, _ =
+                Rules_session.project_view_interned ~catalog:cat1 ~viewer:(Viewer.Seat 1) session
+              in
+              let cat_s = View.Card_catalog.create () in
+              let vs, _ =
+                Rules_session.project_view_interned ~catalog:cat_s ~viewer:Viewer.Spectator session
+              in
+              let bf_fd (v : View.t) =
+                List.find_exn
+                  (List.hd_exn v.players).battlefield
+                  ~f:(fun o -> o.face_down)
+              in
+              let f0 = bf_fd v0 in
+              let f1 = bf_fd v1 in
+              let fs = bf_fd vs in
+              assert (f0.id < 1_000_000);
+              assert (f1.id >= 1_000_000);
+              [%test_eq: int] f1.id fs.id;
+              let swords_target (v : View.t) =
+                let item =
+                  List.find_exn v.stack ~f:(fun s ->
+                    String.is_substring s.label ~substring:"Swords to Plowshares")
+                in
+                match item.targets with
+                | [ Types.Target.Object id ] -> id
+                | other ->
+                  raise_s
+                    [%message "Expected single Object target" (other : Types.Target.t list)]
+              in
+              [%test_eq: int] f0.id (swords_target v0);
+              [%test_eq: int] f1.id (swords_target v1);
+              [%test_eq: int] fs.id (swords_target vs);
+              checked_stack_arrows := true);
+            loop (steps + 1))
+        | Some (Declare_attackers { eligible_attackers; _ }) ->
+          let%bind () =
+            submit
+              acting_seat
+              (Declare_attackers
+                 { assignments =
+                     List.map eligible_attackers ~f:(fun attacker ->
+                       { Protocol.Rules_attack_assignment.attacker; defender = 1 })
+                 })
+          in
+          if not (List.is_empty eligible_attackers)
+          then (
+            let logs = Rules_session.full_log_for_viewer session Viewer.Spectator in
+            let log_texts = List.map logs ~f:(fun l -> l.text) in
+            assert (
+              List.exists log_texts ~f:(fun txt ->
+                String.is_substring txt ~substring:"Face-down creature (#100000"));
+            assert (
+              not
+                (List.exists log_texts ~f:(fun txt ->
+                   String.is_substring txt ~substring:"permanent #")));
+            checked_attack_log := true);
+          loop (steps + 1)
+        | Some (Declare_blockers _) ->
+          let%bind () = submit acting_seat (Declare_blockers { assignments = [] }) in
+          loop (steps + 1)
+        | Some (Choose_options _) ->
+          let%bind () = submit acting_seat (Choose_option_indices { indices = [ 0 ] }) in
+          loop (steps + 1)
+        | Some (Opening_hand _) ->
+          let%bind () = submit acting_seat (Choose_option_indices { indices = [ 0 ] }) in
+          loop (steps + 1))
+    in
+    let%bind () = loop 0 in
+    assert !checked_turn_up_preview;
+    assert !checked_attack_log;
+    assert !checked_stack_arrows;
+    (* Review #4 P1 #3: Persisted_state round-trip preserves face_down_id_encoding across
+       repeated restore -> export -> restore cycles! *)
+    let exported = Rules_session.export_persisted_state session in
+    [%test_eq: Quadrille_pod.Replay_journal.Face_down_id_encoding.t option]
+      (Some Quadrille_pod.Replay_journal.Face_down_id_encoding.Disjoint_public_ids_v2)
+      exported.face_down_id_encoding;
+    let%bind restored1 =
+      Rules_session.restore
+        ~room_code:"vtt-disguise-review2"
+        ~bot_think_delay:Time_ns.Span.zero
+        ~persisted:exported
+        ~on_update
+        ~on_bots_changed
+        ()
+      >>| Result.ok_or_failwith
+    in
+    let exported2 = Rules_session.export_persisted_state restored1 in
+    [%test_eq: Quadrille_pod.Replay_journal.Face_down_id_encoding.t option]
+      exported.face_down_id_encoding
+      exported2.face_down_id_encoding;
+    let%bind restored2 =
+      Rules_session.restore
+        ~room_code:"vtt-disguise-review2"
+        ~bot_think_delay:Time_ns.Span.zero
+        ~persisted:exported2
+        ~on_update
+        ~on_bots_changed
+        ()
+      >>| Result.ok_or_failwith
+    in
+    (* Also verify unversioned [face_down_id_encoding = None] restores, records the
+       resolved encoding on re-export, and survives a second restore! *)
+    let unversioned = { exported with face_down_id_encoding = None } in
+    let%bind restored_unv1 =
+      Rules_session.restore
+        ~room_code:"vtt-disguise-review2"
+        ~bot_think_delay:Time_ns.Span.zero
+        ~persisted:unversioned
+        ~on_update
+        ~on_bots_changed
+        ()
+      >>| Result.ok_or_failwith
+    in
+    let exported_unv2 = Rules_session.export_persisted_state restored_unv1 in
+    assert (Option.is_some exported_unv2.face_down_id_encoding);
+    let%bind restored_unv2 =
+      Rules_session.restore
+        ~room_code:"vtt-disguise-review2"
+        ~bot_think_delay:Time_ns.Span.zero
+        ~persisted:exported_unv2
+        ~on_update
+        ~on_bots_changed
+        ()
+      >>| Result.ok_or_failwith
+    in
+    (* Review #5 Test Nit #2 + Review #6 P1 #2/#3: Verify exported replay journal from
+       restored session, AND verify a continued legacy session (restoring a historical
+       unversioned pre-redacted save, checking spectator log redaction, continuing live
+       play, re-exporting, 2nd restore, and journal verify)! *)
+    let exported_journal = Rules_session.export_replay_journal restored_unv2 in
+    assert (Result.is_ok (Rules_session.verify_replay_journal ~check_invariants:true exported_journal));
+    (* Continue live play on restored_unv2 (pass once), re-export, 2nd restore, and
+       verify journal! *)
+    let st_cont0 =
+      Rules_session.project_rules_state ~viewer:(Viewer.Seat 0) ~seats_readiness:[] restored_unv2
+    in
+    let st_cont1 =
+      Rules_session.project_rules_state ~viewer:(Viewer.Seat 1) ~seats_readiness:[] restored_unv2
+    in
+    let cont_seat, cont_st =
+      if Option.is_some st_cont0.pending_prompt then 0, st_cont0 else 1, st_cont1
+    in
+    let%bind () =
+      match cont_st.decision_id with
+      | None -> return ()
+      | Some did ->
+        Rules_session.apply_human_action
+          restored_unv2
+          ~seat:cont_seat
+          ~decision_id:did
+          (Pass { standing_yield = None })
+        |> Result.ok_or_failwith;
+        Rules_session.advance_until_human_or_done restored_unv2
+    in
+    let exported_cont = Rules_session.export_persisted_state restored_unv2 in
+    let%map restored_cont =
+      Rules_session.restore
+        ~room_code:"vtt-disguise-review2"
+        ~bot_think_delay:Time_ns.Span.zero
+        ~persisted:exported_cont
+        ~on_update
+        ~on_bots_changed
+        ()
+      >>| Result.ok_or_failwith
+    in
+    let cont_journal = Rules_session.export_replay_journal restored_cont in
+    assert (Result.is_ok (Rules_session.verify_replay_journal ~check_invariants:true cont_journal));
+    let spec_logs = Rules_session.full_log_for_viewer restored_cont Viewer.Spectator in
+    assert (
+      not
+        (List.exists spec_logs ~f:(fun l ->
+           String.is_substring l.text ~substring:"Coveted Falcon")));
+    Rules_session.close restored_cont;
+    Rules_session.close restored_unv2;
+    Rules_session.close restored_unv1;
+    Rules_session.close restored2;
+    Rules_session.close restored1;
+    Rules_session.close session)
+;;
+
+let%test_unit "Review #12 P1 #1: restored pre-Track-B Kambal VTT save persists rules \
+               boundary, re-exports cleanly, switches live play to current Track B \
+               rules, and survives continued save/restore/verify"
+  =
+  Async.Thread_safe.block_on_async_exn (fun () ->
+    let open Async in
+    let island =
+      { Quadrille_protocol.Card.Oracle_card.name = "Island"
+      ; mana_cost = Quadrille_protocol.Card.Mana_cost.zero
+      ; types = [ Land ]
+      ; is_legendary = false
+      ; color_identity = [ U ]
+      ; oracle_text = "{T}: Add {U}."
+      ; power = None
+      ; toughness = None
+      ; keywords = []
+      ; effect_spec = Basic_or_dual_land [ U ]
+      }
+    in
+    let cmd_tower =
+      { Quadrille_protocol.Card.Oracle_card.name = "Command Tower"
+      ; mana_cost = Quadrille_protocol.Card.Mana_cost.zero
+      ; types = [ Land ]
+      ; is_legendary = false
+      ; color_identity = []
+      ; oracle_text = "{T}: Add one mana of any color in your commander's color identity."
+      ; power = None
+      ; toughness = None
+      ; keywords = []
+      ; effect_spec = Basic_or_dual_land [ W; B ]
+      }
+    in
+    let opt_card =
+      { Quadrille_protocol.Card.Oracle_card.name = "Opt"
+      ; mana_cost = Quadrille_protocol.Card.Mana_cost.make [ U ]
+      ; types = [ Instant ]
+      ; is_legendary = false
+      ; color_identity = [ U ]
+      ; oracle_text = "Scry 1. Draw a card."
+      ; power = None
+      ; toughness = None
+      ; keywords = []
+      ; effect_spec = External
+      }
+    in
+    let kambal_card =
+      { Quadrille_protocol.Card.Oracle_card.name = "Kambal, Consul of Allocation"
+      ; mana_cost = Quadrille_protocol.Card.Mana_cost.make ~generic:1 [ W; B ]
+      ; types = [ Creature ]
+      ; is_legendary = true
+      ; color_identity = [ W; B ]
+      ; oracle_text =
+          "Whenever an opponent casts a noncreature spell, that player loses 2 life and \
+           you gain 2 life."
+      ; power = Some 2
+      ; toughness = Some 3
+      ; keywords = []
+      ; effect_spec = External
+      }
+    in
+    let zedruu_cmd =
+      { Quadrille_protocol.Card.Oracle_card.name = "Zedruu the Greathearted"
+      ; mana_cost = Quadrille_protocol.Card.Mana_cost.make ~generic:1 [ U; R; W ]
+      ; types = [ Creature ]
+      ; is_legendary = true
+      ; color_identity = [ U; R; W ]
+      ; oracle_text = ""
+      ; power = Some 2
+      ; toughness = Some 4
+      ; keywords = []
+      ; effect_spec = Vanilla_creature
+      }
+    in
+    let d0 : Quadrille_rules.Deck.t =
+      { name = "OptCaster"
+      ; commander = zedruu_cmd
+      ; partner = None
+      ; mainboard =
+          List.init 50 ~f:(fun _ -> island) @ List.init 49 ~f:(fun _ -> opt_card)
+      ; attractions = []
+      ; wishboard = []
+      ; primer = ""
+      }
+    in
+    let d1 : Quadrille_rules.Deck.t =
+      { name = "KambalPlayer"
+      ; commander = kambal_card
+      ; partner = None
+      ; mainboard = List.init 99 ~f:(fun _ -> cmd_tower)
+      ; attractions = []
+      ; wishboard = []
+      ; primer = ""
+      }
+    in
+    let decks = [ Quadrille_protocol.Seat.Seat_0, d0; Seat_1, d1 ] in
+    let legacy_game_id =
+      Quadrille_protocol.Ids.Game_id.of_int
+        (Int.abs (String.hash "vtt-legacy-kambal-r12") lxor 79155)
+    in
+    let leg_eng =
+      Quadrille_rules.Cr_engine.create
+        ~game_id:legacy_game_id
+        ~seed:79155
+        ~max_turns:10
+        ~enable_talk:true
+        ~opening_mulligans:true
+        ~decks
+        ()
+      |> Result.ok_or_failwith
+    in
+    Quadrille_rules.Cr_engine.Inspect.set_legacy_pre_track_b_rules leg_eng true;
+    let leg_rec =
+      Quadrille_pod.Replay_journal.Recorder.create
+        ~game_id:legacy_game_id
+        ~seed:79155
+        ~max_turns:10
+        ~enable_talk:true
+        ~opening_mulligans:true
+        ~decks
+        ()
+    in
+    let saw_legacy_drain = ref false in
+    let rec drive_legacy steps =
+      if steps >= 800 || !saw_legacy_drain
+      then ()
+      else (
+        match Quadrille_rules.Cr_engine.advance leg_eng with
+        | Finished _ -> ()
+        | Needs_talk { trigger; seats_to_ask } ->
+          Quadrille_pod.Replay_journal.Recorder.record_advance_talk leg_rec ~trigger;
+          List.iter seats_to_ask ~f:(fun seat ->
+            Quadrille_rules.Cr_engine.record_speech
+              leg_eng
+              seat
+              trigger
+              Quadrille_protocol.Table_talk.Submission.Silent;
+            Quadrille_pod.Replay_journal.Recorder.record_talk
+              leg_rec
+              ~seat
+              ~trigger
+              ~submission:Quadrille_protocol.Table_talk.Submission.Silent
+              ());
+          drive_legacy (steps + 1)
+        | Needs_decision { seat; prompt; _ } ->
+          let action =
+            match prompt with
+            | Priority legal_choices ->
+              let find_idx pred =
+                List.find_mapi legal_choices ~f:(fun i c -> Option.some_if (pred c) i)
+              in
+              let kambal_on_board =
+                List.exists (Quadrille_rules.Cr_engine.Inspect.battlefield leg_eng) ~f:(fun o ->
+                  Quadrille_protocol.Seat.equal o.controller Seat_1
+                  && String.is_substring
+                       (Quadrille_rules.Cr_types.Cr_object.physical_name o)
+                       ~substring:"Kambal")
+              in
+              (match
+                 find_idx (function
+                   | Quadrille_protocol.Action.Legal_choice.Play_land _ -> true
+                   | _ -> false)
+               with
+               | Some i ->
+                 Quadrille_protocol.Action.Choose_legal_index
+                   { index = i; mana_constraint = None }
+               | None ->
+                 (match
+                    find_idx (function
+                      | Cast_spell { card_name; _ } ->
+                        String.is_substring card_name ~substring:"Kambal"
+                        || (kambal_on_board
+                            && String.is_substring card_name ~substring:"Opt")
+                      | _ -> false)
+                  with
+                  | Some i -> Choose_legal_index { index = i; mana_constraint = None }
+                  | None -> Pass { standing_yield = None }))
+            | _ -> Quadrille_rules.Cr_engine.fallback_action leg_eng prompt
+          in
+          let ok = Result.is_ok (Quadrille_rules.Cr_engine.apply_action leg_eng seat action) in
+          Quadrille_pod.Replay_journal.Recorder.record_action
+            leg_rec
+            ~seat
+            ~action
+            ~expected_ok:ok;
+          assert ok;
+          if List.exists (Quadrille_rules.Cr_engine.events leg_eng) ~f:(fun (ev : Quadrille_protocol.Event.t) ->
+               match ev.payload with
+               | Stack_resolved { effect_summary; _ } ->
+                 String.is_prefix effect_summary ~prefix:"Drained Seat_"
+               | _ -> false)
+          then saw_legacy_drain := true;
+          drive_legacy (steps + 1))
+    in
+    drive_legacy 0;
+    assert !saw_legacy_drain;
+    let legacy_steps = Quadrille_pod.Replay_journal.Recorder.steps leg_rec in
+    let legacy_trace =
+      Quadrille_pod.Replay_journal.engine_event_trace
+        (Quadrille_rules.Cr_engine.events leg_eng)
+    in
+    let mk_seat_wire seat name (deck : Quadrille_rules.Deck.t) =
+      { Rules_session.Persisted_state.Seat_wire.seat
+      ; name
+      ; deck =
+          { deck
+          ; card_art = []
+          ; commander_name = deck.commander.name
+          ; deck_name = deck.name
+          }
+      ; bot = None
+      }
+    in
+    let persisted_legacy : Rules_session.Persisted_state.t =
+      { seed = 79155
+      ; max_turns = 10
+      ; initial_version = 1
+      ; current_version = None
+      ; initial_log_id = 1
+      ; seats = [ mk_seat_wire 0 "Seat_0" d0; mk_seat_wire 1 "Seat_1" d1 ]
+      ; extra_defs = []
+      ; steps = legacy_steps
+      ; chat_messages = []
+      ; expected_outcome = None
+      ; round_mulligans = true
+      ; face_down_id_encoding = None
+      ; legacy_pre_track_b_until_step = None
+      ; snapshot_step_count = Some (List.length legacy_steps)
+      ; snapshot_step_digest =
+          Some (Quadrille_pod.Replay_journal.compute_step_digest legacy_steps)
+      ; snapshot_engine_event_count = Some (List.length legacy_trace)
+      ; snapshot_event_digest =
+          Some (Quadrille_pod.Replay_journal.snapshot_digest ~legacy_counters:false legacy_trace)
+      }
+    in
+    let on_update ~new_logs:_ = ()
+    and on_bots_changed () = () in
+    (* 1. Initial restore of genuine unversioned pre-Track-B Kambal save succeeds. *)
+    let%bind session1 =
+      Rules_session.restore
+        ~room_code:"vtt-legacy-kambal-r12"
+        ~bot_think_delay:Time_ns.Span.zero
+        ~persisted:persisted_legacy
+        ~on_update
+        ~on_bots_changed
+        ()
+      >>| Result.ok_or_failwith
+    in
+    (* 2. Exported Persisted_state stamps the rules boundary independently, journal
+       verifies, AND second restore succeeds! *)
+    let exp1 = Rules_session.export_persisted_state session1 in
+    [%test_eq: int option] (Some (List.length legacy_steps)) exp1.legacy_pre_track_b_until_step;
+    let j1 = Rules_session.export_replay_journal session1 in
+    assert (Result.is_ok (Rules_session.verify_replay_journal ~check_invariants:true j1));
+    let%bind session2 =
+      Rules_session.restore
+        ~room_code:"vtt-legacy-kambal-r12"
+        ~bot_think_delay:Time_ns.Span.zero
+        ~persisted:exp1
+        ~on_update
+        ~on_bots_changed
+        ()
+      >>| Result.ok_or_failwith
+    in
+    (* 3. Continue live play on restored session2 until another Opt triggers Kambal ->
+       verify live play uses current Track B wording ("Kambal drain 2"), then re-save,
+       re-restore, and verify the mixed historical+current journal! *)
+    let%bind () = Rules_session.advance_until_human_or_done session2 in
+    let state_of s seat =
+      Rules_session.project_rules_state ~viewer:(Viewer.Seat seat) ~seats_readiness:[] s
+    in
+    let saw_current_kambal = ref false in
+    let rec continue_live steps =
+      if steps >= 120 || !saw_current_kambal
+      then return ()
+      else (
+        let st0 = state_of session2 0 in
+        let st1 = state_of session2 1 in
+        let acting_opt =
+          if Option.is_some st0.pending_prompt
+          then Some (0, st0)
+          else if Option.is_some st1.pending_prompt
+          then Some (1, st1)
+          else None
+        in
+        match acting_opt with
+        | None -> return ()
+        | Some (seat, st) ->
+          let did = Option.value_exn st.decision_id in
+          let action =
+            match st.pending_prompt with
+            | Some (Priority { choices }) ->
+              let opt_choice =
+                List.find_map choices ~f:(fun c ->
+                  match c.kind with
+                  | Protocol.Rules_legal_choice.Cast_spell { card_name; _ }
+                    when String.is_substring card_name ~substring:"Opt" -> Some c.index
+                  | _ -> None)
+              in
+              (match opt_choice with
+               | Some idx -> Protocol.Rules_action.Choose_legal_index { index = idx }
+               | None -> Pass { standing_yield = None })
+            | Some (Choose_options _) -> Choose_option_indices { indices = [ 0 ] }
+            | _ -> Pass { standing_yield = None }
+          in
+          Rules_session.apply_human_action session2 ~seat ~decision_id:did action
+          |> Result.ok_or_failwith;
+          let%bind () = Rules_session.advance_until_human_or_done session2 in
+          let j_now = Rules_session.export_replay_journal session2 in
+          if List.exists j_now.events ~f:(fun (ev : Quadrille_protocol.Event.t) ->
+               match ev.payload with
+               | Stack_resolved { effect_summary; _ } ->
+                 String.equal effect_summary "Kambal drain 2"
+               | _ -> false)
+          then saw_current_kambal := true;
+          continue_live (steps + 1))
+    in
+    let%bind () = continue_live 0 in
+    assert !saw_current_kambal;
+    let exp_cont = Rules_session.export_persisted_state session2 in
+    let j_cont = Rules_session.export_replay_journal session2 in
+    assert (Result.is_ok (Rules_session.verify_replay_journal ~check_invariants:true j_cont));
+    (* Review #13 P2 #2: Out-of-bounds legacy_pre_track_b_until_step cutoffs are rejected
+       by BOTH Rules_session.restore and Replay_journal.verify. *)
+    assert (
+      Result.is_error
+        (Rules_session.verify_replay_journal
+           ~check_invariants:true
+           { j_cont with legacy_pre_track_b_until_step = Some (List.length j_cont.steps + 5) }));
+    assert (
+      Result.is_error
+        (Rules_session.verify_replay_journal
+           ~check_invariants:true
+           { j_cont with legacy_pre_track_b_until_step = Some (-1) }));
+    let%bind bad_future_res =
+      Rules_session.restore
+        ~room_code:"vtt-legacy-kambal-r12"
+        ~bot_think_delay:Time_ns.Span.zero
+        ~persisted:
+          { exp_cont with
+            legacy_pre_track_b_until_step = Some (List.length exp_cont.steps + 10)
+          }
+        ~on_update
+        ~on_bots_changed
+        ()
+    in
+    assert (Result.is_error bad_future_res);
+    (* Review #13 P1 #1: Unversioned historical snapshot with a historical WAL tail
+       (snapshot_step_count < total steps, Kambal in WAL tail) still restores ALL
+       historical steps under pre-Track-B wording ("Drained Seat_0 for 2") and stamps
+       legacy_pre_track_b_until_step = Some (List.length legacy_steps). *)
+    let wal_tail_persisted =
+      let snap_prefix_len = Int.max 0 (List.length legacy_steps - 5) in
+      let snap_prefix = List.take legacy_steps snap_prefix_len in
+      { persisted_legacy with
+        snapshot_step_count = Some snap_prefix_len
+      ; snapshot_step_digest =
+          Some (Quadrille_pod.Replay_journal.compute_step_digest snap_prefix)
+      ; snapshot_engine_event_count = None
+      ; snapshot_event_digest = None
+      }
+    in
+    let%bind session_wal =
+      Rules_session.restore
+        ~room_code:"vtt-legacy-kambal-r12"
+        ~bot_think_delay:Time_ns.Span.zero
+        ~persisted:wal_tail_persisted
+        ~on_update
+        ~on_bots_changed
+        ()
+      >>| Result.ok_or_failwith
+    in
+    let exp_wal = Rules_session.export_persisted_state session_wal in
+    [%test_eq: int option]
+      (Some (List.length legacy_steps))
+      exp_wal.legacy_pre_track_b_until_step;
+    let j_wal = Rules_session.export_replay_journal session_wal in
+    assert (
+      List.exists j_wal.events ~f:(fun (ev : Quadrille_protocol.Event.t) ->
+        match ev.payload with
+        | Stack_resolved { effect_summary; _ } ->
+          String.is_prefix effect_summary ~prefix:"Drained Seat_"
+        | _ -> false));
+    assert (Result.is_ok (Rules_session.verify_replay_journal ~check_invariants:true j_wal));
+    (* Review #14 P2 #6: Unversioned (face_down_id_encoding = None) journals validate
+       legacy_pre_track_b_until_step BEFORE fallback and NEVER override an explicit
+       cutoff (e.g. Some 0 on a pre-Track-B Kambal journal must fail instead of falling
+       back to total_steps; Some (-1) or Some 1 on a 0-step unversioned journal must be
+       rejected). *)
+    let unversioned_kambal_j =
+      { j1 with face_down_id_encoding = None; public_face_down_ids = false }
+    in
+    assert (
+      Result.is_error
+        (Rules_session.verify_replay_journal
+           ~check_invariants:true
+           { unversioned_kambal_j with legacy_pre_track_b_until_step = Some 0 }));
+    assert (
+      Result.is_error
+        (Rules_session.verify_replay_journal
+           ~check_invariants:true
+           { unversioned_kambal_j with
+             steps = []
+           ; legacy_pre_track_b_until_step = Some (-1)
+           }));
+    assert (
+      Result.is_error
+        (Rules_session.verify_replay_journal
+           ~check_invariants:true
+           { unversioned_kambal_j with
+             steps = []
+           ; legacy_pre_track_b_until_step = Some 1
+           }));
+    let%map session3 =
+      Rules_session.restore
+        ~room_code:"vtt-legacy-kambal-r12"
+        ~bot_think_delay:Time_ns.Span.zero
+        ~persisted:exp_cont
+        ~on_update
+        ~on_bots_changed
+        ()
+      >>| Result.ok_or_failwith
+    in
+    Rules_session.close session_wal;
+    Rules_session.close session3;
+    Rules_session.close session2;
+    Rules_session.close session1)
+;;
+
+let%test_unit "Review #15 P1 #1: migrated legacy session advanced at exact cutoff step \
+               (Sink into Stupor + Opt auto-pass) verifies and restores cleanly before \
+               next human action"
+  =
+  Async.Thread_safe.block_on_async_exn (fun () ->
+    let open Async in
+    let island =
+      { Quadrille_protocol.Card.Oracle_card.name = "Island"
+      ; mana_cost = Quadrille_protocol.Card.Mana_cost.zero
+      ; types = [ Land ]
+      ; is_legendary = false
+      ; color_identity = [ U ]
+      ; oracle_text = "{T}: Add {U}."
+      ; power = None
+      ; toughness = None
+      ; keywords = []
+      ; effect_spec = Basic_or_dual_land [ U ]
+      }
+    in
+    let opt_card =
+      { Quadrille_protocol.Card.Oracle_card.name = "Opt"
+      ; mana_cost = Quadrille_protocol.Card.Mana_cost.make [ U ]
+      ; types = [ Instant ]
+      ; is_legendary = false
+      ; color_identity = [ U ]
+      ; oracle_text = "Scry 1. Draw a card."
+      ; power = None
+      ; toughness = None
+      ; keywords = []
+      ; effect_spec = External
+      }
+    in
+    let sink_card =
+      { Quadrille_protocol.Card.Oracle_card.name = "Sink into Stupor"
+      ; mana_cost = Quadrille_protocol.Card.Mana_cost.make ~generic:1 [ U; U ]
+      ; types = [ Instant ]
+      ; is_legendary = false
+      ; color_identity = [ U ]
+      ; oracle_text =
+          "Return target spell or nonland permanent an opponent controls to its owner's \
+           hand."
+      ; power = None
+      ; toughness = None
+      ; keywords = []
+      ; effect_spec = External
+      }
+    in
+    let zedruu_cmd =
+      { Quadrille_protocol.Card.Oracle_card.name = "Zedruu the Greathearted"
+      ; mana_cost = Quadrille_protocol.Card.Mana_cost.make ~generic:1 [ U; R; W ]
+      ; types = [ Creature ]
+      ; is_legendary = true
+      ; color_identity = [ U; R; W ]
+      ; oracle_text = ""
+      ; power = Some 2
+      ; toughness = Some 4
+      ; keywords = []
+      ; effect_spec = Vanilla_creature
+      }
+    in
+    let d0 : Quadrille_rules.Deck.t =
+      { name = "SinkOpt"
+      ; commander = zedruu_cmd
+      ; partner = None
+      ; mainboard =
+          List.init 60 ~f:(fun _ -> island)
+          @ List.init 20 ~f:(fun _ -> opt_card)
+          @ List.init 19 ~f:(fun _ -> sink_card)
+      ; attractions = []
+      ; wishboard = []
+      ; primer = ""
+      }
+    in
+    let d1 : Quadrille_rules.Deck.t =
+      { name = "Islands"
+      ; commander = zedruu_cmd
+      ; partner = None
+      ; mainboard = List.init 99 ~f:(fun _ -> island)
+      ; attractions = []
+      ; wishboard = []
+      ; primer = ""
+      }
+    in
+    let decks = [ Quadrille_protocol.Seat.Seat_0, d0; Seat_1, d1 ] in
+    let game_id =
+      Quadrille_protocol.Ids.Game_id.of_int
+        (Int.abs (String.hash "vtt-legacy-cutoff-r15") lxor 1701)
+    in
+    let leg_eng =
+      Quadrille_rules.Cr_engine.create
+        ~game_id
+        ~seed:1701
+        ~max_turns:12
+        ~enable_talk:true
+        ~opening_mulligans:true
+        ~decks
+        ()
+      |> Result.ok_or_failwith
+    in
+    Quadrille_rules.Cr_engine.Inspect.set_legacy_pre_track_b_rules leg_eng true;
+    let leg_rec =
+      Quadrille_pod.Replay_journal.Recorder.create
+        ~game_id
+        ~seed:1701
+        ~max_turns:12
+        ~enable_talk:true
+        ~opening_mulligans:true
+        ~decks
+        ()
+    in
+    let reached_sink_only_prompt = ref false in
+    let rec drive steps =
+      if steps >= 600 || !reached_sink_only_prompt
+      then ()
+      else (
+        match Quadrille_rules.Cr_engine.advance leg_eng with
+        | Finished _ -> ()
+        | Needs_talk { trigger; seats_to_ask } ->
+          Quadrille_pod.Replay_journal.Recorder.record_advance_talk leg_rec ~trigger;
+          List.iter seats_to_ask ~f:(fun seat ->
+            Quadrille_rules.Cr_engine.record_speech
+              leg_eng
+              seat
+              trigger
+              Quadrille_protocol.Table_talk.Submission.Silent;
+            Quadrille_pod.Replay_journal.Recorder.record_talk
+              leg_rec
+              ~seat
+              ~trigger
+              ~submission:Quadrille_protocol.Table_talk.Submission.Silent
+              ());
+          drive (steps + 1)
+        | Needs_decision { seat; prompt; _ } ->
+          let is_sink_only =
+            match prompt with
+            | Priority choices when Quadrille_protocol.Seat.equal seat Seat_0 ->
+              let non_pass =
+                List.filter choices ~f:(function
+                  | Quadrille_protocol.Action.Legal_choice.Pass -> false
+                  | _ -> true)
+              in
+              (not (List.is_empty non_pass))
+              && List.for_all non_pass ~f:(function
+                | Cast_spell { card_name; _ } ->
+                  String.is_substring card_name ~substring:"Sink into Stupor"
+                | _ -> false)
+            | _ -> false
+          in
+          if is_sink_only
+          then reached_sink_only_prompt := true
+          else (
+            let action =
+              match prompt with
+              | Priority choices ->
+                let find_idx pred =
+                  List.find_mapi choices ~f:(fun i c -> Option.some_if (pred c) i)
+                in
+                (match
+                   find_idx (function
+                     | Play_land _ -> true
+                     | _ -> false)
+                 with
+                 | Some i ->
+                   Quadrille_protocol.Action.Choose_legal_index
+                     { index = i; mana_constraint = None }
+                 | None ->
+                   let lands =
+                     List.count (Quadrille_rules.Cr_engine.Inspect.battlefield leg_eng) ~f:(fun o ->
+                       Quadrille_protocol.Seat.equal o.controller Seat_0)
+                   in
+                   let has_sink =
+                     List.exists (Quadrille_rules.Cr_engine.Inspect.hand leg_eng Seat_0) ~f:(fun o ->
+                       String.equal
+                         (Quadrille_rules.Cr_types.Cr_object.physical_name o)
+                         "Sink into Stupor")
+                   in
+                   if Quadrille_protocol.Seat.equal seat Seat_0 && lands >= 4 && has_sink
+                   then (
+                     match
+                       find_idx (function
+                         | Cast_spell { card_name; _ } ->
+                           String.is_substring card_name ~substring:"Opt"
+                         | _ -> false)
+                     with
+                     | Some i -> Choose_legal_index { index = i; mana_constraint = None }
+                     | None -> Pass { standing_yield = None })
+                   else Pass { standing_yield = None })
+              | _ -> Quadrille_rules.Cr_engine.fallback_action leg_eng prompt
+            in
+            let ok = Result.is_ok (Quadrille_rules.Cr_engine.apply_action leg_eng seat action) in
+            Quadrille_pod.Replay_journal.Recorder.record_action
+              leg_rec
+              ~seat
+              ~action
+              ~expected_ok:ok;
+            assert ok;
+            drive (steps + 1)))
+    in
+    drive 0;
+    assert !reached_sink_only_prompt;
+    let legacy_steps = Quadrille_pod.Replay_journal.Recorder.steps leg_rec in
+    let legacy_trace =
+      Quadrille_pod.Replay_journal.engine_event_trace
+        (Quadrille_rules.Cr_engine.events leg_eng)
+    in
+    let mk_seat_wire seat name (deck : Quadrille_rules.Deck.t) =
+      { Rules_session.Persisted_state.Seat_wire.seat
+      ; name
+      ; deck =
+          { deck
+          ; card_art = []
+          ; commander_name = deck.commander.name
+          ; deck_name = deck.name
+          }
+      ; bot = None
+      }
+    in
+    let persisted_legacy : Rules_session.Persisted_state.t =
+      { seed = 1701
+      ; max_turns = 12
+      ; initial_version = 1
+      ; current_version = None
+      ; initial_log_id = 1
+      ; seats = [ mk_seat_wire 0 "Seat_0" d0; mk_seat_wire 1 "Seat_1" d1 ]
+      ; extra_defs = []
+      ; steps = legacy_steps
+      ; chat_messages = []
+      ; expected_outcome = None
+      ; round_mulligans = true
+      ; face_down_id_encoding = None
+      ; legacy_pre_track_b_until_step = None
+      ; snapshot_step_count = Some (List.length legacy_steps)
+      ; snapshot_step_digest =
+          Some (Quadrille_pod.Replay_journal.compute_step_digest legacy_steps)
+      ; snapshot_engine_event_count = Some (List.length legacy_trace)
+      ; snapshot_event_digest =
+          Some
+            (Quadrille_pod.Replay_journal.snapshot_digest
+               ~legacy_counters:false
+               legacy_trace)
+      }
+    in
+    let on_update ~new_logs:_ = ()
+    and on_bots_changed () = () in
+    let%bind session1 =
+      Rules_session.restore
+        ~room_code:"vtt-legacy-cutoff-r15"
+        ~bot_think_delay:Time_ns.Span.zero
+        ~persisted:persisted_legacy
+        ~on_update
+        ~on_bots_changed
+        ()
+      >>| Result.ok_or_failwith
+    in
+    (* Immediately after restore (before live advance): journal verifies at legacy count. *)
+    let j_before = Rules_session.export_replay_journal session1 in
+    assert (
+      Result.is_ok (Rules_session.verify_replay_journal ~check_invariants:true j_before));
+    (* Advance live under current rules WITHOUT submitting any new action: Sink into
+       Stupor self-target is gone, so Seat_0 auto-passes into Opt's Scry prompt! *)
+    let%bind () = Rules_session.advance_until_human_or_done session1 in
+    let st_after =
+      Rules_session.project_rules_state
+        ~viewer:(Viewer.Seat 0)
+        ~seats_readiness:[]
+        session1
+    in
+    (match st_after.pending_prompt with
+     | Some (Choose_options _) -> ()
+     | _ -> failwith "Expected Opt Scry prompt after live cutoff advance");
+    let j_after = Rules_session.export_replay_journal session1 in
+    assert (j_after.engine_event_count > j_before.engine_event_count);
+    assert (
+      Result.is_ok (Rules_session.verify_replay_journal ~check_invariants:true j_after));
+    let exp_after = Rules_session.export_persisted_state session1 in
+    let%map session2 =
+      Rules_session.restore
+        ~room_code:"vtt-legacy-cutoff-r15"
+        ~bot_think_delay:Time_ns.Span.zero
+        ~persisted:exp_after
+        ~on_update
+        ~on_bots_changed
+        ()
+      >>| Result.ok_or_failwith
+    in
+    Rules_session.close session2;
+    Rules_session.close session1)
+;;
+
+let%test_unit "Review #16 P1 #1: migrated legacy room rejects post-cutoff physical \
+               combat IDs consistently across live play, journal verification, and \
+               second restore"
+  =
+  Async.Thread_safe.block_on_async_exn (fun () ->
+    let open Async in
+    let island =
+      { Quadrille_protocol.Card.Oracle_card.name = "Island"
+      ; mana_cost = Quadrille_protocol.Card.Mana_cost.zero
+      ; types = [ Land ]
+      ; is_legendary = false
+      ; color_identity = [ U ]
+      ; oracle_text = "{T}: Add {U}."
+      ; power = None
+      ; toughness = None
+      ; keywords = []
+      ; effect_spec = Basic_or_dual_land [ U ]
+      }
+    in
+    let falcon =
+      { Quadrille_protocol.Card.Oracle_card.name = "Coveted Falcon"
+      ; mana_cost = Quadrille_protocol.Card.Mana_cost.make ~generic:1 [ U; U ]
+      ; types = [ Artifact; Creature ]
+      ; is_legendary = false
+      ; color_identity = [ U ]
+      ; oracle_text = "Flying\nDisguise {1}{U}"
+      ; power = Some 1
+      ; toughness = Some 4
+      ; keywords = [ Flying ]
+      ; effect_spec = External
+      }
+    in
+    let zedruu_cmd =
+      { Quadrille_protocol.Card.Oracle_card.name = "Zedruu the Greathearted"
+      ; mana_cost = Quadrille_protocol.Card.Mana_cost.make ~generic:1 [ U; R; W ]
+      ; types = [ Creature ]
+      ; is_legendary = true
+      ; color_identity = [ U; R; W ]
+      ; oracle_text = ""
+      ; power = Some 2
+      ; toughness = Some 4
+      ; keywords = []
+      ; effect_spec = Vanilla_creature
+      }
+    in
+    let d0 : Quadrille_rules.Deck.t =
+      { name = "FalconAttacker"
+      ; commander = zedruu_cmd
+      ; partner = None
+      ; mainboard =
+          List.init 60 ~f:(fun _ -> island) @ List.init 39 ~f:(fun _ -> falcon)
+      ; attractions = []
+      ; wishboard = []
+      ; primer = ""
+      }
+    in
+    let memnite =
+      { Quadrille_protocol.Card.Oracle_card.name = "Memnite"
+      ; mana_cost = Quadrille_protocol.Card.Mana_cost.zero
+      ; types = [ Artifact; Creature ]
+      ; is_legendary = false
+      ; color_identity = []
+      ; oracle_text = ""
+      ; power = Some 1
+      ; toughness = Some 1
+      ; keywords = []
+      ; effect_spec = Vanilla_creature
+      }
+    in
+    let d1 : Quadrille_rules.Deck.t =
+      { name = "Defender"
+      ; commander = zedruu_cmd
+      ; partner = None
+      ; mainboard =
+          List.init 60 ~f:(fun _ -> island) @ List.init 39 ~f:(fun _ -> memnite)
+      ; attractions = []
+      ; wishboard = []
+      ; primer = ""
+      }
+    in
+    let decks = [ Quadrille_protocol.Seat.Seat_0, d0; Seat_1, d1 ] in
+    let game_id =
+      Quadrille_protocol.Ids.Game_id.of_int
+        (Int.abs (String.hash "vtt-legacy-combat-r16") lxor 1701)
+    in
+    let leg_eng =
+      Quadrille_rules.Cr_engine.create
+        ~game_id
+        ~seed:1701
+        ~max_turns:12
+        ~enable_talk:true
+        ~opening_mulligans:true
+        ~decks
+        ()
+      |> Result.ok_or_failwith
+    in
+    Quadrille_rules.Cr_engine.Inspect.set_legacy_pre_track_b_rules leg_eng true;
+    let leg_rec =
+      Quadrille_pod.Replay_journal.Recorder.create
+        ~game_id
+        ~seed:1701
+        ~max_turns:12
+        ~enable_talk:true
+        ~opening_mulligans:true
+        ~decks
+        ()
+    in
+    (* Record just the 2 opening hand keeps under legacy rules (cutoff = 2). *)
+    let rec keep_opening kept =
+      if kept >= 2
+      then ()
+      else (
+        match Quadrille_rules.Cr_engine.advance leg_eng with
+        | Needs_decision { seat; prompt; _ } ->
+          let action = Quadrille_rules.Cr_engine.fallback_action leg_eng prompt in
+          let ok = Result.is_ok (Quadrille_rules.Cr_engine.apply_action leg_eng seat action) in
+          Quadrille_pod.Replay_journal.Recorder.record_action
+            leg_rec
+            ~seat
+            ~action
+            ~expected_ok:ok;
+          assert ok;
+          keep_opening (kept + 1)
+        | _ -> failwith "Expected opening keep decision")
+    in
+    keep_opening 0;
+    let legacy_steps = Quadrille_pod.Replay_journal.Recorder.steps leg_rec in
+    let legacy_trace =
+      Quadrille_pod.Replay_journal.engine_event_trace
+        (Quadrille_rules.Cr_engine.events leg_eng)
+    in
+    let mk_seat_wire seat name (deck : Quadrille_rules.Deck.t) =
+      { Rules_session.Persisted_state.Seat_wire.seat
+      ; name
+      ; deck =
+          { deck
+          ; card_art = []
+          ; commander_name = deck.commander.name
+          ; deck_name = deck.name
+          }
+      ; bot = None
+      }
+    in
+    let persisted_legacy : Rules_session.Persisted_state.t =
+      { seed = 1701
+      ; max_turns = 12
+      ; initial_version = 1
+      ; current_version = None
+      ; initial_log_id = 1
+      ; seats = [ mk_seat_wire 0 "Seat_0" d0; mk_seat_wire 1 "Seat_1" d1 ]
+      ; extra_defs = []
+      ; steps = legacy_steps
+      ; chat_messages = []
+      ; expected_outcome = None
+      ; round_mulligans = true
+      ; face_down_id_encoding = None
+      ; legacy_pre_track_b_until_step = None
+      ; snapshot_step_count = Some (List.length legacy_steps)
+      ; snapshot_step_digest =
+          Some (Quadrille_pod.Replay_journal.compute_step_digest legacy_steps)
+      ; snapshot_engine_event_count = Some (List.length legacy_trace)
+      ; snapshot_event_digest =
+          Some
+            (Quadrille_pod.Replay_journal.snapshot_digest
+               ~legacy_counters:false
+               legacy_trace)
+      }
+    in
+    let on_update ~new_logs:_ = ()
+    and on_bots_changed () = () in
+    (* Review #17 P1 #1: Also test the 7ee197f format ([face_down_id_encoding = Some
+       Physical_legacy] with [legacy_pre_track_b_until_step = None]): restoring stamps
+       the cutoff at [total_steps] so post-cutoff rejected physical combat IDs verify
+       and restore cleanly too! *)
+    let%bind () =
+      Deferred.List.iter
+        ~how:`Sequential
+        [ None; Some Quadrille_pod.Replay_journal.Face_down_id_encoding.Physical_legacy ]
+        ~f:(fun enc ->
+          let persisted_start = { persisted_legacy with face_down_id_encoding = enc } in
+          let%bind session1 =
+            Rules_session.restore
+              ~room_code:"vtt-legacy-combat-r16"
+              ~bot_think_delay:Time_ns.Span.zero
+              ~persisted:persisted_start
+              ~on_update
+              ~on_bots_changed
+              ()
+            >>| Result.ok_or_failwith
+          in
+          let%bind () = Rules_session.advance_until_human_or_done session1 in
+          let state_of seat =
+            Rules_session.project_rules_state
+              ~viewer:(Viewer.Seat seat)
+              ~seats_readiness:[]
+              session1
+          in
+          let tested_reject = ref false in
+          let last_attacker_phys_id = ref None in
+          let rec play fuel =
+            if fuel <= 0 || !tested_reject
+            then return ()
+            else (
+              let st0 = state_of 0 in
+              let st1 = state_of 1 in
+              let acting =
+                if Option.is_some st0.pending_prompt
+                then Some (0, st0)
+                else if Option.is_some st1.pending_prompt
+                then Some (1, st1)
+                else None
+              in
+              match acting with
+              | None -> return ()
+              | Some (seat, st) ->
+                let did = Option.value_exn st.decision_id in
+                (match st.pending_prompt with
+                 | Some (Declare_attackers { eligible_attackers; _ }) ->
+                   let assigns =
+                     match seat, eligible_attackers with
+                     | 0, aid :: _ ->
+                       last_attacker_phys_id := Some aid;
+                       [ { Protocol.Rules_attack_assignment.attacker = aid
+                         ; defender = 1
+                         }
+                       ]
+                     | _ -> []
+                   in
+                   Rules_session.apply_human_action
+                     session1
+                     ~seat
+                     ~decision_id:did
+                     (Declare_attackers { assignments = assigns })
+                   |> Result.ok_or_failwith
+                 | Some (Declare_blockers { incoming_attackers; eligible_blockers })
+                   when seat = 1 ->
+                   (match incoming_attackers, eligible_blockers, !last_attacker_phys_id with
+                    | atk_id :: _, blk_id :: _, Some phys_id when atk_id >= 1_000_000 ->
+                      assert (phys_id <> atk_id);
+                      let bad_res =
+                        Rules_session.apply_human_action
+                          session1
+                          ~seat:1
+                          ~decision_id:did
+                          (Declare_blockers
+                             { assignments = [ { blocker = blk_id; attacker = phys_id } ]
+                             })
+                      in
+                      assert (Result.is_error bad_res);
+                      Rules_session.apply_human_action
+                        session1
+                        ~seat:1
+                        ~decision_id:did
+                        (Declare_blockers
+                           { assignments = [ { blocker = blk_id; attacker = atk_id } ] })
+                      |> Result.ok_or_failwith;
+                      tested_reject := true
+                    | _ ->
+                      Rules_session.apply_human_action
+                        session1
+                        ~seat
+                        ~decision_id:did
+                        (Declare_blockers { assignments = [] })
+                      |> Result.ok_or_failwith)
+                 | Some (Priority { choices }) ->
+                   let find_choice pred =
+                     List.find_map choices ~f:(fun c -> Option.some_if (pred c.kind) c.index)
+                   in
+                   let act_choice =
+                     match
+                       find_choice (function
+                         | Protocol.Rules_legal_choice.Play_land _ -> true
+                         | _ -> false)
+                     with
+                     | Some idx -> Protocol.Rules_action.Choose_legal_index { index = idx }
+                     | None ->
+                       (match
+                          find_choice (function
+                            | Cast_spell { card_name; _ } ->
+                              String.is_substring card_name ~substring:"Disguise"
+                              || (seat = 1
+                                  && String.is_substring card_name ~substring:"Memnite")
+                            | _ -> false)
+                        with
+                        | Some idx -> Choose_legal_index { index = idx }
+                        | None -> Pass { standing_yield = None })
+                   in
+                   Rules_session.apply_human_action session1 ~seat ~decision_id:did act_choice
+                   |> Result.ok_or_failwith
+                 | _ ->
+                   Rules_session.apply_human_action
+                     session1
+                     ~seat
+                     ~decision_id:did
+                     (Pass { standing_yield = None })
+                   |> Result.ok_or_failwith);
+                let%bind () = Rules_session.advance_until_human_or_done session1 in
+                play (fuel - 1))
+          in
+          let%bind () = play 400 in
+          assert !tested_reject;
+          let j = Rules_session.export_replay_journal session1 in
+          assert (
+            Result.is_ok (Rules_session.verify_replay_journal ~check_invariants:true j));
+          let exp = Rules_session.export_persisted_state session1 in
+          let%map session2 =
+            Rules_session.restore
+              ~room_code:"vtt-legacy-combat-r16"
+              ~bot_think_delay:Time_ns.Span.zero
+              ~persisted:exp
+              ~on_update
+              ~on_bots_changed
+              ()
+            >>| Result.ok_or_failwith
+          in
+          Rules_session.close session2;
+          Rules_session.close session1)
+    in
+    return ())
 ;;

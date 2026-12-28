@@ -149,16 +149,17 @@ let outcome_value_vec (outcome : Event.Game_outcome.t) : float Seat.Map.t =
 ;;
 
 let outcome_value_and_winner
-  ~start_turn
+  ~start_turn_id
   (det : Cr_engine.t)
   (outcome : Event.Game_outcome.t)
   : float Seat.Map.t * Seat.t option
   =
-  (* Only count a terminal victory achieved on [start_turn] as an immediate game-winning
-     exemption so breaking a truce today isn't excused by winning on a later turn. *)
+  (* Only count a terminal victory achieved on the exact same real turn ([start_turn_id])
+     as an immediate game-winning exemption so breaking a truce today isn't excused by
+     winning on the next player's turn within the same round or on an extra turn. *)
   let winner =
     match outcome with
-    | Winner w when Cr_engine.Inspect.turn det <= start_turn -> Some w
+    | Winner w when Cr_engine.Inspect.turn_id det = start_turn_id -> Some w
     | Winner _ | Draw_loop_detected _ | Draw_turn_limit _ -> None
   in
   outcome_value_vec outcome, winner
@@ -167,12 +168,12 @@ let outcome_value_and_winner
 (* Raw 4-seat Max^n leaf evaluator — uses ONLY [Bot_state_eval.win_probabilities] on
    non-terminal states (zero double-counting of combat or political scores!). Explicitly
    tags immediate same-turn terminal winners ([Some w]) so nonterminal softmax scores near
-   1.0 and next-turn wins never excuse breaking an active truce today. *)
-let evaluate_leaf (det : Cr_engine.t) ~(observer : Seat.t) ~start_turn
+   1.0 and later-turn wins never excuse breaking an active truce today. *)
+let evaluate_leaf (det : Cr_engine.t) ~(observer : Seat.t) ~start_turn_id
   : float Seat.Map.t * Seat.t option
   =
   match Cr_engine.Inspect.outcome det with
-  | Some outcome -> outcome_value_and_winner ~start_turn det outcome
+  | Some outcome -> outcome_value_and_winner ~start_turn_id det outcome
   | None ->
     let leaf_view = Cr_engine.project_for_seat det observer in
     Bot_state_eval.win_probabilities leaf_view, None
@@ -339,12 +340,11 @@ let pact_policy_bias_for_priority
                  && not (Set.mem coalitions s.controller) -> -0.45
           | _ -> 0.0)
        | None ->
-         (* Check board-wipe impact on protected allies *)
+         (* Check board-wipe impact on protected allies, including overloaded wipes. *)
          let is_wipe =
-           Option.exists oracle_opt ~f:(fun o ->
-             Bot_state_eval.Card_role.equal
-               (Bot_state_eval.Card_role.classify_oracle o)
-               Board_wipe)
+           Bot_state_eval.Card_role.equal
+             (Bot_state_eval.Card_role.classify_cast_choice ~oracle:oracle_opt ~card_name)
+             Board_wipe
          in
          if is_wipe
          then (
@@ -595,61 +595,83 @@ let validate_root_moves
   ~(ledger : Table_talk.Social_ledger.t)
   ~(view : View.Seat_view.t)
   ~(prompt : Action.Prompt_kind.t)
+  ~(max_legal : int)
   (moves : candidate_move list)
   : candidate_move list
   =
-  let is_legal (action : Action.t) =
-    Cr_engine.Inspect.with_saved_state det_check ~f:(fun d ->
-      Result.is_ok (Cr_engine.apply_action d observer action))
-  in
-  let extra_moves =
-    match prompt with
-    | Declare_attackers { eligible_attackers; legal_defenders } ->
-      let fb =
-        candidate_move_of_fallback
+  if max_legal <= 0
+  then []
+  else (
+    let is_legal (action : Action.t) =
+      Cr_engine.Inspect.probe_action_legal det_check observer action
+    in
+    let extra_moves =
+      match prompt with
+      | Declare_attackers { eligible_attackers; legal_defenders } ->
+        let fb =
+          candidate_move_of_fallback
+            ~ledger
+            ~view
+            ~observer
+            (Cr_engine.fallback_action det_check prompt)
+        in
+        let single_def_moves =
+          List.filter_map legal_defenders ~f:(fun def ->
+            let canon =
+              List.map eligible_attackers ~f:(fun id -> id, def)
+              |> List.sort ~compare:(fun (a1, s1) (a2, s2) ->
+                let c = Ids.Card_instance_id.compare a1 a2 in
+                if c <> 0 then c else Seat.compare s1 s2)
+            in
+            let assignments = attack_assignments_of_canon canon in
+            if not
+                 (Cr_engine.Inspect.can_afford_attack_tax
+                    det_check
+                    ~attacker:observer
+                    assignments)
+            then None
+            else
+              Some
+                { key = Action_key.Declare_attackers canon
+                ; action = Action.Declare_attackers assignments
+                ; label =
+                    sprintf "Attack (%d) -> %s" (List.length canon) (Seat.to_string def)
+                ; prior_score = 2.0
+                ; policy_bias =
+                    pact_policy_bias_for_attack ~ledger ~view ~seat:observer canon
+                })
+        in
+        fb :: single_def_moves
+      | Priority _ | Declare_blockers _ | Choose_options _ -> []
+    in
+    let combined =
+      List.fold (moves @ extra_moves) ~init:Action_key.Map.empty ~f:(fun acc m ->
+        Map.update acc m.key ~f:(function
+          | None -> m
+          | Some prev -> prev))
+      |> Map.data
+      |> List.sort ~compare:(fun a b ->
+        let c = Float.compare b.prior_score a.prior_score in
+        if c <> 0 then c else Action_key.compare a.key b.key)
+    in
+    let rec take_legal acc count = function
+      | [] -> List.rev acc
+      | _ when count >= max_legal -> List.rev acc
+      | m :: rest ->
+        if is_legal m.action
+        then take_legal (m :: acc) (count + 1) rest
+        else take_legal acc count rest
+    in
+    let legal = take_legal [] 0 combined in
+    if not (List.is_empty legal)
+    then legal
+    else
+      [ candidate_move_of_fallback
           ~ledger
           ~view
           ~observer
           (Cr_engine.fallback_action det_check prompt)
-      in
-      let single_def_moves =
-        List.map legal_defenders ~f:(fun def ->
-          let canon =
-            List.map eligible_attackers ~f:(fun id -> id, def)
-            |> List.sort ~compare:(fun (a1, s1) (a2, s2) ->
-              let c = Ids.Card_instance_id.compare a1 a2 in
-              if c <> 0 then c else Seat.compare s1 s2)
-          in
-          { key = Action_key.Declare_attackers canon
-          ; action = Action.Declare_attackers (attack_assignments_of_canon canon)
-          ; label = sprintf "Attack (%d) -> %s" (List.length canon) (Seat.to_string def)
-          ; prior_score = 2.0
-          ; policy_bias = pact_policy_bias_for_attack ~ledger ~view ~seat:observer canon
-          })
-      in
-      fb :: single_def_moves
-    | Priority _ | Declare_blockers _ | Choose_options _ -> []
-  in
-  let combined =
-    List.fold (moves @ extra_moves) ~init:Action_key.Map.empty ~f:(fun acc m ->
-      Map.update acc m.key ~f:(function
-        | None -> m
-        | Some prev -> prev))
-    |> Map.data
-    |> List.sort ~compare:(fun a b ->
-      let c = Float.compare b.prior_score a.prior_score in
-      if c <> 0 then c else Action_key.compare a.key b.key)
-  in
-  let legal = List.filter combined ~f:(fun m -> is_legal m.action) in
-  if not (List.is_empty legal)
-  then legal
-  else
-    [ candidate_move_of_fallback
-        ~ledger
-        ~view
-        ~observer
-        (Cr_engine.fallback_action det_check prompt)
-    ]
+      ])
 ;;
 
 (* Apply a rollout action on a determinized clone; fall back to
@@ -691,16 +713,17 @@ let run_rollout
   ~(persona : Heuristic_agent.Persona.t)
   ~(ledger : Table_talk.Social_ledger.t)
   ~start_turn
+  ~start_turn_id
   ~max_plies
   : float Seat.Map.t * Seat.t option
   =
   let rec loop plies =
     if plies >= max_plies || Cr_engine.Inspect.turn det >= start_turn + 2
-    then evaluate_leaf det ~observer ~start_turn
+    then evaluate_leaf det ~observer ~start_turn_id
     else (
       match advance_past_talk det ~guard:32 with
-      | `Finished outcome -> outcome_value_and_winner ~start_turn det outcome
-      | `Halted -> evaluate_leaf det ~observer ~start_turn
+      | `Finished outcome -> outcome_value_and_winner ~start_turn_id det outcome
+      | `Halted -> evaluate_leaf det ~observer ~start_turn_id
       | `Decision (seat, prompt) ->
         let view = Cr_engine.project_for_seat det seat in
         let seat_ledger =
@@ -721,7 +744,7 @@ let run_rollout
         in
         if apply_rollout_action det ~seat ~prompt act
         then loop (plies + 1)
-        else evaluate_leaf det ~observer ~start_turn)
+        else evaluate_leaf det ~observer ~start_turn_id)
   in
   loop 0
 ;;
@@ -788,8 +811,10 @@ module Session = struct
     ; prompt : Action.Prompt_kind.t
     ; root_view : View.Seat_view.t
     ; root_belief : Bot_belief.Table_belief.t
+    ; root_public_seen_names : String.Set.t Seat.Map.t
     ; root_rng : Splittable_random.t
     ; start_turn : int
+    ; start_turn_id : int
     ; root_moves : candidate_move list
     ; root_node : node
     ; mutable iters_done : int
@@ -820,10 +845,7 @@ module Session = struct
         ~retry_error:None
         ()
     in
-    let ok =
-      Cr_engine.Inspect.with_saved_state validator_engine ~f:(fun e ->
-        Result.is_ok (Cr_engine.apply_action e observer raw_action))
-    in
+    let ok = Cr_engine.Inspect.probe_action_legal validator_engine observer raw_action in
     let action =
       if ok then raw_action else Cr_engine.fallback_action validator_engine prompt
     in
@@ -832,6 +854,7 @@ module Session = struct
 
   let create
     ?(config = Config.default)
+    ?observer_view
     ~(engine : Cr_engine.t)
     ~(observer : Seat.t)
     ~(persona : Heuristic_agent.Persona.t)
@@ -840,7 +863,44 @@ module Session = struct
     ()
     : t
     =
-    let root_view = Cr_engine.project_for_seat engine observer in
+    let root_view =
+      match observer_view with
+      | Some view ->
+        if not (Ids.Game_id.equal view.View.Seat_view.game_id (Cr_engine.game_id engine))
+        then
+          invalid_argf
+            "Bot_ismcts.Session.create: observer_view game_id (%s) does not match engine \
+             (%s)"
+            (Ids.Game_id.to_string view.game_id)
+            (Ids.Game_id.to_string (Cr_engine.game_id engine))
+            ();
+        if not (Seat.equal view.for_seat observer)
+        then
+          invalid_argf
+            "Bot_ismcts.Session.create: observer_view belongs to %s, expected %s"
+            (Seat.to_string view.for_seat)
+            (Seat.to_string observer)
+            ();
+        let eng_turn = Cr_engine.Inspect.turn engine in
+        let eng_phase = Cr_engine.Inspect.phase engine in
+        let eng_active = Cr_engine.Inspect.active_seat engine in
+        if view.turn <> eng_turn
+           || (not (Phase.equal view.phase eng_phase))
+           || not (Seat.equal view.active_seat eng_active)
+        then
+          invalid_argf
+            "Bot_ismcts.Session.create: stale observer_view (turn=%d phase=%s \
+             active=%s) for engine state (turn=%d phase=%s active=%s)"
+            view.turn
+            (Sexp.to_string (Phase.sexp_of_t view.phase))
+            (Seat.to_string view.active_seat)
+            eng_turn
+            (Sexp.to_string (Phase.sexp_of_t eng_phase))
+            (Seat.to_string eng_active)
+            ();
+        view
+      | None -> Cr_engine.project_for_seat engine observer
+    in
     if config.iterations <= 0
     then
       { state =
@@ -902,6 +962,9 @@ module Session = struct
         }
       | Some raw_moves ->
         let root_belief = Bot_belief.infer root_view in
+        let root_public_seen_names =
+          Cr_engine.Inspect.public_seen_card_names engine ~observer
+        in
         let base_seed = deterministic_root_seed root_view prompt in
         let root_rng = Splittable_random.of_int base_seed in
         let check_seed = Splittable_random.int root_rng ~lo:1 ~hi:1_000_000_000 in
@@ -912,6 +975,7 @@ module Session = struct
             ~seed:check_seed
             ~view:root_view
             ~belief:root_belief
+            ~public_seen_names:root_public_seen_names
             ()
         in
         let validated_moves =
@@ -921,8 +985,8 @@ module Session = struct
             ~ledger
             ~view:root_view
             ~prompt
+            ~max_legal:config.max_root_actions
             raw_moves
-          |> fun ms -> List.take ms config.max_root_actions
         in
         (* Only take the zero-iteration lethal shortcut for pact-compliant attacks; any
            pact-restricted attack must prove an actual engine-confirmed terminal victory
@@ -995,8 +1059,10 @@ module Session = struct
                  ; prompt
                  ; root_view
                  ; root_belief
+                 ; root_public_seen_names
                  ; root_rng
                  ; start_turn = root_view.turn
+                 ; start_turn_id = Cr_engine.Inspect.turn_id engine
                  ; root_moves
                  ; root_node
                  ; iters_done = 0
@@ -1081,6 +1147,7 @@ module Session = struct
             ~persona:r.persona
             ~ledger:r.ledger
             ~start_turn:r.start_turn
+            ~start_turn_id:r.start_turn_id
             ~max_plies:r.config.max_rollout_plies
         in
         leaf_vec, winner, chosen_edge :: path_edges
@@ -1117,7 +1184,7 @@ module Session = struct
            in
            let leaf_vec, winner =
              if not ok
-             then evaluate_leaf det ~observer:r.observer ~start_turn:r.start_turn
+             then evaluate_leaf det ~observer:r.observer ~start_turn_id:r.start_turn_id
              else
                run_rollout
                  det
@@ -1125,6 +1192,7 @@ module Session = struct
                  ~persona:r.persona
                  ~ledger:r.ledger
                  ~start_turn:r.start_turn
+                 ~start_turn_id:r.start_turn_id
                  ~max_plies:r.config.max_rollout_plies
            in
            leaf_vec, winner, path_edges
@@ -1139,17 +1207,20 @@ module Session = struct
                  ~persona:r.persona
                  ~ledger:r.ledger
                  ~start_turn:r.start_turn
+                 ~start_turn_id:r.start_turn_id
                  ~max_plies:r.config.max_rollout_plies
              in
              leaf_vec, winner, path')
            else (
              match advance_past_talk det ~guard:32 with
              | `Finished outcome ->
-               let v, w = outcome_value_and_winner ~start_turn:r.start_turn det outcome in
+               let v, w =
+                 outcome_value_and_winner ~start_turn_id:r.start_turn_id det outcome
+               in
                v, w, path'
              | `Halted ->
                let v, w =
-                 evaluate_leaf det ~observer:r.observer ~start_turn:r.start_turn
+                 evaluate_leaf det ~observer:r.observer ~start_turn_id:r.start_turn_id
                in
                v, w, path'
              | `Decision (next_seat, next_prompt) ->
@@ -1179,6 +1250,7 @@ module Session = struct
         ~seed:det_seed
         ~view:r.root_view
         ~belief:r.root_belief
+        ~public_seen_names:r.root_public_seen_names
         ()
     in
     let leaf_vec, winner, visited_edges =
@@ -1294,6 +1366,7 @@ end
 
 let search
   ?(config = Config.default)
+  ?observer_view
   ~(engine : Cr_engine.t)
   ~(observer : Seat.t)
   ~(persona : Heuristic_agent.Persona.t)
@@ -1302,7 +1375,13 @@ let search
   ()
   : Search_result.t
   =
-  let session = Session.create ~config ~engine ~observer ~persona ~ledger ~prompt () in
+  let session =
+    Session.create ~config ?observer_view ~engine ~observer ~persona ~ledger ~prompt ()
+  in
   Session.step_batch session ~max_iters:config.iterations;
   Session.finish session
 ;;
+
+module For_testing = struct
+  let outcome_value_and_winner = outcome_value_and_winner
+end

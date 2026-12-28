@@ -922,7 +922,11 @@ let create
   let ledger_ref = ref None in
   let priority_history_ref = ref (View.Seat_view.Prompt_history.create ()) in
   let priority_thread : (string * string) Queue.t = Queue.create () in
+  let latest_decision_seq = ref 0 in
+  let game_ended = ref false in
   let on_seat_assigned ~game_id ~seat ~deck_name ~deck_primer =
+    incr latest_decision_seq;
+    game_ended := false;
     my_seat_ref := seat;
     ledger_ref := Some (Table_talk.Social_ledger.empty ~self:seat);
     priority_history_ref := View.Seat_view.Prompt_history.create ();
@@ -1024,6 +1028,8 @@ let create
         ~retry_error
   in
   let decide ~decision_id ~tier ~view ~prompt ~retry_error =
+    incr latest_decision_seq;
+    let my_decision_seq = !latest_decision_seq in
     let cfg = endpoint_for_tier tier in
     let retry_note =
       match retry_error with
@@ -1157,9 +1163,12 @@ let create
                     | None -> failwith "Missing integer choice_index field")
                  | [] -> failwith "Missing integer choice_index field")
             in
-            (* Commit delta history and enqueue turn ONLY after full parse & validation succeed *)
-            View.Seat_view.Prompt_history.commit !priority_history_ref pending_delta;
-            Queue.enqueue priority_thread (user_prompt, raw_content);
+            (* Commit delta history and enqueue turn ONLY after full parse & validation
+               succeed AND no newer decision (of any prompt kind) or Game_over arrived. *)
+            if (not !game_ended) && my_decision_seq = !latest_decision_seq
+            then (
+              View.Seat_view.Prompt_history.commit !priority_history_ref pending_delta;
+              Queue.enqueue priority_thread (user_prompt, raw_content));
             return (act, llm_meta ~queued_plan usage latency_ms)
           with
           | exn ->
@@ -1350,6 +1359,7 @@ let create
               ~retry_error))
   in
   let speak ~window_id ~trigger ~view ~max_chars =
+    incr latest_decision_seq;
     let base_cfg = endpoint_for_tier Tier_2_strategic in
     (* Keep table-talk snappy: cap thinking budget at 48 tokens and use compact stateless board *)
     let cfg =
@@ -1500,7 +1510,11 @@ let create
            Telemetry.downgrade_ok_to_fallback tel ~latency_ms (Exn.to_string exn));
          fallback.speak ~window_id ~trigger ~view ~max_chars)
   in
-  let on_game_over ~game_id ~outcome = fallback.on_game_over ~game_id ~outcome in
+  let on_game_over ~game_id ~outcome =
+    incr latest_decision_seq;
+    game_ended := true;
+    fallback.on_game_over ~game_id ~outcome
+  in
   { name = agent_name
   ; on_seat_assigned
   ; decide

@@ -340,7 +340,7 @@ let defs : Card_def.t list =
            (Move_object
               (Bounce
                  (`Spell_or_permanent
-                   ( Object_filter.Any
+                   ( Object_filter.Controlled_by Opponent
                    , Object_filter.And [ Controlled_by Opponent; Not (Has_type Land) ] )))))
   ; base_def
       ~coverage:Full

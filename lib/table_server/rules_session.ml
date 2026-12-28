@@ -159,6 +159,9 @@ module Persisted_state = struct
     ; chat_messages : Chat_message.t list [@yojson.default []]
     ; expected_outcome : P_event.Game_outcome.t option [@yojson.default None]
     ; round_mulligans : bool [@default false] [@sexp_drop_default.equal] [@yojson.default false]
+    ; face_down_id_encoding : Quadrille_pod.Replay_journal.Face_down_id_encoding.t option
+        [@yojson.default None]
+    ; legacy_pre_track_b_until_step : int option [@yojson.default None]
     ; snapshot_step_count : int option [@yojson.default None]
     ; snapshot_step_digest : string option [@yojson.default None]
     ; snapshot_engine_event_count : int option [@yojson.default None]
@@ -221,6 +224,8 @@ type t =
   ; mutable chat_messages_rev : Persisted_state.Chat_message.t list
   ; mutable in_flight_talk : bool
   ; mutable resumed_pending_talk : (P_talk.Trigger.t * P_seat.t list) option
+  ; mutable face_down_id_encoding : Quadrille_pod.Replay_journal.Face_down_id_encoding.t
+  ; mutable legacy_pre_track_b_until_step : int option
   ; mutable closed : bool
   }
 
@@ -287,12 +292,6 @@ let counters_of_cr_object (obj : Cr_types.Cr_object.t) : Counter_map.t =
     if data > 0 then Counter_map.set acc ~key:(counter_kind_to_string key) ~data else acc)
 ;;
 
-let action_target_to_table_target : P_action.Target.t -> Target.t = function
-  | P_action.Target.Player s -> Target.Player (P_seat.to_int s)
-  | Permanent cid -> Target.Object (P_ids.Card_instance_id.to_int cid)
-  | Stack_item sid -> Target.Stack_item (P_ids.Stack_item_id.to_int sid)
-;;
-
 let playable_card_ids_of_prompt (prompt : P_action.Prompt_kind.t) : int list =
   match prompt with
   | Priority choices ->
@@ -335,7 +334,15 @@ let flush_events ?on_after_event_seq t : Log_entry.t list =
   in
   let object_name id =
     Cr_engine.Inspect.find_object t.engine id
-    |> Option.bind ~f:(fun o -> if o.face_down then None else Some (Cr_types.Cr_object.physical_name o))
+    |> Option.map ~f:(fun o ->
+      if o.face_down
+      then (
+        let pid =
+          Cr_engine.Inspect.public_id_for_viewer t.engine ~viewer:None id
+          |> P_ids.Card_instance_id.to_int
+        in
+        sprintf "Face-down creature (#%d)" pid)
+      else Cr_types.Cr_object.physical_name o)
   in
   let stack_name sid = Hashtbl.find t.stack_names (P_ids.Stack_item_id.to_int sid) in
   let seat_names = seat_name_fn t in
@@ -396,6 +403,41 @@ let flush_events ?on_after_event_seq t : Log_entry.t list =
           Option.iter bot.llm_agent ~f:(fun llm ->
             llm.on_deal_status_changed ~deal ~culprit ~reason))));
   new_logs
+;;
+
+(* #24: Register public agreements consistently across ALL seated bot ledgers (including
+   witnesses so betrayal penalties apply identically to [Match_runner]) and propagate
+   evictions from the 6-deal cap with identical reputation effects in both live play
+   and replay. *)
+let record_public_deal_in_session (t : t) (deal : P_talk.Deal_entry.t) =
+  List.iter t.seats ~f:(fun target_seat ->
+    let sidx = P_seat.to_int target_seat in
+    Option.iter t.bot_configs.(sidx) ~f:(fun b ->
+      let _, evicted =
+        P_talk.Social_ledger.record_deal_with_evicted b.social_ledger deal
+      in
+      let ledger_after_evict =
+        List.fold evicted ~init:b.social_ledger ~f:(fun acc ev_deal ->
+          P_talk.Social_ledger.apply_deal_verdict
+            acc
+            ~self:b.proto_seat
+            ~deal:ev_deal
+            ~culprit:None
+            ~reason:"Evicted by active-deal cap")
+      in
+      b.social_ledger <- P_talk.Social_ledger.record_deal ledger_after_evict deal;
+      List.iter evicted ~f:(fun ev_deal ->
+        b.heuristic_agent.on_deal_status_changed
+          ~deal:ev_deal
+          ~culprit:None
+          ~reason:"Evicted by active-deal cap";
+        Option.iter b.llm_agent ~f:(fun llm ->
+          llm.on_deal_status_changed
+            ~deal:ev_deal
+            ~culprit:None
+            ~reason:"Evicted by active-deal cap"));
+      b.heuristic_agent.on_deal_agreed ~deal;
+      Option.iter b.llm_agent ~f:(fun llm -> llm.on_deal_agreed ~deal)))
 ;;
 
 let notify_current_version t ~new_logs = if not t.closed then t.on_update ~new_logs
@@ -479,9 +521,9 @@ let sparky_available (bot : bot_seat_state) =
 let bot_decide t (bot : bot_seat_state) ~tier ~prompt ~retry_error =
   let decision_id = t.next_decision_id in
   t.next_decision_id <- P_ids.Decision_id.succ decision_id;
-  let view = Cr_engine.project_for_seat t.engine bot.proto_seat in
   match bot.llm_agent with
   | Some llm when sparky_available bot ->
+    let view = Cr_engine.project_for_seat t.engine bot.proto_seat in
     set_bot_status t bot "Thinking (Sparky)…";
     let before_fb = Quadrille_pod.Openai_agent.Telemetry.fallbacks bot.telemetry in
     let%bind result =
@@ -511,6 +553,7 @@ let bot_decide t (bot : bot_seat_state) ~tier ~prompt ~retry_error =
        in
        action)
   | Some _ ->
+    let view = Cr_engine.project_for_seat t.engine bot.proto_seat in
     set_bot_status t bot "Heuristic fallback (Sparky asleep)";
     let%map action, _meta =
       bot.heuristic_agent.decide ~decision_id ~tier ~view ~prompt ~retry_error
@@ -545,6 +588,7 @@ let bot_decide t (bot : bot_seat_state) ~tier ~prompt ~retry_error =
        in
        step_loop ()
      | _ ->
+       let view = Cr_engine.project_for_seat t.engine bot.proto_seat in
        let%map action, _meta =
          bot.heuristic_agent.decide ~decision_id ~tier ~view ~prompt ~retry_error
        in
@@ -822,17 +866,7 @@ let rec advance_loop t : unit Deferred.t =
                           ; created_seq = t.last_event_seq
                           }
                         in
-                        let register_for_seat target_seat =
-                          let sidx = P_seat.to_int target_seat in
-                          Option.iter t.bot_configs.(sidx) ~f:(fun b ->
-                            b.social_ledger
-                            <- P_talk.Social_ledger.record_deal b.social_ledger deal;
-                            b.heuristic_agent.on_deal_agreed ~deal;
-                            Option.iter b.llm_agent ~f:(fun llm ->
-                              llm.on_deal_agreed ~deal))
-                        in
-                        register_for_seat proposer;
-                        register_for_seat counterparty
+                        record_public_deal_in_session t deal
                       in
                       let%bind speak_res = bot_speak t bot ~trigger in
                       if t.closed
@@ -1266,6 +1300,9 @@ let create
           ; chat_messages_rev = []
           ; in_flight_talk = false
           ; resumed_pending_talk = None
+          ; face_down_id_encoding =
+              Quadrille_pod.Replay_journal.Face_down_id_encoding.Disjoint_public_ids_v2
+          ; legacy_pre_track_b_until_step = None
           ; closed = false
           }
         in
@@ -1392,6 +1429,7 @@ let note_of_cr_object t (obj : Cr_types.Cr_object.t) =
    - Lands: y = 2.75 (wrapping to 3.25)
    Evenly spaced across x = 0.2 .. 10.8. *)
 let compute_battlefield_positions
+      ~(project_id : P_ids.Card_instance_id.t -> int)
       (eval_map : Cr_types.Evaluated_characteristics.t P_ids.Card_instance_id.Map.t)
       (objs : Cr_types.Cr_object.t list)
   : Position.t Int.Map.t
@@ -1400,13 +1438,16 @@ let compute_battlefield_positions
     List.fold objs ~init:Int.Set.empty ~f:(fun acc o ->
       Set.add acc (P_ids.Card_instance_id.to_int o.id))
   in
+  (* Sort by public entry timestamp, tie-breaking by viewer-projected ID so swapping a
+     face-down creature's deck slot never alters board layout (#09 / P2 #9). *)
   let top_level =
     List.filter objs ~f:(fun o ->
       match o.attached_to with
       | Some host_id -> not (Set.mem by_id (P_ids.Card_instance_id.to_int host_id))
       | None -> true)
     |> List.sort ~compare:(fun a b ->
-      Int.compare (P_ids.Card_instance_id.to_int a.id) (P_ids.Card_instance_id.to_int b.id))
+      let c = Int.compare a.timestamp b.timestamp in
+      if c <> 0 then c else Int.compare (project_id a.id) (project_id b.id))
   in
   let creatures = ref [] in
   let others = ref [] in
@@ -1509,7 +1550,16 @@ let visible_object_of_cr
       in
       false, extra
   in
-  { View.Visible_object.id = P_ids.Card_instance_id.to_int obj.id
+  let viewer_seat =
+    match viewer with
+    | Viewer.Seat v -> proto_seat_of_int v
+    | Viewer.Spectator -> None
+  in
+  let shown_id id =
+    P_ids.Card_instance_id.to_int
+      (Cr_engine.Inspect.public_id_for_viewer t.engine ~viewer:viewer_seat id)
+  in
+  { View.Visible_object.id = shown_id obj.id
   ; card_id
   ; card = None
   ; owner = P_seat.to_int obj.owner
@@ -1525,7 +1575,7 @@ let visible_object_of_cr
   ; active_face = 0
   ; flipped = false
   ; counters = counters_of_cr_object obj
-  ; attached_to = Option.map obj.attached_to ~f:P_ids.Card_instance_id.to_int
+  ; attached_to = Option.map obj.attached_to ~f:shown_id
   ; note = note_of_cr_object t obj
   ; position
   ; z_index
@@ -1630,7 +1680,16 @@ let project_view_interned ~catalog ~(viewer : Viewer.t) t
       let seat_bf =
         List.filter all_bf ~f:(fun o -> P_seat.equal (eff_controller_of o) ps)
       in
-      let pos_map = compute_battlefield_positions eval_bf seat_bf in
+      let viewer_seat_for_bf =
+        match viewer with
+        | Viewer.Seat v -> proto_seat_of_int v
+        | Viewer.Spectator -> None
+      in
+      let project_bf_id id =
+        Cr_engine.Inspect.public_id_for_viewer t.engine ~viewer:viewer_seat_for_bf id
+        |> P_ids.Card_instance_id.to_int
+      in
+      let pos_map = compute_battlefield_positions ~project_id:project_bf_id eval_bf seat_bf in
       let battlefield =
         List.mapi seat_bf ~f:(fun idx obj ->
           let oid = P_ids.Card_instance_id.to_int obj.id in
@@ -1703,36 +1762,56 @@ let project_view_interned ~catalog ~(viewer : Viewer.t) t
             (Cr_engine.Inspect.command_zone t.engine ps)
       })
   in
+  let viewer_seat =
+    match viewer with
+    | Viewer.Seat v -> proto_seat_of_int v
+    | Viewer.Spectator -> None
+  in
+  let project_id id =
+    Cr_engine.Inspect.public_id_for_viewer t.engine ~viewer:viewer_seat id
+    |> P_ids.Card_instance_id.to_int
+  in
   let stack =
-    Cr_engine.Inspect.map_stack_entries t.engine ~f:(fun item ~kind ~face:public_face ->
-      let label = P_stack.label item in
-      let src_obj_opt = Cr_engine.Inspect.find_object t.engine item.source_card_id in
-      let card_ref =
-        match src_obj_opt, public_face with
-        | Some obj, Some face ->
-          Rules_deck.lookup_face_ref ~art_by_name:t.art_by_name ~physical:(Cr_types.Cr_object.For_view.oracle obj) face
-        | _ -> Card_ref.simple ~oracle_text:item.oracle_text item.card_name
-      in
-      let cid = record_card card_ref in
-      let src_id_int = P_ids.Card_instance_id.to_int item.source_card_id in
-      let kind =
-        match kind with
-        | `Spell -> Stack_item_kind.Card src_id_int
-        | `Ability ->
-          Stack_item_kind.Placeholder
-            { label; source_object_id = Some src_id_int }
-      in
-      let targets =
-        List.map (P_stack.targets item) ~f:action_target_to_table_target
-      in
-      { View.Visible_stack_item.id = P_ids.Stack_item_id.to_int item.stack_id
-      ; controller = P_seat.to_int item.controller
-      ; kind
-      ; card_id = Some cid
-      ; card = None
-      ; label
-      ; targets
-      })
+    Cr_engine.Inspect.map_stack_entries
+      ~viewer:viewer_seat
+      t.engine
+      ~f:(fun item ~kind ~face:public_face ->
+        let label = P_stack.label item in
+        let src_obj_opt = Cr_engine.Inspect.find_object t.engine item.source_card_id in
+        let card_ref =
+          match src_obj_opt, public_face with
+          | Some obj, Some face ->
+            Rules_deck.lookup_face_ref
+              ~art_by_name:t.art_by_name
+              ~physical:(Cr_types.Cr_object.For_view.oracle obj)
+              face
+          | _ -> Card_ref.simple ~oracle_text:item.oracle_text item.card_name
+        in
+        let cid = record_card card_ref in
+        (* [map_stack_entries ~viewer:viewer_seat] already projected [source_card_id]
+           and [targets] once for [viewer_seat]; do not double-project (#09 / P2 #7). *)
+        let src_id_int = P_ids.Card_instance_id.to_int item.source_card_id in
+        let kind =
+          match kind with
+          | `Spell -> Stack_item_kind.Card src_id_int
+          | `Ability ->
+            Stack_item_kind.Placeholder
+              { label; source_object_id = Some src_id_int }
+        in
+        let targets =
+          List.map (P_stack.targets item) ~f:(function
+            | P_action.Target.Player s -> Target.Player (P_seat.to_int s)
+            | Permanent cid -> Target.Object (P_ids.Card_instance_id.to_int cid)
+            | Stack_item sid -> Target.Stack_item (P_ids.Stack_item_id.to_int sid))
+        in
+        { View.Visible_stack_item.id = P_ids.Stack_item_id.to_int item.stack_id
+        ; controller = P_seat.to_int item.controller
+        ; kind
+        ; card_id = Some cid
+        ; card = None
+        ; label
+        ; targets
+        })
   in
   let stack_arrows =
     List.concat_map stack ~f:(fun (item : View.Visible_stack_item.t) ->
@@ -1742,15 +1821,15 @@ let project_view_interned ~catalog ~(viewer : Viewer.t) t
   let attack_arrows =
     Cr_engine.Inspect.combat_attackers t.engine
     |> List.map ~f:(fun (attacker, defender) ->
-      { Arrow.source = Arrow_source.Object (P_ids.Card_instance_id.to_int attacker)
+      { Arrow.source = Arrow_source.Object (project_id attacker)
       ; target = Target.Player (P_seat.to_int defender)
       })
   in
   let block_arrows =
     Cr_engine.Inspect.combat_blockers t.engine
     |> List.map ~f:(fun (blocker, attacker) ->
-      { Arrow.source = Arrow_source.Object (P_ids.Card_instance_id.to_int blocker)
-      ; target = Target.Object (P_ids.Card_instance_id.to_int attacker)
+      { Arrow.source = Arrow_source.Object (project_id blocker)
+      ; target = Target.Object (project_id attacker)
       })
   in
   let arrows = stack_arrows @ attack_arrows @ block_arrows in
@@ -1845,13 +1924,103 @@ let current_decision_id t seat =
   (t.decision_serials.(seat) * Array.length t.decision_serials) + seat
 ;;
 
+module Public_rules_snapshot = struct
+  type player_public =
+    { proto_seat : P_seat.t
+    ; seat_idx : int
+    ; alive : bool
+    ; open_mana_sources : int
+    ; mana_pool : (string * int) list
+    }
+
+  type snapshot =
+    { owner_session : t
+    ; version : int
+    ; last_event_seq : int
+    ; engine_events_len : int
+    ; players : player_public list
+    ; raw_attackers : (P_ids.Card_instance_id.t * P_seat.t) list
+    ; raw_blockers : (P_ids.Card_instance_id.t * P_ids.Card_instance_id.t) list
+    ; auto_passes_compressed : int
+    ; mulligan_status : Protocol.Mulligan_seat_status.t list
+    }
+
+  type t = snapshot
+end
+
+let public_rules_snapshot t : Public_rules_snapshot.t =
+  let players =
+    List.map t.seats ~f:(fun ps ->
+      { Public_rules_snapshot.proto_seat = ps
+      ; seat_idx = P_seat.to_int ps
+      ; alive = Cr_engine.Inspect.is_alive t.engine ps
+      ; open_mana_sources = Cr_engine.Inspect.open_mana_sources t.engine ps
+      ; mana_pool = mana_pool_to_alist (Cr_engine.Inspect.mana_pool t.engine ps)
+      })
+  in
+  let raw_attackers = Cr_engine.Inspect.combat_attackers t.engine in
+  let raw_blockers = Cr_engine.Inspect.combat_blockers t.engine in
+  let mulligan_status =
+    Cr_engine.Inspect.mulligan_status t.engine
+    |> List.map ~f:(fun (ps, mulligans_taken, kept) ->
+      { Protocol.Mulligan_seat_status.seat = P_seat.to_int ps; mulligans_taken; kept })
+  in
+  { owner_session = t
+  ; version = t.version
+  ; last_event_seq = t.last_event_seq
+  ; engine_events_len = Cr_engine.Inspect.event_revision t.engine
+  ; players
+  ; raw_attackers
+  ; raw_blockers
+  ; auto_passes_compressed = (Cr_engine.stats t.engine).auto_passes_compressed
+  ; mulligan_status
+  }
+;;
+
 let project_rules_state
       ~(viewer : Viewer.t)
       ~(seats_readiness : Protocol.Rules_seat_readiness.t list)
       ?recovery_notice
+      ?public_snapshot
       t
   : Protocol.Rules_state_view.t
   =
+  let pub =
+    match public_snapshot with
+    | Some (s : Public_rules_snapshot.t) ->
+      if (not (phys_equal s.owner_session t))
+         || s.version <> t.version
+         || s.last_event_seq <> t.last_event_seq
+         || s.engine_events_len <> Cr_engine.Inspect.event_revision t.engine
+      then
+        invalid_arg
+          "Rules_session.project_rules_state: public_snapshot does not match this \
+           session's current state";
+      s
+    | None -> public_rules_snapshot t
+  in
+  let viewer_seat =
+    match viewer with
+    | Viewer.Seat v -> proto_seat_of_int v
+    | Viewer.Spectator -> None
+  in
+  let project_id id =
+    Cr_engine.Inspect.public_id_for_viewer t.engine ~viewer:viewer_seat id
+    |> P_ids.Card_instance_id.to_int
+  in
+  let combat : Protocol.Rules_combat_state.t =
+    { attackers =
+        List.map pub.raw_attackers ~f:(fun (attacker, defender) ->
+          { Protocol.Rules_attack_assignment.attacker = project_id attacker
+          ; defender = P_seat.to_int defender
+          })
+    ; blockers =
+        List.map pub.raw_blockers ~f:(fun (blocker, attacker) ->
+          { Protocol.Rules_block_assignment.blocker = project_id blocker
+          ; attacker = project_id attacker
+          })
+    }
+  in
   let awaiting_seat, decision, playable_card_ids = decision_for_viewer t viewer in
   let playable_library_top_id =
     match viewer, playable_card_ids with
@@ -1903,17 +2072,18 @@ let project_rules_state
     | Viewer.Spectator -> None, false
   in
   let players_meta =
-    List.map t.seats ~f:(fun ps ->
-      let seat_idx = P_seat.to_int ps in
+    List.map pub.players ~f:(fun pp ->
+      let ps = pp.proto_seat in
+      let seat_idx = pp.seat_idx in
       let is_owner =
         match viewer with
         | Viewer.Seat v -> v = seat_idx
         | Viewer.Spectator -> false
       in
       { Protocol.Rules_player_meta.seat = seat_idx
-      ; alive = Cr_engine.Inspect.is_alive t.engine ps
-      ; open_mana_sources = Cr_engine.Inspect.open_mana_sources t.engine ps
-      ; mana_pool = mana_pool_to_alist (Cr_engine.Inspect.mana_pool t.engine ps)
+      ; alive = pp.alive
+      ; open_mana_sources = pp.open_mana_sources
+      ; mana_pool = pp.mana_pool
       ; wishboard =
           if is_owner then
             List.map (Cr_engine.Inspect.wishboard t.engine ps) ~f:Cr_types.Cr_object.physical_name
@@ -1927,27 +2097,6 @@ let project_rules_state
           else None
       ; hold_priority = if is_owner then Cr_engine.Inspect.hold_priority t.engine ps else false
       })
-  in
-  let combat : Protocol.Rules_combat_state.t =
-    { attackers =
-        Cr_engine.Inspect.combat_attackers t.engine
-        |> List.map ~f:(fun (attacker, defender) ->
-          { Protocol.Rules_attack_assignment.attacker =
-              P_ids.Card_instance_id.to_int attacker
-          ; defender = P_seat.to_int defender
-          })
-    ; blockers =
-        Cr_engine.Inspect.combat_blockers t.engine
-        |> List.map ~f:(fun (blocker, attacker) ->
-          { Protocol.Rules_block_assignment.blocker = P_ids.Card_instance_id.to_int blocker
-          ; attacker = P_ids.Card_instance_id.to_int attacker
-          })
-    }
-  in
-  let mulligan_status =
-    Cr_engine.Inspect.mulligan_status t.engine
-    |> List.map ~f:(fun (ps, mulligans_taken, kept) ->
-      { Protocol.Mulligan_seat_status.seat = P_seat.to_int ps; mulligans_taken; kept })
   in
   { Protocol.Rules_state_view.mode = Protocol.Rules_mode.Rules_enforced
   ; phase = t.phase
@@ -1966,8 +2115,8 @@ let project_rules_state
   ; my_hold_priority
   ; players_meta
   ; combat
-  ; auto_passes_compressed = (Cr_engine.stats t.engine).auto_passes_compressed
-  ; mulligan_status
+  ; auto_passes_compressed = pub.auto_passes_compressed
+  ; mulligan_status = pub.mulligan_status
   ; recovery_notice
   }
 ;;
@@ -2017,10 +2166,11 @@ let preview_payment t ~seat ~decision_id (payment : Protocol.Payment_request.t)
   (* Synchronous, with no advance, event flush, journal, or broadcast. Return
      only the costs to the requesting player, never the speculative view. *)
   I.with_saved_state t.engine ~f:(fun engine ->
-    let is_activation =
+    let is_activation, is_special_action =
       match I.payment_kind engine ~index:payment.index with
-      | Some `Ability -> true
-      | None | Some (`Spell | `Special) -> false
+      | Some `Ability -> true, false
+      | Some `Special -> false, true
+      | None | Some `Spell -> false, false
     in
     let life = I.life engine actor in
     let controlled =
@@ -2035,7 +2185,10 @@ let preview_payment t ~seat ~decision_id (payment : Protocol.Payment_request.t)
     let after = I.evaluated_battlefield engine in
     let tapped, spent =
       List.partition_map controlled ~f:(fun (id, was_tapped) ->
-        let number = P_ids.Card_instance_id.to_int id in
+        let number =
+          I.public_id_for_viewer engine ~viewer:(Some actor) id
+          |> P_ids.Card_instance_id.to_int
+        in
         if not (Map.mem after id)
         then Second number
         else
@@ -2051,6 +2204,7 @@ let preview_payment t ~seat ~decision_id (payment : Protocol.Payment_request.t)
     ; open_sources = I.open_mana_sources engine actor
     ; needs_choice = Option.is_some (I.pending_prompt engine)
     ; is_activation
+    ; is_special_action
     })
 ;;
 
@@ -2318,6 +2472,8 @@ let export_persisted_state t : Persisted_state.t =
   ; chat_messages = List.rev t.chat_messages_rev
   ; expected_outcome
   ; round_mulligans = true
+  ; face_down_id_encoding = Some t.face_down_id_encoding
+  ; legacy_pre_track_b_until_step = t.legacy_pre_track_b_until_step
   ; snapshot_step_count = Some (List.length steps)
   ; snapshot_step_digest = Some (Quadrille_pod.Replay_journal.compute_step_digest steps)
   ; snapshot_engine_event_count
@@ -2331,6 +2487,9 @@ let replay_recorded_steps_into_session
       ~(chat_messages : Persisted_state.Chat_message.t list)
       ~(expected_outcome : P_event.Game_outcome.t option)
       ~round_mulligans
+      ~public_face_down_ids
+      ~(legacy_pre_track_b_until_step : int option)
+      ~legacy_at_exact_cutoff
       ~(snapshot_step_count : int option)
       ~(snapshot_step_digest : string option)
       ~(snapshot_engine_event_count : int option)
@@ -2417,16 +2576,7 @@ let replay_recorded_steps_into_session
               ; created_seq = t.last_event_seq
               }
             in
-            let register_for_seat target_seat =
-              let sidx = P_seat.to_int target_seat in
-              Option.iter t.bot_configs.(sidx) ~f:(fun b ->
-                b.social_ledger
-                <- P_talk.Social_ledger.record_deal b.social_ledger deal;
-                b.heuristic_agent.on_deal_agreed ~deal;
-                Option.iter b.llm_agent ~f:(fun llm -> llm.on_deal_agreed ~deal))
-            in
-            register_for_seat proposer;
-            register_for_seat seat)
+            record_public_deal_in_session t deal)
        | _ -> ())
     | _ -> ()
   in
@@ -2451,6 +2601,17 @@ let replay_recorded_steps_into_session
       let%bind () =
         if idx > 0 && idx mod 100 = 0 then Scheduler.yield () else return ()
       in
+      let legacy_now =
+        Option.exists legacy_pre_track_b_until_step ~f:(fun cutoff -> idx < cutoff)
+      in
+      Cr_engine.Inspect.set_legacy_pre_track_b_rules t.engine legacy_now;
+      (* Only translate pre-#09 physical combat IDs for historical steps strictly before
+         [legacy_pre_track_b_until_step]; live post-migration steps use opaque public IDs
+         strictly (Review #16 P1 #1). *)
+      let step_public_face_down_ids =
+        public_face_down_ids
+        || Option.exists legacy_pre_track_b_until_step ~f:(fun cutoff -> idx >= cutoff)
+      in
       let pre_opening_info =
         match step with
         | Quadrille_pod.Replay_journal.Recorded_step.Action_step { seat; _ } ->
@@ -2461,7 +2622,12 @@ let replay_recorded_steps_into_session
         | _ -> None
       in
       (match Quadrille_pod.Replay_journal.apply_recorded_step
-               ~round_mulligans t.engine ~in_talk_window ~idx step with
+               ~round_mulligans
+               ~public_face_down_ids:step_public_face_down_ids
+               t.engine
+               ~in_talk_window
+               ~idx
+               step with
        | Error _ as err -> return err
        | Ok () ->
          (match pre_opening_info, step with
@@ -2505,6 +2671,11 @@ let replay_recorded_steps_into_session
   match%map replay with
   | Error _ as err -> err
   | Ok () ->
+    let legacy_finalize =
+      Option.exists legacy_pre_track_b_until_step ~f:(fun cutoff ->
+        if legacy_at_exact_cutoff then total_steps <= cutoff else total_steps < cutoff)
+    in
+    Cr_engine.Inspect.set_legacy_pre_track_b_rules t.engine legacy_finalize;
     let finalize_res =
       match expected_outcome with
       | Some exp_out ->
@@ -2604,21 +2775,54 @@ let replay_recorded_steps_into_session
                   actual_len
                   snap_ev_cnt)
            else (
+             let legacy_counters = not (String.is_prefix expected_digest ~prefix:"v2:") in
              let actual_digest =
                Quadrille_pod.Replay_journal.snapshot_digest
-                 ~legacy_counters:(not (String.is_prefix expected_digest ~prefix:"v2:"))
+                 ~legacy_counters
                  (List.take trace snap_ev_cnt)
              in
              if String.equal actual_digest expected_digest
              then Ok ()
-             else
-               Error
-                 (sprintf
-                    "Replayed engine event digest mismatch at %d events (expected %s, got \
-                     %s)"
-                    snap_ev_cnt
-                    expected_digest
-                    actual_digest))
+             else (
+               let overrides = Cr_engine.Inspect.legacy_summary_overrides t.engine in
+               if not (Map.is_empty overrides)
+               then (
+                 let legacy_events =
+                   List.map (Cr_engine.events t.engine) ~f:(fun ev ->
+                     match ev.payload, Map.find overrides ev.seq with
+                     | Stack_resolved sr, Some legacy_summary ->
+                       { ev with
+                         payload =
+                           Stack_resolved { sr with effect_summary = legacy_summary }
+                       }
+                     | _ -> ev)
+                 in
+                 let legacy_trace =
+                   Quadrille_pod.Replay_journal.engine_event_trace legacy_events
+                 in
+                 let legacy_digest =
+                   Quadrille_pod.Replay_journal.snapshot_digest
+                     ~legacy_counters
+                     (List.take legacy_trace snap_ev_cnt)
+                 in
+                 if String.equal legacy_digest expected_digest
+                 then Ok ()
+                 else
+                   Error
+                     (sprintf
+                        "Replayed engine event digest mismatch at %d events (expected %s, \
+                         got %s)"
+                        snap_ev_cnt
+                        expected_digest
+                        actual_digest))
+               else
+                 Error
+                   (sprintf
+                      "Replayed engine event digest mismatch at %d events (expected %s, \
+                       got %s)"
+                      snap_ev_cnt
+                      expected_digest
+                      actual_digest)))
          | _ -> Ok ()
        in
        (match digest_res with
@@ -2663,70 +2867,207 @@ let restore
       ; bot
       })
   in
-  match%bind
-    create
-      ~room_code
-      ~seed:persisted.seed
-      ~max_turns:persisted.max_turns
-      ~initial_version:persisted.initial_version
-      ~initial_log_id:persisted.initial_log_id
-      ~bot_think_delay
-      ~extra_defs
-      ~seats
-      ~on_update
-      ~on_bots_changed
-      ~on_persist_event:(fun _ -> ())
-      ()
-  with
-  | Error _ as err -> return err
-  | Ok session ->
-    (match%map
-       replay_recorded_steps_into_session
-         session
-         ~steps:persisted.steps
-         ~chat_messages:persisted.chat_messages
-         ~expected_outcome:persisted.expected_outcome
-         ~round_mulligans:persisted.round_mulligans
-         ~snapshot_step_count:persisted.snapshot_step_count
-         ~snapshot_step_digest:persisted.snapshot_step_digest
-         ~snapshot_engine_event_count:persisted.snapshot_engine_event_count
-         ~snapshot_event_digest:persisted.snapshot_event_digest
-     with
-     | Error _ as err ->
-       session.closed <- true;
-       err
-     | Ok () ->
-       let floor_version =
-         persisted.initial_version
-         + List.length persisted.steps
-         + List.length persisted.chat_messages
+  let total_steps = List.length persisted.steps in
+  let restore_with_encoding_once
+        ?(legacy_pre_track_b_until_step = persisted.legacy_pre_track_b_until_step)
+        ?(legacy_at_exact_cutoff = true)
+        (encoding : Quadrille_pod.Replay_journal.Face_down_id_encoding.t)
+    =
+    match%bind
+      create
+        ~room_code
+        ~seed:persisted.seed
+        ~max_turns:persisted.max_turns
+        ~initial_version:persisted.initial_version
+        ~initial_log_id:persisted.initial_log_id
+        ~bot_think_delay
+        ~extra_defs
+        ~seats
+        ~on_update
+        ~on_bots_changed
+        ~on_persist_event:(fun _ -> ())
+        ()
+    with
+    | Error _ as err -> return err
+    | Ok session ->
+      session.face_down_id_encoding <- encoding;
+      session.legacy_pre_track_b_until_step <- legacy_pre_track_b_until_step;
+      Quadrille_pod.Replay_journal.Recorder.set_face_down_id_encoding
+        session.recorder
+        encoding;
+      Quadrille_pod.Replay_journal.Recorder.set_legacy_pre_track_b_until_step
+        session.recorder
+        legacy_pre_track_b_until_step;
+      Cr_engine.Inspect.set_public_id_allocator
+        session.engine
+        (match encoding with
+         | Shared_card_allocator -> `Shared_card_no_foretell
+         | Physical_legacy | Disjoint_public_ids_v1 -> `Disjoint_no_foretell
+         | Disjoint_public_ids | Disjoint_public_ids_v2 -> `Disjoint_all);
+      Cr_engine.Inspect.set_record_legacy_summaries
+        session.engine
+        (match encoding with
+         | Physical_legacy | Shared_card_allocator | Disjoint_public_ids_v1 ->
+           Some `Pre_redacted
+         | Disjoint_public_ids -> Some `Ba0d59a
+         | Disjoint_public_ids_v2 -> None);
+      let public_face_down_ids =
+        match encoding with
+        | Physical_legacy -> false
+        | Shared_card_allocator
+        | Disjoint_public_ids_v1
+        | Disjoint_public_ids
+        | Disjoint_public_ids_v2 -> true
+      in
+      (match%map
+         replay_recorded_steps_into_session
+           session
+           ~steps:persisted.steps
+           ~chat_messages:persisted.chat_messages
+           ~expected_outcome:persisted.expected_outcome
+           ~round_mulligans:persisted.round_mulligans
+           ~public_face_down_ids
+           ~legacy_pre_track_b_until_step
+           ~legacy_at_exact_cutoff
+           ~snapshot_step_count:persisted.snapshot_step_count
+           ~snapshot_step_digest:persisted.snapshot_step_digest
+           ~snapshot_engine_event_count:persisted.snapshot_engine_event_count
+           ~snapshot_event_digest:persisted.snapshot_event_digest
+       with
+       | Error _ as err ->
+         session.closed <- true;
+         err
+       | Ok () ->
+         (* Replay verification is complete: clear the verification-only legacy summary
+            override buffer AND switch live play to current Track B rules while keeping
+            [legacy_pre_track_b_until_step] recorded for future re-saves/replays
+            (Review #12 P1 #1). *)
+         Cr_engine.Inspect.set_record_legacy_summaries session.engine None;
+         Cr_engine.Inspect.set_legacy_pre_track_b_rules session.engine false;
+         let floor_version =
+           persisted.initial_version
+           + List.length persisted.steps
+           + List.length persisted.chat_messages
+         in
+         session.version
+         <- Int.max
+              (Option.value persisted.current_version ~default:persisted.initial_version)
+              floor_version;
+         let is_active =
+           Protocol.Rules_game_phase.equal session.phase Protocol.Rules_game_phase.Active
+         in
+         List.iter persisted.seats ~f:(fun s ->
+           match s.bot with
+           | None -> ()
+           | Some b ->
+             if s.seat >= 0 && s.seat < Array.length session.bot_configs
+             then
+               Option.iter session.bot_configs.(s.seat) ~f:(fun bot ->
+                 if b.paused
+                 then (
+                   bot.paused <- true;
+                   bot.auto_paused <- false;
+                   bot.status <- "Paused")
+                 else if start_bots_auto_paused && is_active
+                 then (
+                   bot.paused <- true;
+                   bot.auto_paused <- true;
+                   bot.status <- "Paused (Idle)")));
+         session.on_persist_event <- on_persist_event;
+         Ok session)
+  in
+  let restore_with_encoding
+        ?(legacy_pre_track_b_until_step = persisted.legacy_pre_track_b_until_step)
+        encoding
+    =
+    match%bind
+      restore_with_encoding_once
+        ~legacy_pre_track_b_until_step
+        ~legacy_at_exact_cutoff:true
+        encoding
+    with
+    | Ok _ as ok -> return ok
+    | Error first_err ->
+      if Option.exists legacy_pre_track_b_until_step ~f:(fun cutoff ->
+           Int.equal total_steps cutoff)
+      then (
+        match%map
+          restore_with_encoding_once
+            ~legacy_pre_track_b_until_step
+            ~legacy_at_exact_cutoff:false
+            encoding
+        with
+        | Ok _ as ok -> ok
+        | Error _ -> Error first_err)
+      else return (Error first_err)
+  in
+  match persisted.legacy_pre_track_b_until_step with
+  | Some cutoff when cutoff < 0 || cutoff > total_steps ->
+    return
+      (Error
+         (sprintf
+            "Invalid legacy_pre_track_b_until_step %d (expected 0..%d)"
+            cutoff
+            total_steps))
+  | _ ->
+    (match persisted.face_down_id_encoding with
+     | Some Disjoint_public_ids ->
+       (match%bind restore_with_encoding Disjoint_public_ids with
+        | Ok _ as ok -> return ok
+        | Error first_err ->
+          (match%map restore_with_encoding Disjoint_public_ids_v1 with
+           | Ok _ as ok -> ok
+           | Error _ -> Error first_err))
+     | Some Physical_legacy ->
+       (* Saves emitted by intermediate commits (e.g. 7ee197f) may carry
+          [Some Physical_legacy] with [legacy_pre_track_b_until_step = None]; infer a
+          cutoff at [total_steps] first so restored sessions migrate their physical-ID
+          boundary cleanly before any post-migration live steps are appended
+          (Review #17 P1 #1). *)
+       let legacy_cutoff =
+         match persisted.legacy_pre_track_b_until_step with
+         | Some _ as explicit -> explicit
+         | None -> Some total_steps
        in
-       session.version
-       <- Int.max
-            (Option.value persisted.current_version ~default:persisted.initial_version)
-            floor_version;
-       let is_active =
-         Protocol.Rules_game_phase.equal session.phase Protocol.Rules_game_phase.Active
+       (match%bind
+          restore_with_encoding ~legacy_pre_track_b_until_step:legacy_cutoff Physical_legacy
+        with
+        | Ok _ as ok -> return ok
+        | Error first_err ->
+          if Option.is_some persisted.legacy_pre_track_b_until_step
+          then return (Error first_err)
+          else (
+            match%map restore_with_encoding Physical_legacy with
+            | Ok _ as ok -> ok
+            | Error _ -> Error first_err))
+     | Some encoding -> restore_with_encoding encoding
+     | None ->
+       (* Unversioned saves (no [face_down_id_encoding]) predate Track B; prefer
+          pre-Track-B [Physical_legacy] across ALL recorded steps (including any
+          historical WAL entries after [snapshot_step_count]) before falling back to
+          newer unversioned formats (Review #13 P1 #1). *)
+       let legacy_cutoff =
+         match persisted.legacy_pre_track_b_until_step with
+         | Some _ as explicit -> explicit
+         | None -> Some total_steps
        in
-       List.iter persisted.seats ~f:(fun s ->
-         match s.bot with
-         | None -> ()
-         | Some b ->
-           if s.seat >= 0 && s.seat < Array.length session.bot_configs
-           then
-             Option.iter session.bot_configs.(s.seat) ~f:(fun bot ->
-               if b.paused
-               then (
-                 bot.paused <- true;
-                 bot.auto_paused <- false;
-                 bot.status <- "Paused")
-               else if start_bots_auto_paused && is_active
-               then (
-                 bot.paused <- true;
-                 bot.auto_paused <- true;
-                 bot.status <- "Paused (Idle)")));
-       session.on_persist_event <- on_persist_event;
-       Ok session)
+       (match%bind
+          restore_with_encoding ~legacy_pre_track_b_until_step:legacy_cutoff Physical_legacy
+        with
+        | Ok _ as ok -> return ok
+        | Error first_err ->
+          (match%bind restore_with_encoding Physical_legacy with
+           | Ok _ as ok -> return ok
+           | Error _ ->
+             (match%bind restore_with_encoding Shared_card_allocator with
+              | Ok _ as ok -> return ok
+              | Error _ ->
+                (match%bind restore_with_encoding Disjoint_public_ids_v1 with
+                 | Ok _ as ok -> return ok
+                 | Error _ ->
+                   (match%map restore_with_encoding Disjoint_public_ids_v2 with
+                    | Ok _ as ok -> ok
+                    | Error _ -> Error first_err))))))
 ;;
 
 let verify_replay_journal ?check_invariants journal =
@@ -2758,4 +3099,6 @@ module For_testing = struct
     then Option.map t.bot_configs.(seat) ~f:(fun b -> b.social_ledger)
     else None
   ;;
+
+  let record_public_deal = record_public_deal_in_session
 end

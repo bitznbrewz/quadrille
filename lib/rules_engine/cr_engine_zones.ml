@@ -113,7 +113,7 @@ let remove_from_combat t id =
       | target -> target)
 ;;
 
-let unlink_from_zone t (obj : Cr_object.t) =
+let unlink_from_zone ?(skip_library_unlink = false) t (obj : Cr_object.t) =
   let id = obj.id in
   (* CR 400.7. Casting and land entry both come through here, including
      paths which deliberately skip the ordinary zone-change reset. *)
@@ -134,7 +134,12 @@ let unlink_from_zone t (obj : Cr_object.t) =
   let owner_p = player t obj.owner in
   let drop xs = List.filter xs ~f:(fun x -> not (Ids.Card_instance_id.equal x id)) in
   match obj.zone with
-  | Library -> owner_p.library <- drop owner_p.library
+  | Library ->
+    if not skip_library_unlink
+    then (
+      match owner_p.library with
+      | hd :: tl when Ids.Card_instance_id.equal hd id -> owner_p.library <- tl
+      | xs -> owner_p.library <- drop xs)
   | Attraction_deck -> owner_p.attraction_deck <- drop owner_p.attraction_deck
   | Junkyard -> owner_p.junkyard <- drop owner_p.junkyard
   | Wishboard -> owner_p.wishboard <- drop owner_p.wishboard
@@ -315,6 +320,7 @@ let prune_source_history t =
 
 let fire_matching_triggers
   ~(eval : Evaluated_characteristics.t Ids.Card_instance_id.Map.t)
+  ?world
   t
   ~matches
   ?(trigger_amount = 0)
@@ -341,7 +347,19 @@ let fire_matching_triggers
     | Some obj, Some ev when not obj.phased_out && not ev.abilities_removed ->
       let def = active_rules t ev in
       List.iteri def.triggers ~f:(fun index trig ->
-        let ctx = filter_context ~source:obj ~trigger_amount t ~eval ~controller:ev.controller in
+        let ctx =
+          match world with
+          | Some world ->
+            { Eval_filter.world
+            ; controller = ev.controller
+            ; source = Some obj
+            ; affected = None
+            ; x = 0
+            ; trigger_amount
+            }
+          | None ->
+            filter_context ~source:obj ~trigger_amount t ~eval ~controller:ev.controller
+        in
         let trigger_amount =
           Option.value_map amount_for ~default:trigger_amount ~f:(fun f -> f ctx trig.event)
         in
@@ -1107,6 +1125,7 @@ let place_entries t entries =
     obj.controller <- entry.entering_controller;
     obj.visibility <- (if obj.face_down then Only [ obj.controller ] else Public);
     obj.timestamp <- next_ts t;
+    refresh_public_id_timestamp t obj;
     obj.tapped <- entry.tapped;
     obj.entered_this_turn <- true;
     obj.summoning_sick <- true;
@@ -1117,9 +1136,12 @@ let place_entries t entries =
   entered_together t (List.map entries ~f:(fun entry -> object_of entry, entry.request.was_cast))
 ;;
 
-let describe_entry t (entry : Z.entry) =
+let describe_entry t ~viewer (entry : Z.entry) =
   let id = entry.request.card in
-  sprintf "%s (#%d)" (Cr_object.name (obj_exn t id)) (Ids.Card_instance_id.to_int id)
+  sprintf
+    "%s (#%d)"
+    (Cr_object.name (obj_exn t id))
+    (Ids.Card_instance_id.to_int (projected_id t ~viewer id))
 ;;
 
 let rec order_entries t (order : Z.entry_order) =
@@ -1139,7 +1161,7 @@ let rec order_entries t (order : Z.entry_order) =
          seat
          (question_with_prior order.announced question)
          group
-         ~describe:(describe_entry t)
+         ~describe:(describe_entry t ~viewer:(Some seat))
          (Zone_choice (Order_entries (order, seat, group))))
 ;;
 
@@ -1412,7 +1434,7 @@ and land_entry t batch (entry : Z.entry) (cond : Dsl.Land_etb_condition.t) name 
         ~min:0
         ~max:1
         eligible
-        (Zone_choice (Entry_reveal (batch, entry, eligible)))
+        (Zone_choice (Entry_reveal (batch, entry, types, eligible)))
   | _ -> finish_entry t batch entry
 ;;
 
@@ -1576,14 +1598,46 @@ let destination ~rules (obj : Cr_object.t) to_zone =
   | _ -> to_zone
 ;;
 
-let graveyard_arrival t (card : Cr_object.t) =
-  fire_matching_triggers t ~eval:(evaluate_battlefield t) ~affected_seat:(Some card.owner)
-    ~matches:(fun ctx -> function
-      | Graveyard_move (`Entering, who, filter) ->
-        Eval_filter.player ctx who card.owner
-        && Eval_filter.matches ctx filter card (characteristics t card)
-      | _ -> false) ()
+let graveyard_arrivals t (cards : Cr_object.t list) =
+  if not (List.is_empty cards)
+  then (
+    let eval = evaluate_battlefield t in
+    let has_watcher =
+      List.exists t.battlefield ~f:(fun id ->
+        match find_obj t id, Map.find eval id with
+        | Some obj, Some ev when (not obj.phased_out) && not ev.abilities_removed ->
+          List.exists (active_rules t ev).triggers ~f:(fun trig ->
+            match trig.event with
+            | Graveyard_move (`Entering, _, _) -> true
+            | _ -> false)
+        | _ -> false)
+    in
+    if has_watcher
+    then (
+      let world = filter_world t eval in
+      List.iter cards ~f:(fun card ->
+        let card_ev =
+          if Zone.equal card.zone Graveyard
+          then (
+            match world.graveyard_entry card.owner card.id with
+            | Some (_, resolved_ev) -> resolved_ev
+            | None -> characteristics t card)
+          else characteristics t card
+        in
+        fire_matching_triggers
+          t
+          ~eval
+          ~world
+          ~affected_seat:(Some card.owner)
+          ~matches:(fun ctx -> function
+            | Graveyard_move (`Entering, who, filter) ->
+              Eval_filter.player ctx who card.owner
+              && Eval_filter.matches ctx filter card card_ev
+            | _ -> false)
+          ())))
 ;;
+
+let graveyard_arrival t (card : Cr_object.t) = graveyard_arrivals t [ card ]
 
 let move_one
   t
@@ -1593,6 +1647,7 @@ let move_one
   ?(to_top = true)
   ?(from_destroy = false)
   ?(is_cost = false)
+  ?(skip_library_unlink = false)
   ?activating
   ?prepared_destination
   ?(on_departure = fun id -> return_linked_exiles t [ id ])
@@ -1631,7 +1686,7 @@ let move_one
       if Zone.equal final_to_zone Graveyard then death_triggers t ~before obj;
       fire_departure_triggers t ~before obj);
     leaving_battlefield t ~before obj);
-  unlink_from_zone t obj;
+  unlink_from_zone ~skip_library_unlink t obj;
   (* CR 400.7: An object that changes zones becomes a new object with no memory of
      continuous effects targeting it (e.g., Zedruu Set_controller) or generated by it
      while on the battlefield (e.g., MDFC Copy_oracle). *)
@@ -1643,22 +1698,32 @@ let move_one
     remember_source t obj ~characteristics:(Map.find before obj.id) ~was_attached_to
       ~became:new_timestamp ~activating);
   (* CR 712.6a and 708. Face-down and alternate faces revert on leaving play. *)
+  retire_public_id t obj;
   Cr_object.reset_for_zone_change obj ~new_zone:final_to_zone ~new_timestamp;
   let owner_p = player t obj.owner in
   (match final_to_zone with
    | Library ->
      owner_p.library
-     <- (if to_top then obj.id :: owner_p.library else owner_p.library @ [ obj.id ])
+     <- (if to_top then obj.id :: owner_p.library else owner_p.library @ [ obj.id ]);
+     if obj.is_token then t.departed_tokens <- obj.id :: t.departed_tokens
    | Attraction_deck -> owner_p.attraction_deck <- obj.id :: owner_p.attraction_deck
    | Junkyard -> owner_p.junkyard <- obj.id :: owner_p.junkyard
    | Wishboard -> owner_p.wishboard <- obj.id :: owner_p.wishboard
-   | Hand -> owner_p.hand <- obj.id :: owner_p.hand
+   | Hand ->
+     owner_p.hand <- obj.id :: owner_p.hand;
+     if obj.is_token then t.departed_tokens <- obj.id :: t.departed_tokens
    | Battlefield -> t.battlefield <- obj.id :: t.battlefield
    | Graveyard ->
      owner_p.graveyard <- obj.id :: owner_p.graveyard;
-     if not obj.is_token then on_graveyard obj
-   | Exile -> owner_p.exile <- obj.id :: owner_p.exile
-   | Command -> owner_p.command_zone <- obj.id :: owner_p.command_zone
+     if obj.is_token
+     then t.departed_tokens <- obj.id :: t.departed_tokens
+     else on_graveyard obj
+   | Exile ->
+     owner_p.exile <- obj.id :: owner_p.exile;
+     if obj.is_token then t.departed_tokens <- obj.id :: t.departed_tokens
+   | Command ->
+     owner_p.command_zone <- obj.id :: owner_p.command_zone;
+     if obj.is_token then t.departed_tokens <- obj.id :: t.departed_tokens
    | Stack | Outside_game -> ());
   (* CR 610.3. The link was established at resolution. It survives a
      subsequent name change or loss of the ability that created it. *)
@@ -1799,8 +1864,12 @@ let graveyard_order t seat cards indices =
   let chosen = select (List.rev cards) indices in
   (* CR 400.6, 708.9. Other players see a departing face only on the move. *)
   let public_label id =
-    if (obj_exn t id).face_down
-    then sprintf "Face-down creature (#%d)" (Ids.Card_instance_id.to_int id)
+    let obj = obj_exn t id in
+    if obj.face_down
+    then
+      sprintf
+        "Face-down creature (#%d)"
+        (Ids.Card_instance_id.to_int (Option.value obj.public_id ~default:id))
     else graveyard_label t id
   in
   let notice =
@@ -1845,12 +1914,32 @@ let move_group t ~before ?on_departures ?(graveyard_orders = []) moves ~f =
     then death_triggers t ~before obj);
   List.iter moves ~f:(fun (obj, _) ->
     if Zone.equal obj.zone Battlefield then fire_departure_triggers t ~before obj);
+  (* Bulk-unlink batched Library cards in one O(L) pass per owner so committing N milled
+     cards in any order (including canonically sorted IDs after graveyard announcement)
+     avoids O(N * L) repeated library scans (Review #15 P2). *)
+  let bulk_lib_unlinked =
+    let by_owner = Seat.Table.create () in
+    List.iter moves ~f:(fun ((obj : Cr_object.t), _) ->
+      if Zone.equal obj.zone Library
+      then Hashtbl.add_multi by_owner ~key:obj.owner ~data:obj.id);
+    let unlinked = Ids.Card_instance_id.Hash_set.create () in
+    (* @deterministic-order-ok: independent per-owner library filtering *)
+    Hashtbl.iteri by_owner ~f:(fun ~key:owner ~data:ids ->
+      if List.length ids > 2
+      then (
+        let drop_set = Ids.Card_instance_id.Hash_set.of_list ids in
+        let p = player t owner in
+        p.library <- List.filter p.library ~f:(fun id -> not (Hash_set.mem drop_set id));
+        List.iter ids ~f:(Hash_set.add unlinked)));
+    unlinked
+  in
   let departures = ref [] in
   let on_departure id = departures := id :: !departures in
   let arrivals = ref [] in
   let on_graveyard card = arrivals := card :: !arrivals in
-  let control_ended = List.fold moves ~init:false ~f:(fun changed move ->
-    let _, ended = f ~on_departure ~on_graveyard move in
+  let control_ended = List.fold moves ~init:false ~f:(fun changed ((obj, _) as move) ->
+    let skip_library_unlink = Hash_set.mem bulk_lib_unlinked obj.id in
+    let _, ended = f ~skip_library_unlink ~on_departure ~on_graveyard move in
     ended || changed)
   in
   (* Keep move events and trigger discovery independent of the chosen order. *)
@@ -1859,8 +1948,10 @@ let move_group t ~before ?on_departures ?(graveyard_orders = []) moves ~f =
     let placed = Ids.Card_instance_id.Set.of_list ids in
     p.graveyard <- ids @ List.filter p.graveyard ~f:(fun id -> not (Set.mem placed id)));
   (* CR 603.6c, 603.10a. "From anywhere" triggers check after the
-     whole move. A dying source cannot see earlier cards in the group. *)
-  List.iter (List.rev !arrivals) ~f:(graveyard_arrival t);
+     whole move. A dying source cannot see earlier cards in the group.
+     Share one battlefield evaluation and filter_world across the entire batch
+     so milling N CDA cards with a graveyard watcher stays O(N) (Review #12 P2 #8). *)
+  graveyard_arrivals t (List.rev !arrivals);
   match on_departures with
   | Some finish -> finish ~before ~departures:!departures
   | None ->
@@ -1886,7 +1977,7 @@ let commit_moves t (batch : Z.moves) graveyard_orders =
     ~before
     ~graveyard_orders
     moves
-    ~f:(fun ~on_departure ~on_graveyard (obj, to_zone) ->
+    ~f:(fun ~skip_library_unlink ~on_departure ~on_graveyard (obj, to_zone) ->
       move_one
         t
         ~before
@@ -1894,6 +1985,7 @@ let commit_moves t (batch : Z.moves) graveyard_orders =
         ~to_zone
         ~to_top:batch.to_top
         ~is_cost:batch.is_cost
+        ~skip_library_unlink
         ~prepared_destination:to_zone
         ~on_departure
         ~on_graveyard
@@ -2173,6 +2265,7 @@ let allocate_token t ~zone ~controller (printed, tapped) =
     ; summoning_sick = true
     ; phased_out = false
     ; face_down = false
+    ; public_id = None
     ; prepared = false
     ; prepared_from = None
     ; counters = Counter_kind.Map.empty
@@ -2794,6 +2887,7 @@ let eliminate_players t losses ~before ~departures =
         remember_source t o ~characteristics:(Map.find before id)
           ~was_attached_to:(Map.find departing_attachments id)
           ~became:new_timestamp ~activating:None;
+      retire_public_id t o;
       Cr_object.reset_for_zone_change o ~new_zone:Outside_game ~new_timestamp);
     let departed_ids = Set.union all_owned_ids (update_control t ~before) in
     (* CR 800.4a. A spell cast from a surviving player's graveyard (The
@@ -2873,7 +2967,7 @@ let eliminate_players t losses ~before ~departures =
         if (not (player t controller).alive) || not (player t payer).alive
         then clear_pending_prompt ()
       | Some
-          ( Choose_x { action = Cast ({ obj_id; _ }, _) | Activate { obj_id; _ }; _ }
+          ( Choose_x { action = Cast ({ obj_id; _ }, _) | Activate ({ obj_id; _ }, _); _ }
           | Choose_activation_payment { plan = { obj_id; _ }; _ }
           ) ->
         let obj_removed =
@@ -2953,7 +3047,7 @@ let commit_burial t (action : Z.burial) cards graveyard_orders =
       ?on_departures
       ~graveyard_orders
       moves
-      ~f:(fun ~on_departure ~on_graveyard (obj, dest) ->
+      ~f:(fun ~skip_library_unlink ~on_departure ~on_graveyard (obj, dest) ->
         move_one
           t
           ~before
@@ -2961,6 +3055,7 @@ let commit_burial t (action : Z.burial) cards graveyard_orders =
           ~to_zone:Graveyard
           ~from_destroy
           ~is_cost
+          ~skip_library_unlink
           ~prepared_destination:dest
           ~on_departure
           ~on_graveyard
@@ -3046,7 +3141,9 @@ let prepare_sacrifice_cost t ~source_name (cost : Zone_frame.cost) victims =
       (* CR 101.4b, 708.9. Announce public sacrifices, never hidden discards. *)
       let cards =
         List.map victims ~f:(fun card ->
-          card.id, if card.face_down then "Face-down creature" else Cr_object.name card)
+          if card.face_down
+          then Option.value card.public_id ~default:card.id, "Face-down creature"
+          else card.id, Cr_object.name card)
       in
       ignore
         (emit t (Sacrifice_cost_announced { seat; source_name; cards }) : Ids.Event_seq.t);
@@ -3225,13 +3322,13 @@ let add_graveyard_tasks t (round : Z.sba_round) =
   { round with pending }
 ;;
 
-let legend_labels t name options =
+let legend_labels t ~viewer name options =
   List.map options ~f:(fun id ->
     let obj = obj_exn t id in
     sprintf
       "%s (#%d) — %s, owned by %s"
       name
-      (Ids.Card_instance_id.to_int id)
+      (Ids.Card_instance_id.to_int (projected_id t ~viewer id))
       (if obj.tapped then "tapped" else "untapped")
       (Seat.to_string obj.owner))
 ;;
@@ -3260,7 +3357,7 @@ let ask_state_task t (round : Z.sba_round) seat = function
          t
          seat
          (question_with_prior round.announced question)
-         (legend_labels t name options)
+         (legend_labels t ~viewer:(Some seat) name options)
          (Zone_choice decision))
 ;;
 
@@ -3315,7 +3412,7 @@ let answer_state_task t seat (round : Z.sba_round) task indices =
       let i = List.hd_exn indices in
       let losing = List.filteri options ~f:(fun j _ -> i <> j) in
       let losers = List.rev_append losing round.losers in
-      let label = List.nth_exn (legend_labels t name options) i in
+      let label = List.nth_exn (legend_labels t ~viewer:None name options) i in
       let notice = sprintf "%s chose to keep %s." (Seat.to_string seat) label in
       add_graveyard_tasks t { round with announced = notice :: round.announced; losers }
   in
@@ -3501,15 +3598,17 @@ let run_sbas t =
           Evaluated_characteristics.is_creature a && Evaluated_characteristics.is_creature b &&
           Option.equal Ids.Card_instance_id.equal (obj_exn t partner).paired_with (Some id) -> ()
         | _ -> obj.paired_with <- None));
-    let snap = sba_state_snapshot t in
-    if List.exists !seen_states ~f:(equal_sba_snapshot snap)
-    then
-      failwithf
-        "CR 704 SBA fixed-point loop repeated an identical state after %d iterations \
-         (true cycle)"
-        !iters
-        ();
-    seen_states := snap :: !seen_states;
+    if !iters >= 2
+    then (
+      let snap = sba_state_snapshot t in
+      if List.exists !seen_states ~f:(equal_sba_snapshot snap)
+      then
+        failwithf
+          "CR 704 SBA fixed-point loop repeated an identical state after %d iterations \
+           (true cycle)"
+          !iters
+          ();
+      seen_states := snap :: !seen_states);
     changed := false;
     let losses = losing_players t in
     (* CR 104.2a. Do not schedule decisions after a terminal loss. *)
@@ -3519,27 +3618,48 @@ let run_sbas t =
       changed := true;
       ignore (check_game_over t : Event.Game_outcome.t option));
     (* 2. CR 704.5d / CR 111.8: Tokens in non-battlefield zones cease to exist and reset
-       to Outside_game so they can never be returned by LTB exile triggers. *)
-    List.iter (all_seats t) ~f:(fun s ->
-      let p = player t s in
-      let drop_tokens xs =
-        List.filter xs ~f:(fun id ->
-          let obj = obj_exn t id in
-          if obj.is_token
-          then (
-            Cr_object.reset_for_zone_change
-              obj
-              ~new_zone:Outside_game
-              ~new_timestamp:(next_ts t);
-            changed := true;
-            false)
-          else true)
+       to Outside_game so they can never be returned by LTB exile triggers.
+       Only scan player zones when tokens actually departed since the last SBA pass,
+       preserving physical list identity for the battlefield evaluation cache. *)
+    if not (List.is_empty t.departed_tokens)
+    then (
+      let candidates = t.departed_tokens in
+      t.departed_tokens <- [];
+      let has_candidate_in seat zone =
+        List.exists candidates ~f:(fun id ->
+          match find_obj t id with
+          | Some o ->
+            o.is_token && Seat.equal o.owner seat && Zone.equal o.zone zone
+          | None -> false)
       in
-      p.graveyard <- drop_tokens p.graveyard;
-      p.exile <- drop_tokens p.exile;
-      p.hand <- drop_tokens p.hand;
-      p.library <- drop_tokens p.library;
-      p.command_zone <- drop_tokens p.command_zone);
+      let drop_tokens xs =
+        let rec any_token = function
+          | [] -> false
+          | id :: rest -> (obj_exn t id).is_token || any_token rest
+        in
+        if not (any_token xs)
+        then xs
+        else
+          List.filter xs ~f:(fun id ->
+            let obj = obj_exn t id in
+            if obj.is_token
+            then (
+              retire_public_id t obj;
+              Cr_object.reset_for_zone_change
+                obj
+                ~new_zone:Outside_game
+                ~new_timestamp:(next_ts t);
+              changed := true;
+              false)
+            else true)
+      in
+      List.iter (all_seats t) ~f:(fun s ->
+        let p = player t s in
+        if has_candidate_in s Graveyard then p.graveyard <- drop_tokens p.graveyard;
+        if has_candidate_in s Exile then p.exile <- drop_tokens p.exile;
+        if has_candidate_in s Hand then p.hand <- drop_tokens p.hand;
+        if has_candidate_in s Library then p.library <- drop_tokens p.library;
+        if has_candidate_in s Command then p.command_zone <- drop_tokens p.command_zone));
     if Option.is_none t.outcome && permanent_sbas t losses
     then changed := true;
     if !changed then any_changed := true
@@ -3754,10 +3874,14 @@ let start_trigger_batches t =
   t.trigger_batches <- batches regular @ batches dependent
 ;;
 
-let trigger_description (tr : pending_trigger) =
+let trigger_description t (tr : pending_trigger) =
+  let viewer = Some tr.controller in
   let subject = match tr.subject with
     | Some (Event_cards _) -> ""
-    | Some (Event_permanent obj) -> sprintf "permanent #%d" (Ids.Card_instance_id.to_int obj.source_id)
+    | Some (Event_permanent obj) ->
+      sprintf
+        "permanent #%d"
+        (Ids.Card_instance_id.to_int (projected_id t ~viewer obj.source_id))
     | Some (Event_spell ({ stack_id = id; _ }, _) | Event_stack_item id) -> sprintf "stack #%d" (Ids.Stack_item_id.to_int id)
     | Some (Event_player seat) -> Seat.to_string seat
     | None -> "" in
@@ -3775,7 +3899,10 @@ let trigger_description (tr : pending_trigger) =
       ; Option.value_map tr.affected_seat ~default:"" ~f:Seat.to_string
       ; (if tr.trigger_amount = 0 then "" else sprintf "amount %d" tr.trigger_amount)
       ] in
-  sprintf "%s (#%d)%s" tr.label (Ids.Card_instance_id.to_int tr.source.source_id)
+  sprintf
+    "%s (#%d)%s"
+    tr.label
+    (Ids.Card_instance_id.to_int (projected_id t ~viewer tr.source.source_id))
     (if List.is_empty details then "" else " — " ^ String.concat ~sep:", " details)
 ;;
 
@@ -3792,7 +3919,7 @@ let order_triggers t group =
   | first :: _ ->
     choose_order t first.controller
       "Order your triggers from bottom to top. The last one chosen resolves first."
-      group ~describe:trigger_description (Zone_choice (Trigger_order group))
+      group ~describe:(trigger_description t) (Zone_choice (Trigger_order group))
 ;;
 
 let check_sbas_and_flush t =
@@ -3855,7 +3982,7 @@ let resume_zone_choice t seat (choice : Z.choice) indices =
     let paid = index () = 1 in
     if paid then lose_life t seat amount ~reason:name ~is_payment:true ();
     finish_entry t batch { entry with tapped = entry.tapped || not paid }
-  | Entry_reveal (batch, entry, eligible) ->
+  | Entry_reveal (batch, entry, _types, eligible) ->
     List.iter (select eligible indices) ~f:(reveal_for_decision t);
     finish_entry t batch { entry with tapped = entry.tapped || List.is_empty indices }
   | Order_entries (order, seat, group) ->
@@ -3864,7 +3991,7 @@ let resume_zone_choice t seat (choice : Z.choice) indices =
       sprintf
         "%s ordered %s."
         (Seat.to_string seat)
-        (String.concat ~sep:", " (List.map chosen ~f:(describe_entry t)))
+        (String.concat ~sep:", " (List.map chosen ~f:(describe_entry t ~viewer:None)))
     in
     order_entries
       t

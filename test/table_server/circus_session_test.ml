@@ -214,7 +214,14 @@ let%test_unit "A human can foretell privately, open an Attraction, then visit ac
       List.iter [ Viewer.Spectator; Seat 0; Seat 1 ] ~f:(fun viewer ->
         let v, entries = project t viewer in
         let p = seat_zero v in
-        let obj = List.find_exn p.exile ~f:(fun obj -> obj.id = id) in
+        let obj =
+          List.find_exn p.exile ~f:(fun obj ->
+            obj.face_down
+            && Option.exists obj.rules_status ~f:(fun rs -> rs.foretold))
+        in
+        if Viewer.equal viewer (Seat 0)
+        then [%test_eq: int] id obj.id
+        else assert (obj.id <> id && obj.id >= 1_000_000);
         assert (obj.face_down && (Option.value_exn obj.rules_status).foretold);
         [%test_eq: bool] (Viewer.equal viewer (Seat 0)) (Option.is_some obj.card_id);
         let ride =

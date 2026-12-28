@@ -818,6 +818,10 @@ module Static_def : sig
 
   (** A permanent remembers a single choice made as it enters. *)
   val entry_choices : t list -> string list option
+
+  (** If these statics include a Layer-7a [*/*] characteristic-defining P/T
+      ability on [Self], return its [(power, toughness)] quantities. *)
+  val self_cda_pt : t list -> (Quantity.t * Quantity.t) option
 end
 
 
@@ -1005,6 +1009,7 @@ module Bound_targets : sig
   val rule : t -> Target_spec.t
   val primary : t -> Action.Target.t option
   val additional : t -> Action.Target.t list
+  val remap_ids : t -> f:(Ids.Card_instance_id.t -> Ids.Card_instance_id.t) -> t
 end
 
 (** [create] binds the selected face and cost. [announce] completes mode
@@ -1043,6 +1048,7 @@ module Cast_plan : sig
 
   val as_card_copy : t -> t
   val with_stack_exit : t -> Cr_object.stack_exit -> t
+  val remap_ids : t -> f:(Ids.Card_instance_id.t -> Ids.Card_instance_id.t) -> t
   val independent_modes : t -> (Core_effect.t * Core_effect.t) option
   val requires_x : t -> bool
   val choose_x : t -> int -> t
@@ -1067,12 +1073,25 @@ end
     [Deck_support] to run the engine validator before admission. *)
 val resolve : ?extra_defs:Card_def.t String.Map.t -> Card.Oracle_card.t -> Resolution.t
 
-val lookup : ?extra_defs:Card_def.t String.Map.t -> Card.Oracle_card.t -> Card_def.t
+val lookup
+  :  ?legacy_pre_track_b:bool
+  -> ?extra_defs:Card_def.t String.Map.t
+  -> Card.Oracle_card.t
+  -> Card_def.t
 
 (** Includes the intrinsic text of a generated token, independent of its name. *)
-val rules_for_face : extra_defs:Card_def.t String.Map.t -> Printed_characteristics.t -> Card_def.t
+val rules_for_face
+  :  ?legacy_pre_track_b:bool
+  -> extra_defs:Card_def.t String.Map.t
+  -> Printed_characteristics.t
+  -> Card_def.t
 
-val lookup_by_name : ?extra_defs:Card_def.t String.Map.t -> string -> Card_def.t option
+val lookup_by_name
+  :  ?legacy_pre_track_b:bool
+  -> ?extra_defs:Card_def.t String.Map.t
+  -> string
+  -> Card_def.t option
+val lookup_modal_land_face : string -> Face_def.land_face option
 val uses_wishboard : string -> bool
 val has_builtin : string -> bool
 val has_compiled : ?extra_defs:Card_def.t String.Map.t -> string -> bool

@@ -21,7 +21,29 @@ module Card_role : sig
     | Utility
   [@@deriving sexp, compare, equal]
 
+  (** Typed role classification from a registered [Cr_card_dsl.Card_def.t]. When
+      [~overloaded:true], classifies the card's [Overload] alternate effect instead of its
+      base spell effect. *)
+  val classify_card_def
+    :  ?overloaded:bool
+    -> is_creature:bool
+    -> is_land:bool
+    -> is_permanent:bool
+    -> Quadrille_rules.Cr_card_dsl.Card_def.t
+    -> t
+
   val classify_oracle : Card.Oracle_card.t -> t
+
+  (** Classify a concrete [Cast_spell] priority choice, distinguishing base casts from
+      overloaded casts (e.g., [Cyclonic Rift] vs [Cyclonic Rift \[Overload\]]). *)
+  val classify_cast_choice
+    :  oracle:Card.Oracle_card.t option
+    -> card_name:string
+    -> t
+
+  (** If [oracle] is registered with an [Overload] alternate cost whose overloaded effect
+      is a [Board_wipe] (e.g., Cyclonic Rift, Damn), returns that overload mana cost. *)
+  val overload_wipe_cost : Card.Oracle_card.t -> Quadrille_rules.Cr_types.Cr_mana_cost.t option
 end
 
 (** Evaluated combat capabilities and blocking restrictions extracted from

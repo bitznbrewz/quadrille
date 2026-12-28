@@ -636,6 +636,7 @@ module Cr_object : sig
             permanent, including noncreatures and permanents with haste. *)
     ; mutable phased_out : bool
     ; mutable face_down : bool
+    ; mutable public_id : Ids.Card_instance_id.t option
     ; mutable prepared : bool
     ; mutable prepared_from : Printed_characteristics.t option [@sexp.option]
     ; mutable counters : int Counter_kind.Map.t
@@ -680,6 +681,7 @@ module Cr_object : sig
     val face : t -> Card.Oracle_card.t
   end
   val base_controller : t -> Seat.t
+  val public_id_for_viewer : viewer:Seat.t option -> t -> Ids.Card_instance_id.t
   val counter_count : t -> Counter_kind.t -> int
   val add_counters : t -> Counter_kind.t -> int -> unit
   val remove_counters : t -> Counter_kind.t -> int -> int

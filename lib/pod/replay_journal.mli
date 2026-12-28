@@ -62,6 +62,16 @@ val compute_event_digest : Event.t list -> string
     checksum. Use [legacy_counters] only for unversioned historical rooms. *)
 val snapshot_digest : legacy_counters:bool -> (int * Event.Payload.t) list -> string
 
+module Face_down_id_encoding : sig
+  type t =
+    | Physical_legacy
+    | Shared_card_allocator
+    | Disjoint_public_ids_v1
+    | Disjoint_public_ids
+    | Disjoint_public_ids_v2
+  [@@deriving sexp, compare, equal, yojson]
+end
+
 type t =
   { game_id : Ids.Game_id.t
   ; seed : int
@@ -71,6 +81,17 @@ type t =
   ; round_mulligans : bool
       (** Paid redraws require bottoming before the next declaration. Older
           journals encoded a Keep at the same index as the first card. *)
+  ; public_face_down_ids : bool
+      (** Journals recorded after opaque face-down public IDs were introduced
+          store projected combat IDs directly. *)
+  ; face_down_id_encoding : Face_down_id_encoding.t option
+      (** Explicit allocator/encoding version for face-down public IDs across
+          journal generations. [None] allows backwards-compatible replay of
+          unversioned physical-legacy and shared-allocator journals. *)
+  ; legacy_pre_track_b_until_step : int option
+      (** Step boundary [0 .. cutoff-1] replayed under pre-Track-B card/reservation
+          compatibility when an unversioned legacy save is restored and continued under
+          current rules. [None] for all new journals. *)
   ; extra_defs : (string * Cr_card_dsl.Card_def.t) list
   ; decks : (Seat.t * Deck.t) list
   ; steps : Recorded_step.t list
@@ -100,6 +121,8 @@ module Recorder : sig
     -> t
 
   val set_extra_defs : t -> (string * Cr_card_dsl.Card_def.t) list -> unit
+  val set_face_down_id_encoding : t -> Face_down_id_encoding.t -> unit
+  val set_legacy_pre_track_b_until_step : t -> int option -> unit
 
   val record_advance_talk : t -> trigger:Table_talk.Trigger.t -> unit
   val record_action : t -> seat:Seat.t -> action:Action.t -> expected_ok:bool -> unit
@@ -170,6 +193,7 @@ end
     live VTT [Rules_session.restore]. *)
 val apply_recorded_step
   :  round_mulligans:bool
+  -> ?public_face_down_ids:bool
   -> Cr_engine.t
   -> in_talk_window:bool ref
   -> idx:int

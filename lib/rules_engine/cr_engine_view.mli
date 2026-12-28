@@ -61,6 +61,7 @@ module Inspect : sig
 
   val seats : t -> Seat.t list
   val turn : t -> int
+  val turn_id : t -> int
   val phase : t -> Phase.t
   val active_seat : t -> Seat.t
   val priority_seat : t -> Seat.t
@@ -91,10 +92,16 @@ module Inspect : sig
   val exile : t -> Seat.t -> Cr_object.t list
   val command_zone : t -> Seat.t -> Cr_object.t list
   val battlefield : t -> Cr_object.t list
+  val public_id_for_viewer
+    :  t
+    -> viewer:Seat.t option
+    -> Ids.Card_instance_id.t
+    -> Ids.Card_instance_id.t
+  val public_seen_card_names : t -> observer:Seat.t -> String.Set.t Seat.Map.t
   val find_object : t -> Ids.Card_instance_id.t -> Cr_object.t option
   val all_objects : t -> Cr_object.t Ids.Card_instance_id.Map.t
   val stack_labels : t -> string list
-  val stack_entries : t -> Stack_item_info.t list
+  val stack_entries : ?viewer:Seat.t option -> t -> Stack_item_info.t list
   val stack_cast_plan : t -> Ids.Stack_item_id.t -> Cr_card_dsl.Cast_plan.t option
 
   (** Face visible when the spell or ability was announced. The source may
@@ -105,9 +112,20 @@ module Inspect : sig
   (** Project the public stack in one pass. Copies can be spells while
       their source remains on the battlefield or has already left play. *)
   val map_stack_entries
-    :  t
+    :  ?viewer:Seat.t option
+    -> t
     -> f:(Stack_item_info.t -> kind:[ `Spell | `Ability ] -> face:Card.Oracle_card.t option -> 'a)
     -> 'a list
+
+  val event_revision : t -> int
+  val set_public_id_allocator
+    :  t
+    -> [ `Disjoint_all | `Disjoint_no_foretell | `Shared_card_no_foretell ]
+    -> unit
+
+  val set_record_legacy_summaries : t -> [ `Pre_redacted | `Ba0d59a ] option -> unit
+  val set_legacy_pre_track_b_rules : t -> bool -> unit
+  val legacy_summary_overrides : t -> string Ids.Event_seq.Map.t
 
   val combat_attackers : t -> (Ids.Card_instance_id.t * Seat.t) list
   val combat_blockers : t -> (Ids.Card_instance_id.t * Ids.Card_instance_id.t) list

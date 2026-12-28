@@ -1584,6 +1584,62 @@ module Static_def = struct
       | Entry (Choose choices) -> Some choices
       | _ -> None)
   ;;
+
+  let self_cda_pt statics =
+    let cda_mod : Static_mod.t -> (Quantity.t * Quantity.t) option = function
+      | Set_cda_pt (pq, tq) -> Some (pq, tq)
+      | Add_legendary
+      | Remove_legendary
+      | Add_type _
+      | Add_subtype _
+      | Set_types_and_subtypes _
+      | Become_basic_land _
+      | Add_basic_land_type _
+      | Set_colors _
+      | Add_color _
+      | Remove_all_abilities
+      | Add_keyword _
+      | Grant_ability _
+      | Restrict _
+      | Cant_block
+      | Set_base_stat _
+      | Set_base_pt _
+      | Modify_pt _
+      | Switch_pt -> None
+    in
+    let grant_of : t -> Continuous_grant.t option = function
+      | Continuous_grant g -> Some g
+      | Cost_modifier _
+      | Grant_cast_keyword _
+      | Entry _
+      | Additional_spell_triggers _
+      | Mana_rule _
+      | Opening_hand_battlefield
+      | Max_hand_size _
+      | Look_at_library_top _
+      | Play_from_top _
+      | Attack_tax _
+      | Cant_be_countered _
+      | Channel_reduction _
+      | Untap_on_others_steps _
+      | Combat_requirement _
+      | Replace_tokens _
+      | Activation_cost_modifier _
+      | Sacrifice_when_unattached
+      | Extra_modes_with_commander
+      | Replace _
+      | Skip_opp_extra_turns
+      | Doesnt_untap_in_untap_step
+      | Replace_graveyard_with_exile
+      | Additional_land_drops _
+      | Saga_chapters _
+      | Special _ -> None
+    in
+    List.find_map statics ~f:(fun st ->
+      match grant_of st with
+      | Some { filter = Self; mods; _ } -> List.find_map mods ~f:cda_mod
+      | Some _ | None -> None)
+  ;;
 end
 
 module Spell = struct
@@ -2042,6 +2098,20 @@ module Bound_targets = struct
     { t with others = Some (rule, [ recipient rule target ]) }
   ;;
 
+  let remap_ids t ~f =
+    let map_rec = function
+      | Player s -> Player s
+      | Permanent id -> Permanent (f id)
+      | Graveyard_card id -> Graveyard_card (f id)
+      | Stack_item id -> Stack_item id
+    in
+    { rule = t.rule
+    ; first = Option.map t.first ~f:map_rec
+    ; others =
+        Option.map t.others ~f:(fun (rule, rs) -> rule, List.map rs ~f:map_rec)
+    }
+  ;;
+
   let additional t =
     Option.value_map t.others ~default:[] ~f:(fun (_, others) ->
       List.map others ~f:to_action)
@@ -2161,6 +2231,10 @@ module Cast_plan = struct
 
   let as_card_copy t = { t with copy_card = true }
   let with_stack_exit t stack_exit = { t with stack_exit }
+
+  let remap_ids t ~f =
+    { t with obj_id = f t.obj_id; targets = Bound_targets.remap_ids t.targets ~f }
+  ;;
 
   let requires_x t =
     t.face.printed.x_count > 0

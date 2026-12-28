@@ -114,6 +114,16 @@ let compute_step_digest steps =
   |> Md5.to_hex
 ;;
 
+module Face_down_id_encoding = struct
+  type t =
+    | Physical_legacy
+    | Shared_card_allocator
+    | Disjoint_public_ids_v1
+    | Disjoint_public_ids
+    | Disjoint_public_ids_v2
+  [@@deriving sexp, compare, equal, yojson]
+end
+
 type t =
   { game_id : Ids.Game_id.t
   ; seed : int
@@ -121,6 +131,12 @@ type t =
   ; enable_talk : bool
   ; opening_mulligans : bool [@sexp.default false] [@yojson.default false]
   ; round_mulligans : bool [@default false] [@sexp_drop_default.equal] [@yojson.default false]
+  ; public_face_down_ids : bool
+      [@default false] [@sexp_drop_default.equal] [@yojson.default false]
+  ; face_down_id_encoding : Face_down_id_encoding.t option
+      [@sexp.default None] [@yojson.default None]
+  ; legacy_pre_track_b_until_step : int option
+      [@sexp.option] [@yojson.default None]
   ; extra_defs : (string * Cr_card_dsl.Card_def.t) list
       [@sexp.default []] [@yojson.default []]
   ; decks : (Seat.t * Deck.t) list
@@ -143,6 +159,8 @@ module Recorder = struct
     ; enable_talk : bool
     ; opening_mulligans : bool
     ; mutable extra_defs : (string * Cr_card_dsl.Card_def.t) list
+    ; mutable face_down_id_encoding : Face_down_id_encoding.t
+    ; mutable legacy_pre_track_b_until_step : int option
     ; decks : (Seat.t * Deck.t) list
     ; mutable steps_rev : Recorded_step.t list
     }
@@ -162,12 +180,21 @@ module Recorder = struct
     ; enable_talk
     ; opening_mulligans
     ; extra_defs = []
+    ; face_down_id_encoding = Face_down_id_encoding.Disjoint_public_ids_v2
+    ; legacy_pre_track_b_until_step = None
     ; decks
     ; steps_rev = []
     }
   ;;
 
   let set_extra_defs t extra_defs = t.extra_defs <- extra_defs
+  ;;
+
+  let set_face_down_id_encoding t encoding = t.face_down_id_encoding <- encoding
+  ;;
+
+  let set_legacy_pre_track_b_until_step t cutoff =
+    t.legacy_pre_track_b_until_step <- cutoff
   ;;
 
   let push t step = t.steps_rev <- step :: t.steps_rev
@@ -205,6 +232,10 @@ module Recorder = struct
     ; enable_talk = t.enable_talk
     ; opening_mulligans = t.opening_mulligans
     ; round_mulligans = t.opening_mulligans
+    ; public_face_down_ids =
+        not (Face_down_id_encoding.equal t.face_down_id_encoding Physical_legacy)
+    ; face_down_id_encoding = Some t.face_down_id_encoding
+    ; legacy_pre_track_b_until_step = t.legacy_pre_track_b_until_step
     ; extra_defs = Option.value extra_defs ~default:t.extra_defs
     ; decks = t.decks
     ; steps
@@ -290,6 +321,7 @@ let find_first_trace_divergence
 
 let apply_recorded_step
   ~round_mulligans
+  ?(public_face_down_ids = true)
   (engine : Cr_engine.t)
   ~(in_talk_window : bool ref)
   ~idx
@@ -405,6 +437,28 @@ let apply_recorded_step
                 (Seat.to_string exp_seat)
                 (Seat.to_string seat))
          else (
+           let action =
+             if public_face_down_ids
+             then action
+             else (
+               (* Legacy journals predating opaque face-down public IDs recorded physical
+                  card IDs in combat assignments; translate them to the viewer's projected
+                  IDs while keeping live play strict. *)
+               let proj id =
+                 Cr_engine.Inspect.public_id_for_viewer engine ~viewer:(Some seat) id
+               in
+               match action with
+               | Action.Declare_attackers attacks ->
+                 Action.Declare_attackers
+                   (List.map attacks ~f:(fun a -> { a with attacker = proj a.attacker }))
+               | Action.Declare_blockers blocks ->
+                 Action.Declare_blockers
+                   (List.map blocks ~f:(fun (b : Action.Block_assignment.t) ->
+                      { Action.Block_assignment.blocker = proj b.blocker
+                      ; attacker = proj b.attacker
+                      }))
+               | other -> other)
+           in
            let res = Cr_engine.apply_action engine seat action in
            let actual_ok = Result.is_ok res in
            if Bool.equal actual_ok expected_ok
@@ -523,32 +577,91 @@ let apply_recorded_step
     Error (sprintf "Step %d raised exception during replay: %s" idx (Exn.to_string exn))
 ;;
 
-let verify ?(check_invariants = true) (journal : t) : (Verify_report.t, string) Result.t =
-  let extra_defs =
-    List.fold journal.extra_defs ~init:String.Map.empty ~f:(fun acc (k, def) ->
-      Map.set acc ~key:k ~data:def)
+let verify_with_encoding_once
+      ?(check_invariants = true)
+      ?legacy_pre_track_b_until_step
+      ?(legacy_at_exact_cutoff = true)
+      (encoding : Face_down_id_encoding.t)
+      (journal : t)
+  : (Verify_report.t, string) Result.t
+  =
+  let total_steps = List.length journal.steps in
+  let legacy_cutoff =
+    match legacy_pre_track_b_until_step with
+    | Some _ as explicit -> explicit
+    | None -> journal.legacy_pre_track_b_until_step
   in
-  match
-    Cr_engine.create
-      ~game_id:journal.game_id
-      ~seed:journal.seed
-      ~max_turns:journal.max_turns
-      ~enable_talk:journal.enable_talk
-      ~opening_mulligans:journal.opening_mulligans
-      ~extra_defs
-      ~decks:journal.decks
-      ()
-  with
-  | Error err -> Error (sprintf "Failed to initialize Cr_engine for replay: %s" err)
-  | Ok engine ->
+  match legacy_cutoff with
+  | Some cutoff when cutoff < 0 || cutoff > total_steps ->
+    Error
+      (sprintf
+         "Invalid legacy_pre_track_b_until_step %d (expected 0..%d)"
+         cutoff
+         total_steps)
+  | _ ->
+    let extra_defs =
+      List.fold journal.extra_defs ~init:String.Map.empty ~f:(fun acc (k, def) ->
+        Map.set acc ~key:k ~data:def)
+    in
+    match
+      Cr_engine.create
+        ~game_id:journal.game_id
+        ~seed:journal.seed
+        ~max_turns:journal.max_turns
+        ~enable_talk:journal.enable_talk
+        ~opening_mulligans:journal.opening_mulligans
+        ~extra_defs
+        ~decks:journal.decks
+        ()
+    with
+    | Error err -> Error (sprintf "Failed to initialize Cr_engine for replay: %s" err)
+    | Ok engine ->
+      Cr_engine.Inspect.set_public_id_allocator
+        engine
+        (match encoding with
+         | Shared_card_allocator -> `Shared_card_no_foretell
+         | Physical_legacy | Disjoint_public_ids_v1 -> `Disjoint_no_foretell
+         | Disjoint_public_ids | Disjoint_public_ids_v2 -> `Disjoint_all);
+      let legacy_summary_mode =
+        match encoding with
+        | Physical_legacy | Shared_card_allocator | Disjoint_public_ids_v1 ->
+          Some `Pre_redacted
+        | Disjoint_public_ids -> Some `Ba0d59a
+        | Disjoint_public_ids_v2 -> None
+      in
+      Cr_engine.Inspect.set_record_legacy_summaries engine legacy_summary_mode;
+      let public_face_down_ids =
+      match encoding with
+      | Physical_legacy -> false
+      | Shared_card_allocator
+      | Disjoint_public_ids_v1
+      | Disjoint_public_ids
+      | Disjoint_public_ids_v2 -> true
+    in
     if check_invariants then Cr_engine.set_check_invariants engine true;
     let in_talk_window = ref false in
     let rec run_steps idx = function
       | [] -> Ok ()
       | step :: rest ->
+        let legacy_now =
+          Option.exists legacy_cutoff ~f:(fun cutoff -> idx < cutoff)
+        in
+        Cr_engine.Inspect.set_legacy_pre_track_b_rules engine legacy_now;
+        (* Only translate pre-#09 physical combat IDs for historical steps strictly before
+           [legacy_cutoff]; post-migration live steps use opaque public IDs strictly
+           (Review #16 P1 #1). *)
+        let step_public_face_down_ids =
+          public_face_down_ids
+          || Option.exists legacy_cutoff ~f:(fun cutoff -> idx >= cutoff)
+        in
         (match
            apply_recorded_step
-             ~round_mulligans:journal.round_mulligans engine ~in_talk_window ~idx step
+             ~round_mulligans:journal.round_mulligans
+             ~public_face_down_ids:step_public_face_down_ids
+             engine
+             ~in_talk_window
+             ~idx
+             step
          with
          | Error _ as err -> err
          | Ok () -> run_steps (idx + 1) rest)
@@ -556,6 +669,11 @@ let verify ?(check_invariants = true) (journal : t) : (Verify_report.t, string) 
     (match run_steps 0 journal.steps with
      | Error _ as err -> err
      | Ok () ->
+       let legacy_finalize =
+         Option.exists legacy_cutoff ~f:(fun cutoff ->
+           if legacy_at_exact_cutoff then total_steps <= cutoff else total_steps < cutoff)
+       in
+       Cr_engine.Inspect.set_legacy_pre_track_b_rules engine legacy_finalize;
        let final_step_res =
          try
            match journal.expected_outcome with
@@ -604,54 +722,188 @@ let verify ?(check_invariants = true) (journal : t) : (Verify_report.t, string) 
         | Error _ as err -> err
         | Ok () ->
           let replayed_events = Cr_engine.events engine in
-          let replayed_trace = engine_event_trace replayed_events in
           let expected_trace = engine_event_trace journal.events in
-          let replayed_trace =
-            if List.exists expected_trace ~f:(function _, Stack_countered _ -> true | _ -> false)
-               && not (List.exists expected_trace ~f:(function
-                 | _, Stack_countered_with_source _ -> true
-                 | _ -> false))
-            then legacy_counter_trace replayed_trace
-            else replayed_trace
+          let use_legacy_counters =
+            List.exists expected_trace ~f:(function _, Stack_countered _ -> true | _ -> false)
+            && not
+                 (List.exists expected_trace ~f:(function
+                   | _, Stack_countered_with_source _ -> true
+                   | _ -> false))
           in
-          (match find_first_trace_divergence expected_trace replayed_trace with
-           | Some diff_msg -> Error diff_msg
-           | None ->
-             let actual_count = List.length replayed_trace in
-             let actual_digest = digest_trace replayed_trace in
-             if actual_count <> journal.engine_event_count
-             then
-               Error
-                 (sprintf
-                    "Engine event count mismatch: journal header has %d, replayed %d"
-                    journal.engine_event_count
-                    actual_count)
-             else if not (String.equal journal.final_event_digest actual_digest)
-             then
-               Error
-                 (sprintf
-                    "Event digest mismatch: journal header has %s, replayed %s"
-                    journal.final_event_digest
-                    actual_digest)
-             else if Option.exists journal.step_digest ~f:(fun expected ->
-               not (String.equal expected (compute_step_digest journal.steps)))
-             then Error "Recorded step digest mismatch"
-             else (
-               try
-                 if check_invariants then Cr_engine.invariant engine;
-                 Ok
-                   { Verify_report.game_id = journal.game_id
-                   ; seed = journal.seed
-                   ; steps_replayed = List.length journal.steps
-                   ; engine_event_count = actual_count
-                   ; digest = actual_digest
-                   ; outcome = journal.expected_outcome
-                   ; stats = Cr_engine.stats engine
-                   }
-               with
-               | exn ->
-                 Error
-                   (sprintf "Final Cr_engine invariant failed: %s" (Exn.to_string exn))))))
+          let make_trace evs =
+            let tr = engine_event_trace evs in
+            if use_legacy_counters then legacy_counter_trace tr else tr
+          in
+          let check_trace replayed_trace =
+            match find_first_trace_divergence expected_trace replayed_trace with
+            | Some diff_msg -> Error diff_msg
+            | None ->
+              let actual_count = List.length replayed_trace in
+              let actual_digest = digest_trace replayed_trace in
+              if actual_count <> journal.engine_event_count
+              then
+                Error
+                  (sprintf
+                     "Engine event count mismatch: journal header has %d, replayed %d"
+                     journal.engine_event_count
+                     actual_count)
+              else if not (String.equal journal.final_event_digest actual_digest)
+              then
+                Error
+                  (sprintf
+                     "Event digest mismatch: journal header has %s, replayed %s"
+                     journal.final_event_digest
+                     actual_digest)
+              else if Option.exists journal.step_digest ~f:(fun expected ->
+                not (String.equal expected (compute_step_digest journal.steps)))
+              then Error "Recorded step digest mismatch"
+              else Ok (actual_count, actual_digest)
+          in
+          let verify_res =
+            match check_trace (make_trace replayed_events) with
+            | Ok _ as ok -> ok
+            | Error first_err ->
+              let overrides = Cr_engine.Inspect.legacy_summary_overrides engine in
+              if Option.is_some legacy_summary_mode && not (Map.is_empty overrides)
+              then (
+                let legacy_events =
+                  List.map replayed_events ~f:(fun ev ->
+                    match ev.payload, Map.find overrides ev.seq with
+                    | Stack_resolved sr, Some legacy_summary ->
+                      { ev with
+                        payload =
+                          Stack_resolved { sr with effect_summary = legacy_summary }
+                      }
+                    | _ -> ev)
+                in
+                match check_trace (make_trace legacy_events) with
+                | Ok _ as ok -> ok
+                | Error _ -> Error first_err)
+              else Error first_err
+          in
+          (match verify_res with
+           | Error _ as err -> err
+           | Ok (actual_count, actual_digest) ->
+             (try
+                if check_invariants then Cr_engine.invariant engine;
+                Ok
+                  { Verify_report.game_id = journal.game_id
+                  ; seed = journal.seed
+                  ; steps_replayed = List.length journal.steps
+                  ; engine_event_count = actual_count
+                  ; digest = actual_digest
+                  ; outcome = journal.expected_outcome
+                  ; stats = Cr_engine.stats engine
+                  }
+              with
+              | exn ->
+                Error
+                  (sprintf "Final Cr_engine invariant failed: %s" (Exn.to_string exn))))))
+;;
+
+let verify_with_encoding
+      ?(check_invariants = true)
+      ?legacy_pre_track_b_until_step
+      (encoding : Face_down_id_encoding.t)
+      (journal : t)
+  : (Verify_report.t, string) Result.t
+  =
+  let total_steps = List.length journal.steps in
+  let effective_cutoff =
+    match legacy_pre_track_b_until_step with
+    | Some _ as explicit -> explicit
+    | None -> journal.legacy_pre_track_b_until_step
+  in
+  match
+    verify_with_encoding_once
+      ~check_invariants
+      ?legacy_pre_track_b_until_step
+      ~legacy_at_exact_cutoff:true
+      encoding
+      journal
+  with
+  | Ok _ as ok -> ok
+  | Error first_err ->
+    (* When a migrated session advances under current rules at the exact cutoff step
+       ([total_steps = cutoff]) before the next human action is recorded, finalization
+       happened under current rules rather than legacy rules (Review #15 P1 #1). *)
+    if Option.exists effective_cutoff ~f:(fun cutoff -> Int.equal total_steps cutoff)
+    then (
+      match
+        verify_with_encoding_once
+          ~check_invariants
+          ?legacy_pre_track_b_until_step
+          ~legacy_at_exact_cutoff:false
+          encoding
+          journal
+      with
+      | Ok _ as ok -> ok
+      | Error _ -> Error first_err)
+    else Error first_err
+;;
+
+let verify ?(check_invariants = true) (journal : t) : (Verify_report.t, string) Result.t =
+  let total_steps = List.length journal.steps in
+  match journal.legacy_pre_track_b_until_step with
+  | Some cutoff when cutoff < 0 || cutoff > total_steps ->
+    Error
+      (sprintf
+         "Invalid legacy_pre_track_b_until_step %d (expected 0..%d)"
+         cutoff
+         total_steps)
+  | _ ->
+    (match journal.face_down_id_encoding with
+     | Some Disjoint_public_ids ->
+       (match verify_with_encoding ~check_invariants Disjoint_public_ids journal with
+        | Ok _ as ok -> ok
+        | Error first_err ->
+          (match verify_with_encoding ~check_invariants Disjoint_public_ids_v1 journal with
+           | Ok _ as ok -> ok
+           | Error _ -> Error first_err))
+     | Some Physical_legacy ->
+       (match verify_with_encoding ~check_invariants Physical_legacy journal with
+        | Ok _ as ok -> ok
+        | Error first_err ->
+          if Option.is_some journal.legacy_pre_track_b_until_step
+          then Error first_err
+          else (
+            match
+              verify_with_encoding
+                ~check_invariants
+                ~legacy_pre_track_b_until_step:total_steps
+                Physical_legacy
+                journal
+            with
+            | Ok _ as ok -> ok
+            | Error _ -> Error first_err))
+     | Some encoding -> verify_with_encoding ~check_invariants encoding journal
+     | None ->
+       if journal.public_face_down_ids
+       then verify_with_encoding ~check_invariants Disjoint_public_ids_v1 journal
+       else (
+         (* Unversioned journals may come from pre-#09 physical combat IDs (either with
+            current card defs or pre-Track-B historical card defs) OR from the
+            intermediate shared next_card_id public-alias allocator. Respect any explicit
+            [legacy_pre_track_b_until_step] cutoff and only infer [total_steps] when it is
+            absent (Review #11 P1 #1, P2 #5, Review #14 P2 #6). *)
+         match verify_with_encoding ~check_invariants Physical_legacy journal with
+         | Ok _ as ok -> ok
+         | Error first_err ->
+           (match verify_with_encoding ~check_invariants Shared_card_allocator journal with
+            | Ok _ as ok -> ok
+            | Error _ ->
+              if Option.is_some journal.legacy_pre_track_b_until_step
+              then Error first_err
+              else (
+                match
+                  verify_with_encoding
+                    ~check_invariants
+                    ~legacy_pre_track_b_until_step:total_steps
+                    Physical_legacy
+                    journal
+                with
+                | Ok _ as ok -> ok
+                | Error _ -> Error first_err))))
 ;;
 
 module Loaded_file = struct

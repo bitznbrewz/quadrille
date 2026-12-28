@@ -23,6 +23,8 @@ type world =
   ; library_size : Seat.t -> int
   ; graveyard_size : Seat.t -> int
   ; graveyard : Seat.t -> (Cr_object.t * Evaluated_characteristics.t) list
+  ; graveyard_entry : Seat.t -> Ids.Card_instance_id.t -> (Cr_object.t * Evaluated_characteristics.t) option
+  ; count_graveyard_cache : (Seat.t * Seat.t option * Seat.t * Object_filter.t, int) Hashtbl.t
   ; commander_casts : Seat.t -> int
   ; creatures_died : int
   ; noncombat_damage : Seat.t -> int
@@ -30,6 +32,7 @@ type world =
   ; damaged_by : Timestamp.t -> Timestamp.t -> bool
   ; attacking : Ids.Card_instance_id.t -> bool
   ; battlefield : (Cr_object.t * Evaluated_characteristics.t) list Lazy.t
+  ; with_battlefield : (Cr_object.t * Evaluated_characteristics.t) list Lazy.t -> world
   }
 
 (* CR 608.2h. Saved by one instruction for the following instruction,

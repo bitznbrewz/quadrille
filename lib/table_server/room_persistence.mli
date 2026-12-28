@@ -47,6 +47,11 @@ val append_event_line
 val ensure_persisted_initialized : Room_types.manager_state -> Room_types.room -> unit
 val persist_room_snapshot : Room_types.manager_state -> Room_types.room -> unit
 
+val persist_room_snapshot_sync
+  :  Room_types.manager_state
+  -> Room_types.room
+  -> unit Deferred.Or_error.t
+
 val record_journal_event
   :  Room_types.manager_state
   -> Room_types.room

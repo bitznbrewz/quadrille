@@ -91,7 +91,13 @@ val candidates_for_item : t -> stack_item -> Target_spec.t -> Action.Target.t li
 val primary_candidates : t -> stack_item -> Action.Target.t list
 val activation_life_cost : player_state -> Cr_card_dsl.Activated_ability_def.t -> int
 val solve_activation
-  : ?reserved:Ids.Card_instance_id.t list -> t -> Seat.t -> Cr_object.t -> Cr_card_dsl.Activated_ability_def.t -> chosen_x:int option
+  :  ?reserved:Ids.Card_instance_id.t list
+  -> ?leave_open:Card.Color.t list
+  -> t
+  -> Seat.t
+  -> Cr_object.t
+  -> Cr_card_dsl.Activated_ability_def.t
+  -> chosen_x:int option
   -> Cr_mana.Payment_plan.t option
 val crew_power : t -> Ids.Card_instance_id.t -> int
 val activation_options

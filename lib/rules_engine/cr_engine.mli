@@ -73,6 +73,12 @@ module Inspect : sig
 
   val seats : t -> Seat.t list
   val turn : t -> int
+
+  (** Monotonically increasing turn counter incremented on every real turn start
+      (both normal turn advances and extra turns), distinct from the public round
+      number [turn]. *)
+  val turn_id : t -> int
+
   val phase : t -> Phase.t
   val active_seat : t -> Seat.t
   val priority_seat : t -> Seat.t
@@ -111,10 +117,25 @@ module Inspect : sig
   val exile : t -> Seat.t -> Cr_object.t list
   val command_zone : t -> Seat.t -> Cr_object.t list
   val battlefield : t -> Cr_object.t list
+
+  (** Deterministic opaque reference for a face-down incarnation when viewed by
+      any seat other than its owner (or a spectator), preventing deck-order ID
+      inference while preserving continuity through reveal. *)
+  val public_id_for_viewer
+    :  t
+    -> viewer:Seat.t option
+    -> Ids.Card_instance_id.t
+    -> Ids.Card_instance_id.t
+
+  (** Authorized public card-name exclusions per seat (full public graveyard and
+      face-up exile visible to [observer]) used alongside [project_for_seat] for
+      singleton deduplication during determinization. *)
+  val public_seen_card_names : t -> observer:Seat.t -> String.Set.t Seat.Map.t
+
   val find_object : t -> Ids.Card_instance_id.t -> Cr_object.t option
   val all_objects : t -> Cr_object.t Ids.Card_instance_id.Map.t
   val stack_labels : t -> string list
-  val stack_entries : t -> Stack_item_info.t list
+  val stack_entries : ?viewer:Seat.t option -> t -> Stack_item_info.t list
   val stack_cast_plan : t -> Ids.Stack_item_id.t -> Cr_card_dsl.Cast_plan.t option
 
   (** Face visible when the spell or ability was announced. The source may
@@ -125,9 +146,21 @@ module Inspect : sig
   (** Project the public stack in one pass. Copies can be spells while
       their source remains on the battlefield or has already left play. *)
   val map_stack_entries
-    :  t
+    :  ?viewer:Seat.t option
+    -> t
     -> f:(Stack_item_info.t -> kind:[ `Spell | `Ability ] -> face:Card.Oracle_card.t option -> 'a)
     -> 'a list
+
+  (** O(1) monotonic revision count of emitted engine events. *)
+  val event_revision : t -> int
+  val set_public_id_allocator
+    :  t
+    -> [ `Disjoint_all | `Disjoint_no_foretell | `Shared_card_no_foretell ]
+    -> unit
+
+  val set_record_legacy_summaries : t -> [ `Pre_redacted | `Ba0d59a ] option -> unit
+  val set_legacy_pre_track_b_rules : t -> bool -> unit
+  val legacy_summary_overrides : t -> string Ids.Event_seq.Map.t
 
   val combat_attackers : t -> (Ids.Card_instance_id.t * Seat.t) list
   val combat_blockers : t -> (Ids.Card_instance_id.t * Ids.Card_instance_id.t) list
@@ -144,6 +177,19 @@ module Inspect : sig
   (** Run a synchronous scenario and unconditionally restore the action
       checkpoint, including object identities and the random stream. *)
   val with_saved_state : t -> f:(t -> 'a) -> 'a
+
+  (** Test whether [action] would be accepted for [seat] using a single
+      checkpoint and unconditional restore (including on exceptions), without
+      recording rejection audit events or mutating [t]. *)
+  val probe_action_legal : t -> Seat.t -> Action.t -> bool
+
+  (** Check whether [attacker] can pay the minimum required post-tap attack
+      taxes for [assignments] without taking a state checkpoint. *)
+  val can_afford_attack_tax
+    :  t
+    -> attacker:Seat.t
+    -> Action.Attack_assignment.t list
+    -> bool
 
   (** Replace a live suspension by the decoded form of its S-expression.
       Tests can resume it through the normal action API. *)

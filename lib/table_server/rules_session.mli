@@ -115,6 +115,8 @@ module Persisted_state : sig
     ; chat_messages : Chat_message.t list
     ; expected_outcome : Quadrille_protocol.Event.Game_outcome.t option
     ; round_mulligans : bool
+    ; face_down_id_encoding : Quadrille_pod.Replay_journal.Face_down_id_encoding.t option
+    ; legacy_pre_track_b_until_step : int option
     ; snapshot_step_count : int option
     ; snapshot_step_digest : string option
     ; snapshot_engine_event_count : int option
@@ -173,6 +175,15 @@ val project_view_interned
   -> t
   -> View.t * Card_catalog_entry.t list
 
+(** Broadcast-local snapshot of viewer-independent public rules metadata
+    (per-seat open mana, mana pools, alive flags, combat, mulligan status) so
+    multi-client room broadcasts compute public totals once per revision. *)
+module Public_rules_snapshot : sig
+  type t
+end
+
+val public_rules_snapshot : t -> Public_rules_snapshot.t
+
 (** Project the Rules-Enforced prompt, priority, mana, and combat metadata for [viewer].
     Each undecided seat receives its own opening prompt. After mulligans only
     the currently awaiting seat receives a prompt and playable card IDs. *)
@@ -180,6 +191,7 @@ val project_rules_state
   :  viewer:Viewer.t
   -> seats_readiness:Protocol.Rules_seat_readiness.t list
   -> ?recovery_notice:Protocol.Room_recovery_notice.t
+  -> ?public_snapshot:Public_rules_snapshot.t
   -> t
   -> Protocol.Rules_state_view.t
 
@@ -253,4 +265,7 @@ module For_testing : sig
 
   (** Read-only accessor for a bot seat's active [Social_ledger.t]. *)
   val bot_social_ledger : t -> Seat.t -> Quadrille_protocol.Table_talk.Social_ledger.t option
+
+  (** Record a public deal across all seated bot ledgers via the live session dispatcher. *)
+  val record_public_deal : t -> Quadrille_protocol.Table_talk.Deal_entry.t -> unit
 end

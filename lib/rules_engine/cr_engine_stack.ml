@@ -126,7 +126,7 @@ let rec choose_independent_target t (item : stack_item) (modes : S.modes) first 
   | [ target ] -> bind_independent_target t item modes first target
   | _ ->
     choose_one t item.controller ("Choose a target — " ^ label)
-      (List.map candidates ~f:(Cr_engine_copies.describe t))
+      (List.map candidates ~f:(Cr_engine_copies.describe t ~viewer:(Some item.controller)))
       (Stack_choice (Independent_target (item, modes, first, candidates)))
 
 and bind_independent_target t item modes first target =
@@ -185,10 +185,7 @@ let choose_mode_targets t (item : stack_item) (modes : S.modes) presented indice
     then (
       let describe = function
         | Action.Target.Permanent id ->
-          sprintf
-            "%s (#%d)"
-            (Cr_object.name (obj_exn t id))
-            (Ids.Card_instance_id.to_int id)
+          format_object_for_viewer t ~viewer:(Some seat) id
         | Player s -> Seat.to_string s
         | Stack_item sid ->
           let item =
@@ -202,7 +199,9 @@ let choose_mode_targets t (item : stack_item) (modes : S.modes) presented indice
               match item.target with
               | Some (Player seat) -> " targeting " ^ Seat.to_string seat
               | Some (Permanent id) ->
-                sprintf " targeting #%d" (Ids.Card_instance_id.to_int id)
+                sprintf
+                  " targeting #%d"
+                  (Ids.Card_instance_id.to_int (projected_id t ~viewer:(Some seat) id))
               | Some (Stack_item id) ->
                 sprintf " targeting stack #%d" (Ids.Stack_item_id.to_int id)
               | None -> ""
@@ -378,12 +377,27 @@ let commit_cast t (cast : S.cast) orders =
    | _ ->
      obj.mana_spent_colors <- payment.colors_spent;
      obj.mana_spent_total <- payment.total_mana_spent);
-  move_cards
-    t
-    ~is_cost:true
-    (List.map
-       (List.filter_opt [ retrace_land; discard ])
-       ~f:(fun id -> obj_exn t id, Zone.Graveyard));
+  let validate_hand_discard ~require_land id =
+    match find_obj t id with
+    | Some card when Zone.equal card.zone Hand && Seat.equal card.owner seat ->
+      if require_land && not (Evaluated_characteristics.is_land (characteristics t card))
+      then failwith "Retrace payment card is not a land";
+      card, Zone.Graveyard
+    | Some _ | None -> failwith "Cast discard payment card is not in caster's hand"
+  in
+  if Option.is_some extra.retrace_lands && Option.is_none retrace_land
+  then failwith "Missing required Retrace land payment";
+  if extra.discard_required
+     && Option.is_none extra.life_or_discard
+     && Option.is_none discard
+  then failwith "Missing required discard casting payment";
+  let hand_discards =
+    List.filter_opt
+      [ Option.map retrace_land ~f:(validate_hand_discard ~require_land:true)
+      ; Option.map discard ~f:(validate_hand_discard ~require_land:false)
+      ]
+  in
+  move_cards t ~is_cost:true hand_discards;
   if x_life > 0 then lose_life t seat x_life ~reason:additional ~is_payment:true ();
   if additional_life > 0
   then lose_life t seat additional_life ~reason:additional ~is_payment:true ();
@@ -432,6 +446,8 @@ let pay_life_or_discard t (cast : S.cast) =
       not (Option.exists cast.retrace_land ~f:(Ids.Card_instance_id.equal id)))
   in
   match cast.extra.life_or_discard, candidates with
+  | None, [] when cast.extra.discard_required ->
+    failwith "Additional discard casting cost has no eligible card in hand"
   | None, _ :: _ when cast.extra.discard_required ->
     choose_one t cast.seat "Additional casting cost" (discard_options t candidates)
       (Stack_choice (Life_or_discard (cast, candidates, None)))
@@ -457,6 +473,7 @@ let pay_life_or_discard t (cast : S.cast) =
 let pay_retrace t (cast : S.cast) =
   match cast.extra.retrace_lands with
   | None -> pay_life_or_discard t cast
+  | Some [] -> failwith "Retrace requires a land in hand to discard"
   | Some lands ->
     choose_one
       t
@@ -620,6 +637,7 @@ let finish_cast_spell t ~seat ~(plan : Dsl.Cast_plan.t) ~leave_open ~sacrifices 
           ~data:(casts_from_command p obj.id + 1);
       obj.cast_from_hand <- Zone.equal from_zone Hand;
       remove_from_zone t obj;
+      retire_public_id t obj;
       obj.zone <- Stack;
       obj.face_down <- false;
       obj.counters <- Counter_kind.Map.empty;
@@ -634,7 +652,8 @@ let finish_cast_spell t ~seat ~(plan : Dsl.Cast_plan.t) ~leave_open ~sacrifices 
          obj.copy_of <- Some (Printed_characteristics.of_oracle face));
       obj.visibility <- (if obj.face_down then Only [ seat ] else Public);
       obj.controller <- seat;
-      obj.timestamp <- next_ts t);
+      obj.timestamp <- next_ts t;
+      if obj.face_down then assign_public_id t obj);
     let stack_id = t.next_stack_id in
     t.next_stack_id <- Ids.Stack_item_id.succ stack_id;
     (* CR 202.3d–e, 707.10. Preserve the chosen face and X for copies,
@@ -729,9 +748,7 @@ let finish_cast_spell t ~seat ~(plan : Dsl.Cast_plan.t) ~leave_open ~sacrifices 
          |> List.filter ~f:(fun c -> not (Action.Target.equal c first)) in
        let describe = function
          | Action.Target.Player s -> Seat.to_string s
-         | Permanent id ->
-           sprintf "%s (#%d)" (Cr_object.name (obj_exn t id))
-             (Ids.Card_instance_id.to_int id)
+         | Permanent id -> format_object_for_viewer t ~viewer:(Some seat) id
          | Stack_item _ -> assert false
        in
        choose_one t seat "Divide damage" ("Deal 2 to the first target" ::
@@ -973,7 +990,7 @@ let commit_activation t (activation : S.activation) orders =
     run_sbas_and_flush t
 ;;
 
-let finish_activate_ability t ~seat ~(plan : activation_plan) ~payment =
+let finish_activate_ability ?(leave_open = []) t ~seat ~(plan : activation_plan) ~payment =
   let obj = obj_exn t plan.obj_id in
   let ab = plan.ability in
   let cards, permanents, discards, exiles = activation_cards t payment in
@@ -1011,9 +1028,11 @@ let finish_activate_ability t ~seat ~(plan : activation_plan) ~payment =
   | Some required when List.sum (module Int) cards ~f:(crew_power t) < required ->
     Error "Selected creatures have insufficient power to crew"
   | _ ->
-    (match solve_activation ~reserved:cards t seat obj ab ~chosen_x:plan.chosen_x with
+    (match solve_activation ~reserved:cards ~leave_open t seat obj ab ~chosen_x:plan.chosen_x with
      | None ->
-       Error ("Cannot pay mana cost for " ^ Cr_object.physical_name obj ^ " — " ^ ab.label)
+       if not (List.is_empty leave_open)
+       then Error "Cannot pay mana cost while satisfying leave_open constraint"
+       else Error ("Cannot pay mana cost for " ^ Cr_object.physical_name obj ^ " — " ^ ab.label)
      | Some mana ->
        let activation : S.activation = { seat; plan; payment; mana } in
        let victims =
@@ -1029,13 +1048,13 @@ let finish_activate_ability t ~seat ~(plan : activation_plan) ~payment =
        Ok ())
 ;;
 
-let prepare_activation_payment t seat (plan : activation_plan) =
+let prepare_activation_payment ?(leave_open = []) t seat (plan : activation_plan) =
   let obj = obj_exn t plan.obj_id in
   match activation_options t seat obj plan.ability with
   | Some options ->
     offer_activation_payment t seat obj plan options;
     Ok ()
-  | None -> finish_activate_ability t ~seat ~plan ~payment:[]
+  | None -> finish_activate_ability ~leave_open t ~seat ~plan ~payment:[]
 ;;
 
 let finish_x_action t ~seat action chosen_x =
@@ -1060,11 +1079,11 @@ let finish_x_action t ~seat action chosen_x =
        choose_cards t seat (sprintf "Sacrifice permanents to reduce the cost by {%d} each. If you own all of them, choose in graveyard order, bottom first." generic)
          ~min ~max cards (Stack_choice (Sacrifice_for_cost (plan, leave_open, cards)));
        Ok ())
-  | Activate plan ->
+  | Activate (plan, leave_open) ->
     let obj = obj_exn t plan.obj_id in
     let plan = { plan with chosen_x } in
     (match Dsl.Effect.secondary_target plan.ability.body with
-     | None -> prepare_activation_payment t seat plan
+     | None -> prepare_activation_payment ~leave_open t seat plan
      | Some rule ->
        let primary = Dsl.Bound_targets.primary plan.targets in
        let ids =
@@ -1093,7 +1112,7 @@ let start_x_action t ~seat action =
         && (effective_spell_cost t seat obj plan).mana.x_count = 0
       in
       Option.map (spell_x_choices t seat plan ~leave_open) ~f:fst, plan.face.oracle.name, life_only
-    | Activate plan ->
+    | Activate (plan, _) ->
       let obj = obj_exn t plan.obj_id in
       activation_x_choices t seat plan,
       sprintf "%s (%s)" (Cr_object.name obj) plan.ability.label, false
@@ -1376,7 +1395,11 @@ let resolve_top_of_stack t =
                           let label =
                             match target with
                             | None -> "Cast " ^ face.oracle.name
-                            | Some (Permanent id) -> Cr_object.physical_name (obj_exn t id)
+                            | Some (Permanent id) ->
+                              let obj = obj_exn t id in
+                              if obj.face_down
+                              then format_object_for_viewer t ~viewer:(Some item.controller) id
+                              else Cr_object.physical_name obj
                             | Some (Player s) -> Seat.to_string s
                             | Some (Stack_item id) -> "Stack #" ^ Ids.Stack_item_id.to_string id
                           in
@@ -1514,7 +1537,11 @@ let resolve_top_of_stack t =
                ~affected_seat:None
                eff
            in
-           Option.value resolution_text ~default:summary)
+           (match resolution_text with
+            | Some text ->
+              set_returned_legacy_summary t None;
+              text
+            | None -> summary))
     in
     let deferred_trigger_payment =
       match t.pending_continuation with
@@ -1689,8 +1716,11 @@ let resume_stack_choice t seat (choice : S.choice) indices =
       match item.kind with
       | Triggered tr ->
         if paid then lose_life t seat amount ~reason:tr.label ~is_payment:true ();
-        if Bool.equal paid (Poly.equal if_paid `Resolve) then
+        if Bool.equal paid (Poly.equal if_paid `Resolve)
+        then (
+          let saved_legacy = returned_legacy_summary t in
           ignore (resolve_trigger t item (trigger_argument t tr.subject) : string);
+          set_returned_legacy_summary t saved_legacy);
         Ok ()
       | Spell _ | Activated _ -> assert false)
 ;;

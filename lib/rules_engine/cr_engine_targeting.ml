@@ -588,17 +588,17 @@ let activation_resources_available (obj : Cr_object.t) (ab : Dsl.Activated_abili
     Cr_object.counter_count obj ck >= n)
 ;;
 
-let solve_with_sources t seat ~sources (ab : Dsl.Activated_ability_def.t) ~chosen_x =
+let solve_with_sources ?(leave_open = []) t seat ~sources (ab : Dsl.Activated_ability_def.t) ~chosen_x =
   let p = player t seat in
   let life_due = activation_life_cost p ab in
   Cr_mana.solve_payment ~as_any_color:(spend_as_any_color t seat) ~pool:p.mana_pool ~sources
-    ~cost:(mana_at ab.cost.mana ~chosen_x ~reduction:0) ~life_available:(payable_life p) ~life_due ~damage_loss:(mana_damage_loss t seat)
+    ~cost:(mana_at ab.cost.mana ~chosen_x ~reduction:0) ~leave_open ~life_available:(payable_life p) ~life_due ~damage_loss:(mana_damage_loss t seat)
     ~krrik_active:(has_active_static t ~controller:seat (function Special Krrik_phyrexian_black -> true | _ -> false))
     ()
 ;;
 
-let solve_activation ?reserved t seat obj ab ~chosen_x =
-  solve_with_sources t seat ~sources:(activation_sources ?reserved t seat obj ab) ab ~chosen_x
+let solve_activation ?reserved ?(leave_open = []) t seat obj ab ~chosen_x =
+  solve_with_sources ~leave_open t seat ~sources:(activation_sources ?reserved t seat obj ab) ab ~chosen_x
 ;;
 
 let activation_payments t seat obj (ab : Dsl.Activated_ability_def.t) =
@@ -635,7 +635,11 @@ let activation_options t seat (obj : Cr_object.t) (ab : Dsl.Activated_ability_de
   in
   let other id = not (Ids.Card_instance_id.equal id obj.id) in
   let untapped id = not (obj_exn t id).tapped in
-  let label id = sprintf "%s (#%d)" (Cr_object.name (obj_exn t id)) (Ids.Card_instance_id.to_int id) in
+  let label id =
+    let o = obj_exn t id in
+    let shown_id = projected_id t ~viewer:(Some seat) id in
+    sprintf "%s (#%d)" (Cr_object.name o) (Ids.Card_instance_id.to_int shown_id)
+  in
   let ctx = filter_context ~source:obj t ~eval ~controller:seat in
   match Dsl.Effect.recipient_choice ab.body, ab.body, ab.cost.crew with
   | Some (_, who), _, _ ->
@@ -729,9 +733,8 @@ let activation_options t seat (obj : Cr_object.t) (ab : Dsl.Activated_ability_de
       [ Option.map (List.hd sacrifices) ~f:(fun (n, ids) -> "Sacrifice", n, reserve n ids)
       ; Option.some_if c.discard_card ("Discard", 1, p.hand)
       ; Option.some_if (c.exile_gy_cards > 0) ("Exile", c.exile_gy_cards,
-          List.filter p.graveyard ~f:(fun id ->
-            let card = obj_exn t id in
-            Eval_filter.matches ctx c.exile_gy_filter card (characteristics t card)))
+          List.filter_map (ctx.world.graveyard seat) ~f:(fun (card, ev) ->
+            Option.some_if (Eval_filter.matches ctx c.exile_gy_filter card ev) card.id))
       ]
     in
     match groups with
@@ -985,7 +988,16 @@ let legal_priority_choices_with_internal t seat
       | _ -> false)
   in
   let out = ref [] in
-  let push choice internal = out := (choice, internal) :: !out in
+  let viewer = Some seat in
+  let push (choice : Action.Legal_choice.t) internal =
+    let choice =
+      match choice with
+      | Cast_spell ({ target = Some tgt; _ } as c) ->
+        Action.Legal_choice.Cast_spell { c with target = Some (projected_target t ~viewer tgt) }
+      | Pass | Play_land _ | Special_action _ | Cast_spell { target = None; _ } -> choice
+    in
+    out := (choice, internal) :: !out
+  in
   let top_access = lazy (snd (library_top_access t ~eval seat)) in
   let top_permits ~is_land ~life obj ev =
     List.exists (Lazy.force top_access) ~f:(fun (ctx, filter, lands, pay_life) ->
@@ -1244,10 +1256,11 @@ let legal_priority_choices_with_internal t seat
       (ab : Dsl.Activated_ability_def.t) =
     let id = obj.id in
     let ab =
-      match ev with
-      | None -> ab
-      | Some _ when ab.cost.mana.generic = 0 || List.is_empty (force discounts) -> ab
-      | Some source ->
+      match ev, kind with
+      | None, _ -> ab
+      | _, Turn_face_up when not t.legacy_pre_track_b_rules -> ab
+      | Some _, _ when ab.cost.mana.generic = 0 || List.is_empty (force discounts) -> ab
+      | Some source, _ ->
         let mana =
           List.fold (force discounts) ~init:ab.cost.mana ~f:(fun mana (ctx, filter, reduction, minimum) ->
             if Eval_filter.matches ctx filter obj source then
@@ -1319,7 +1332,7 @@ let legal_priority_choices_with_internal t seat
           in
           push
             (Cast_spell
-               { card_id = id
+               { card_id = projected_id t ~viewer:(Some seat) id
                ; card_name = sprintf "Activate: %s — %s" (Cr_object.name obj) display_label
                ; from_command_zone = false
                ; effective_mana_value =
@@ -1335,21 +1348,33 @@ let legal_priority_choices_with_internal t seat
     List.iteri (lookup_def t (off_battlefield_face obj)).activated ~f:(fun i -> offer obj None (Printed i)));
   List.iter t.battlefield ~f:(fun id ->
     match find_obj t id, Map.find eval id with
-    | Some obj, Some ev when not obj.phased_out && Seat.equal ev.controller seat
-                            && not (Evaluated_characteristics.restricted ev Activate) ->
-      let abilities =
-        if obj.face_down then (
-          match turn_up_rules t obj with
-          | Disguisable { turn_up_cost; _ } -> [ Dsl.turn_face_up turn_up_cost ]
-          | Single | Split _ | Modal_spell _ | Adventure _ | Prepare _ | Modal_land _ | Transforming _ -> [])
-        else (active_rules t ev).activated
+    | Some obj, Some ev when not obj.phased_out && Seat.equal ev.controller seat ->
+      (* CR 708.2 / 116.2b: Turning a disguised permanent face up is a special action,
+         not an activated ability — activation-only restrictions (e.g. Hold for
+         Questioning) do not suppress it, while genuine ability loss (Darksteel
+         Mutation / Imprisoned in the Moon) still does. Legacy pre-Track-B replay
+         preserves historical activation-restriction suppression (Review #13 P1 #2). *)
+      let turn_up_allowed =
+        (not t.legacy_pre_track_b_rules)
+        || not (Evaluated_characteristics.restricted ev Activate)
       in
-      if not ev.abilities_removed then List.iteri abilities ~f:(fun i -> offer obj (Some ev) (if obj.face_down then Turn_face_up else Printed i));
-      List.filter_map ev.granted_abilities ~f:Dsl.granted_activation
-      |> List.stable_dedup ~compare:Dsl.Activated_ability_def.compare
-      |> List.iter ~f:(fun ab ->
-        if not (List.mem abilities ab ~equal:Dsl.Activated_ability_def.equal)
-        then offer obj (Some ev) Granted ab)
+      if obj.face_down && (not ev.abilities_removed) && turn_up_allowed
+      then (
+        match turn_up_rules t obj with
+        | Disguisable { turn_up_cost; _ } ->
+          offer obj (Some ev) Turn_face_up (Dsl.turn_face_up turn_up_cost)
+        | Single | Split _ | Modal_spell _ | Adventure _ | Prepare _ | Modal_land _
+        | Transforming _ -> ());
+      if not (Evaluated_characteristics.restricted ev Activate)
+      then (
+        let abilities = if obj.face_down then [] else (active_rules t ev).activated in
+        if not ev.abilities_removed
+        then List.iteri abilities ~f:(fun i -> offer obj (Some ev) (Printed i));
+        List.filter_map ev.granted_abilities ~f:Dsl.granted_activation
+        |> List.stable_dedup ~compare:Dsl.Activated_ability_def.compare
+        |> List.iter ~f:(fun ab ->
+          if not (List.mem abilities ab ~equal:Dsl.Activated_ability_def.equal)
+          then offer obj (Some ev) Granted ab))
     | _ -> ());
   List.iter p.hand ~f:(fun id ->
     let obj = obj_exn t id in

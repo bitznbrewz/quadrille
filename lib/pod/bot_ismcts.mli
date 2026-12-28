@@ -10,8 +10,9 @@ open Quadrille_rules
       determinization via [Bot_determinizer.determinize] (which scrubs all unrevealed
       opponent zones, face-down permanents, foretell permissions, and attraction decks and
       canonically reshuffles hidden libraries from [seed]). Two engine states with
-      identical [Cr_engine.project_for_seat engine observer] yield bit-identical search
-      trees and chosen actions.
+      identical authorized observations ([Cr_engine.project_for_seat engine observer] and
+      [Cr_engine.Inspect.public_seen_card_names engine ~observer]) yield bit-identical
+      search trees and chosen actions.
     - **Legality & reservation integrity:** Root moves are pre-validated on a detached
       determinization (rejecting goad/tax violations before search), illegal internal
       edges are never credited during backpropagation, rollout fallbacks use
@@ -65,8 +66,13 @@ end
 module Session : sig
   type t
 
+  (** Create a steppable search session for [observer]. If [observer_view] is supplied to
+      avoid re-projecting [engine], it MUST be a fresh projection of the exact current
+      state of [engine] for [observer] (same [game_id], [for_seat], [turn], [phase], and
+      [active_seat], with no intervening mutations). *)
   val create
     :  ?config:Config.t
+    -> ?observer_view:View.Seat_view.t
     -> engine:Cr_engine.t
     -> observer:Seat.t
     -> persona:Heuristic_agent.Persona.t
@@ -86,6 +92,7 @@ end
     [Declare_blockers]). Does not mutate [engine]. *)
 val search
   :  ?config:Config.t
+  -> ?observer_view:View.Seat_view.t
   -> engine:Cr_engine.t
   -> observer:Seat.t
   -> persona:Heuristic_agent.Persona.t
@@ -93,3 +100,11 @@ val search
   -> prompt:Action.Prompt_kind.t
   -> unit
   -> Search_result.t
+
+module For_testing : sig
+  val outcome_value_and_winner
+    :  start_turn_id:int
+    -> Cr_engine.t
+    -> Event.Game_outcome.t
+    -> float Seat.Map.t * Seat.t option
+end

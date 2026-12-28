@@ -228,8 +228,9 @@ let has_first_strike_in_combat t =
   not (Set.is_empty (first_strikers t (evaluate_battlefield t)))
 ;;
 
-let combatant_name ((o, ev) : Cr_object.t * Evaluated_characteristics.t) =
-  sprintf "%s (#%d)" ev.name (Ids.Card_instance_id.to_int o.id)
+let combatant_name t ((o, ev) : Cr_object.t * Evaluated_characteristics.t) =
+  let name = if o.face_down then "Face-down creature" else ev.name in
+  format_object_for_viewer t ~viewer:None ~name o.id
 ;;
 
 (* CR 510.2. All assignment and prevention decisions have finished.
@@ -395,13 +396,13 @@ let resolve_assigned_damage t (assignment : C.assignment) =
            for each source damaging a player. *)
         (match target with
          | Player seat ->
-           let name = combatant_name (obj_exn t source_id, Map.find_exn eval source_id) in
+           let name = combatant_name t (obj_exn t source_id, Map.find_exn eval source_id) in
            let description = sprintf "damage from %s to %s" name (Seat.to_string seat) in
            choices := (seat, (description, options)) :: !choices
          | Permanent id when not (Set.mem !seen id) ->
            seen := Set.add !seen id;
            let ev = Map.find_exn eval id in
-           let description = "damage to " ^ combatant_name (obj_exn t id, ev) in
+           let description = "damage to " ^ combatant_name t (obj_exn t id, ev) in
            choices := (ev.controller, (description, options)) :: !choices
          | Permanent _ | Stack_item _ -> ());
         false)
@@ -575,7 +576,7 @@ and allocate t (allocation : C.allocation) amount =
 
 and choose_amount t attacker target ~low ~high ~preferred allocation =
   let eval = evaluate_battlefield t in
-  let name id = combatant_name (obj_exn t id, Map.find_exn eval id) in
+  let name id = combatant_name t (obj_exn t id, Map.find_exn eval id) in
   let recipient =
     match (target : Action.Target.t) with
     | Player seat -> Seat.to_string seat
@@ -721,6 +722,7 @@ let next_turn t =
     returns
   in
   let start returns seat =
+    t.turn_id <- t.turn_id + 1;
     let p = player t seat in
     p.phase_in_at_untap <- returns @ p.phase_in_at_untap;
     seat

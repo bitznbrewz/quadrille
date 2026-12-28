@@ -531,6 +531,7 @@ export interface PaymentPreview {
   open_sources: number;
   needs_choice: boolean;
   is_activation: boolean;
+  is_special_action?: boolean;
 }
 
 export type RulesAction =

@@ -886,6 +886,10 @@ module Static_def : sig
 
   (** A permanent remembers a single choice made as it enters. *)
   val entry_choices : t list -> string list option
+
+  (** If these statics include a Layer-7a [*/*] characteristic-defining P/T
+      ability on [Self], return its [(power, toughness)] quantities. *)
+  val self_cda_pt : t list -> (Quantity.t * Quantity.t) option
 end
 
 module Spell : sig
@@ -1079,6 +1083,7 @@ module Bound_targets : sig
   val rule : t -> Target_spec.t
   val primary : t -> Action.Target.t option
   val additional : t -> Action.Target.t list
+  val remap_ids : t -> f:(Ids.Card_instance_id.t -> Ids.Card_instance_id.t) -> t
 end
 
 (** [create] binds the selected face and cost. [announce] completes mode and target
@@ -1117,6 +1122,7 @@ module Cast_plan : sig
 
   val as_card_copy : t -> t
   val with_stack_exit : t -> Cr_object.stack_exit -> t
+  val remap_ids : t -> f:(Ids.Card_instance_id.t -> Ids.Card_instance_id.t) -> t
   val independent_modes : t -> (Core_effect.t * Core_effect.t) option
   val requires_x : t -> bool
   val choose_x : t -> int -> t

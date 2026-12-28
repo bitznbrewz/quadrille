@@ -247,16 +247,34 @@ let filter_readiness_for_viewer
     { r with coverage })
 ;;
 
-let project_room_rules_state (t : manager_state) (room : room) ~(viewer : Viewer.t)
+let project_room_rules_state_with
+  ?base_readiness
+  ?recovery_notice
+  ?public_snapshot
+  (t : manager_state)
+  (room : room)
+  ~(viewer : Viewer.t)
   : Protocol.Rules_state_view.t
   =
-  let seats_readiness =
-    compute_seats_readiness t room |> filter_readiness_for_viewer t room ~viewer
+  let base_readiness =
+    match base_readiness with
+    | Some r -> r
+    | None -> compute_seats_readiness t room
   in
-  let recovery_notice = effective_recovery_notice room in
+  let seats_readiness = filter_readiness_for_viewer t room ~viewer base_readiness in
+  let recovery_notice =
+    match recovery_notice with
+    | Some r -> r
+    | None -> effective_recovery_notice room
+  in
   match room.rules_session with
   | Some sess ->
-    Rules_session.project_rules_state ~viewer ~seats_readiness ?recovery_notice sess
+    Rules_session.project_rules_state
+      ~viewer
+      ~seats_readiness
+      ?recovery_notice
+      ?public_snapshot
+      sess
   | None ->
     (match room.rules_mode with
      | Protocol.Rules_mode.Manual ->
@@ -326,20 +344,59 @@ let project_room_rules_state (t : manager_state) (room : room) ~(viewer : Viewer
        })
 ;;
 
+let project_room_rules_state (t : manager_state) (room : room) ~(viewer : Viewer.t)
+  : Protocol.Rules_state_view.t
+  =
+  project_room_rules_state_with t room ~viewer
+;;
+
+let send_rules_state_to_client_with
+  ?base_readiness
+  ?recovery_notice
+  ?public_snapshot
+  (t : manager_state)
+  (room : room)
+  (client : client_conn)
+  : bool
+  =
+  let state_view =
+    project_room_rules_state_with
+      ?base_readiness
+      ?recovery_notice
+      ?public_snapshot
+      t
+      room
+      ~viewer:client.viewer
+  in
+  send_msg_bounded client.writer (Protocol.Server_msg.Rules_state state_view)
+;;
+
 let send_rules_state_to_client
   (t : manager_state)
   (room : room)
   (client : client_conn)
   : bool
   =
-  let state_view = project_room_rules_state t room ~viewer:client.viewer in
-  send_msg_bounded client.writer (Protocol.Server_msg.Rules_state state_view)
+  send_rules_state_to_client_with t room client
 ;;
 
 let broadcast_rules_state (t : manager_state) (room : room) =
+  let base_readiness = compute_seats_readiness t room in
+  let recovery_notice = effective_recovery_notice room in
+  let public_snapshot =
+    Option.map room.rules_session ~f:Rules_session.public_rules_snapshot
+  in
   let dead_ws = ref [] in
   Hashtbl.iter room.clients ~f:(fun client ->
-    if not (send_rules_state_to_client t room client) then dead_ws := client.id :: !dead_ws);
+    if not
+         (send_rules_state_to_client_with
+            ~base_readiness
+            ~recovery_notice
+            ?public_snapshot
+            t
+            room
+            client)
+    then dead_ws := client.id :: !dead_ws);
   List.iter !dead_ws ~f:(Hashtbl.remove room.clients);
   if not (List.is_empty !dead_ws) then maybe_pause_abandoned_bots room
 ;;

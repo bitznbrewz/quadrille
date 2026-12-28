@@ -23,6 +23,8 @@ type world =
   ; library_size : Seat.t -> int
   ; graveyard_size : Seat.t -> int
   ; graveyard : Seat.t -> (Cr_object.t * Evaluated_characteristics.t) list
+  ; graveyard_entry : Seat.t -> Ids.Card_instance_id.t -> (Cr_object.t * Evaluated_characteristics.t) option
+  ; count_graveyard_cache : (Seat.t * Seat.t option * Seat.t * Object_filter.t, int) Hashtbl.t
   ; commander_casts : Seat.t -> int
   ; creatures_died : int
   ; noncombat_damage : Seat.t -> int
@@ -30,6 +32,7 @@ type world =
   ; damaged_by : Timestamp.t -> Timestamp.t -> bool
   ; attacking : Ids.Card_instance_id.t -> bool
   ; battlefield : (Cr_object.t * Evaluated_characteristics.t) list Lazy.t
+  ; with_battlefield : (Cr_object.t * Evaluated_characteristics.t) list Lazy.t -> world
   }
 
 (* CR 608.2h. Saved by one instruction for the following instruction,
@@ -232,7 +235,192 @@ and quantity ?previous ?target_player ?recipient ctx ~controller (expr : Quantit
     |> List.map ~f:ctx.world.hand_size
     |> List.min_elt ~compare:Int.compare |> Option.value ~default:0
   | Count_graveyard filter ->
-    List.count (ctx.world.graveyard controller) ~f:(fun (obj, ev) -> matches ctx filter obj ev)
+    let rec player_rel_is_static (r : Player_rel.t) =
+      match r with
+      | Any | You | Opponent | Owner | Seat _ | Active_player | Dealt_damage_this_turn ->
+        true
+      | Affected_player -> false
+    and filter_is_cacheable (f : Object_filter.t) =
+      match f with
+      | Any
+      | Named _
+      | In_zone _
+      | Has_type _
+      | Has_subtype _
+      | Has_basic_land_type _
+      | Has_color _
+      | Colorless
+      | Monocolored
+      | Legendary
+      | Basic
+      | Token
+      | Historic
+      | Planeswalker
+      | Permanent
+      | Tapped
+      | Attacking
+      | Attacked_this_turn
+      | Prepared
+      | Dealt_damage_this_turn
+      | Suspected
+      | Has_counter _
+      | Has_keyword _
+      | Specific _
+      | Resolved_group _ -> true
+      | Controlled_by rel | Owned_by rel -> player_rel_is_static rel
+      | Self
+      | Attached_to_source
+      | Paired_with_source
+      | Damaged_by_source_this_turn
+      | Phased_by_source -> false
+      | Power (_, q) | Toughness (_, q) | Mana_value (_, q) -> quantity_is_cacheable q
+      | And fs | Or fs -> List.for_all fs ~f:filter_is_cacheable
+      | Not inner -> filter_is_cacheable inner
+    and quantity_is_cacheable (q : Quantity.t) =
+      match q with
+      | Const _
+      | Commander_casts
+      | Creatures_died_this_turn
+      | Smallest_hand_size
+      | Controller_life
+      | Controller_hand_size
+      | Visits_this_turn
+      | Controller_library_size
+      | Controller_graveyard_size
+      | Opponent_noncombat_damage_this_turn
+      | Devotion _
+      | Spells_cast_this_turn
+      | Instants_sorceries_cast_this_turn
+      | Life_gained_this_turn
+      | Experience_counters
+      | Rad_counters
+      | Attacking_creature_count -> true
+      | Life_lost_this_turn rel | Cards_drawn_this_turn rel -> player_rel_is_static rel
+      | X
+      | Trigger_amount
+      | Source_level
+      | Source_counters _
+      | Source_counter_total
+      | Recipient_hand_size
+      | Recipient_life_lost_this_turn
+      | Half_recipient_life_rounded_up
+      | Target_hand_size _
+      | Previous_max_count
+      | Previous_count
+      | Previous_matching _
+      | Previous_power
+      | Previous_mana_value -> false
+      | Count_objects f
+      | Count_colors f
+      | Count_basic_land_types f
+      | Count_distinct_names f
+      | Count_graveyard f
+      | Sum_power f
+      | Greatest_power f
+      | Least_toughness f
+      | Total_mana_value f -> filter_is_cacheable f
+      | Half_rounded_up inner | Scale (_, inner) -> quantity_is_cacheable inner
+      | Add (a, b) | Max (a, b) -> quantity_is_cacheable a && quantity_is_cacheable b
+    in
+    (* Every card in [controller]'s graveyard has [ev.controller = controller] (CR 400.3),
+       so any [Power]/[Toughness]/[Mana_value] quantity inside [filter] is loop-invariant
+       across all N graveyard cards. Constant-folding those quantities once turns nested
+       forms like [Count_graveyard (Mana_value (Le, Count_graveyard (Not Self)))] into
+       cacheable [Mana_value (Le, Const k)] queries, preserving strict O(N) scaling. *)
+    let rec fold_quantities (f : Object_filter.t) : Object_filter.t =
+      match f with
+      | Power (_, Const _) | Toughness (_, Const _) | Mana_value (_, Const _) -> f
+      | Power (cmp, q) -> Power (cmp, Const (quantity ctx ~controller q))
+      | Toughness (cmp, q) -> Toughness (cmp, Const (quantity ctx ~controller q))
+      | Mana_value (cmp, q) -> Mana_value (cmp, Const (quantity ctx ~controller q))
+      | And fs -> And (List.map fs ~f:fold_quantities)
+      | Or fs -> Or (List.map fs ~f:fold_quantities)
+      | Not inner -> Not (fold_quantities inner)
+      | Any
+      | Self
+      | Attached_to_source
+      | Paired_with_source
+      | Named _
+      | In_zone _
+      | Has_type _
+      | Has_subtype _
+      | Has_basic_land_type _
+      | Has_color _
+      | Colorless
+      | Monocolored
+      | Legendary
+      | Basic
+      | Token
+      | Historic
+      | Planeswalker
+      | Permanent
+      | Controlled_by _
+      | Owned_by _
+      | Tapped
+      | Attacking
+      | Attacked_this_turn
+      | Prepared
+      | Damaged_by_source_this_turn
+      | Phased_by_source
+      | Dealt_damage_this_turn
+      | Suspected
+      | Has_counter _
+      | Has_keyword _
+      | Specific _
+      | Resolved_group _ -> f
+    in
+    let filter = fold_quantities filter in
+    let count_cached f =
+      let source_owner = Option.map ctx.source ~f:(fun src -> src.owner) in
+      let key = ctx.controller, source_owner, controller, f in
+      match Hashtbl.find ctx.world.count_graveyard_cache key with
+      | Some n -> n
+      | None ->
+        let n =
+          List.count (ctx.world.graveyard controller) ~f:(fun (obj, ev) ->
+            matches ctx f obj ev)
+        in
+        Hashtbl.set ctx.world.count_graveyard_cache ~key ~data:n;
+        n
+    in
+    let peel_not_self (f : Object_filter.t) : Object_filter.t option =
+      let rec flatten_and = function
+        | Object_filter.And fs -> List.concat_map fs ~f:flatten_and
+        | Any -> []
+        | other -> [ other ]
+      in
+      let factors = flatten_and f in
+      if not (List.exists factors ~f:(Object_filter.equal (Object_filter.Not Self)))
+      then None
+      else (
+        let rest =
+          List.filter factors ~f:(fun x ->
+            not (Object_filter.equal x (Object_filter.Not Self)))
+        in
+        Some
+          (match rest with
+           | [] -> Any
+           | [ single ] -> single
+           | many -> And many))
+    in
+    if filter_is_cacheable filter
+    then count_cached filter
+    else (
+      match peel_not_self filter with
+      | Some base_f when filter_is_cacheable base_f ->
+        let total = count_cached base_f in
+        let self_subtract =
+          match ctx.source with
+          | Some src when Zone.equal src.zone Graveyard && Seat.equal src.owner controller ->
+            (match ctx.world.graveyard_entry controller src.id with
+             | Some (obj, ev) when matches ctx base_f obj ev -> 1
+             | Some _ | None -> 0)
+          | Some _ | None -> 0
+        in
+        total - self_subtract
+      | _ ->
+        List.count (ctx.world.graveyard controller) ~f:(fun (obj, ev) ->
+          matches ctx filter obj ev))
   | Count_distinct_names filter ->
     List.filter_map (Lazy.force ctx.world.battlefield) ~f:(fun (obj, ev) ->
       Option.some_if (matches ctx filter obj ev) ev.name)

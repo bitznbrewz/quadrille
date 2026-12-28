@@ -369,10 +369,31 @@ module Manager = struct
          in
          (match res with
           | Ok (Ok ()) ->
-            (* Otherwise new opening actions could be appended to a legacy
-               snapshot and be misread on the next restart. *)
-            if not persisted.round_mulligans then persist_room_snapshot t room;
-            return ()
+            (* Persist a migrated snapshot immediately and await its completion before
+               any new live actions can be appended to the WAL whenever opening-mulligan
+               format, face-down ID encoding, or the pre-Track-B rules boundary was
+               migrated on load (Review #13 P1 #1). *)
+            let migrated_rules_metadata =
+              match room.rules_session with
+              | None -> false
+              | Some sess ->
+                let exp = Rules_session.export_persisted_state sess in
+                not
+                  (Option.equal
+                     Quadrille_pod.Replay_journal.Face_down_id_encoding.equal
+                     persisted.face_down_id_encoding
+                     exp.face_down_id_encoding
+                   && Option.equal
+                        Int.equal
+                        persisted.legacy_pre_track_b_until_step
+                        exp.legacy_pre_track_b_until_step)
+            in
+            if (not persisted.round_mulligans) || migrated_rules_metadata
+            then (
+              match%map persist_room_snapshot_sync t room with
+              | Ok () -> ()
+              | Error err -> Error.raise err)
+            else return ()
           | Ok (Error err) ->
             Log.Global.error
               "Failed to replay persisted Rules_session for room %s: %s"

@@ -95,6 +95,14 @@ let max_mana_out_of_modes (modes : Cr_mana.Mana_mode.t list) : int =
       Int.max acc 2)
 ;;
 
+type fetch_target_info =
+  { name : string
+  ; colors : Card.Color.t list
+  ; basic_types : Cr_types.Basic_land_type.t list
+  ; etb_rule : Cr_card_dsl.Land_etb_condition.t
+  ; is_basic : bool
+  }
+
 type card_info =
   { oracle : Card.Oracle_card.t
   ; is_land : bool
@@ -115,9 +123,167 @@ type card_info =
   ; basic_land_types : Cr_types.Basic_land_type.t list
   ; is_basic_land : bool
   ; land_etb_rule : Cr_card_dsl.Land_etb_condition.t option
+  ; fetch_targets : (bool * fetch_target_info list) option
   }
 
-let build_card_info ~commander_identity ~has_commander (o : Card.Oracle_card.t)
+(* Explicit fetch-land heuristic (#15): inspect registered activated abilities for
+   sacrifice-to-search land abilities and restrict produced colors and entry conditions
+   strictly to eligible targets actually present in [deck_lands] (never inventing 5-color
+   or unconditionally untapped sources). *)
+let rec filter_matches_deck_land
+  ~(basic_types : Cr_types.Basic_land_type.t list)
+  ~(is_basic : bool)
+  (filter : Cr_types.Object_filter.t)
+  : bool
+  =
+  match filter with
+  | Any | Has_type Land | Permanent -> true
+  | Basic -> is_basic
+  | Has_basic_land_type blt ->
+    List.mem basic_types blt ~equal:Cr_types.Basic_land_type.equal
+  | And fs ->
+    List.for_all fs ~f:(filter_matches_deck_land ~basic_types ~is_basic)
+  | Or fs ->
+    List.exists fs ~f:(filter_matches_deck_land ~basic_types ~is_basic)
+  | Not f -> not (filter_matches_deck_land ~basic_types ~is_basic f)
+  | Self | Attached_to_source | Paired_with_source | Named _ | In_zone _
+  | Has_type _ | Has_subtype _ | Has_color _ | Colorless | Monocolored | Legendary
+  | Token | Historic | Planeswalker | Controlled_by _ | Owned_by _ | Tapped
+  | Attacking | Attacked_this_turn | Prepared | Damaged_by_source_this_turn
+  | Phased_by_source | Dealt_damage_this_turn | Suspected | Has_counter _
+  | Has_keyword _ | Power _ | Toughness _ | Mana_value _ | Specific _
+  | Resolved_group _ -> false
+;;
+
+let fetch_land_modes_from_deck
+  ~commander_identity
+  ~has_commander
+  ~(deck_lands : Card.Oracle_card.t list)
+  (def : Cr_card_dsl.Card_def.t)
+  : (Cr_mana.Mana_mode.t list * Cr_types.Basic_land_type.t list * bool * fetch_target_info list) option
+  =
+  let fetch_spec =
+    List.find_map def.activated ~f:(fun ab ->
+      if not ab.cost.sacrifice_self
+      then None
+      else (
+        let rec find_search (ce : Cr_card_dsl.Core_effect.t) =
+          match ce with
+          | Search_library { to_zone = Battlefield; filter; tapped; _ } ->
+            Some (filter, tapped)
+          | Sequence xs -> List.find_map xs ~f:find_search
+          | May e -> find_search e
+          | Up_to_one_target { chosen; declined; _ } ->
+            Option.first_some (find_search chosen) (find_search declined)
+          | If { then_; else_; _ } ->
+            Option.first_some (find_search then_) (find_search else_)
+          | Nop | Require_target _ | Choose_in_turn _ | Modal _ | Draw _ | Discard _
+          | Mill _ | Gain_life _ | Lose_life _ | Deal_damage _ | Deal_damage_each _
+          | Move_object _ | Move_matching _ | Choose_cards _ | Sacrifice_choice _
+          | Counter_spell _ | Create_token _ | Create_copy _ | Search_library _
+          | Exile_impulse _ | Grant_play_permission _ | Schedule_delayed_trigger _
+          | Counters _ | Set_status _ | Apply_continuous _ | Change_control _
+          | Attach_self _ | Add_mana _ | Copy_spell _ | Prevent _
+          | Reflexive_sacrifice _ | Extra _ | Grant_next_cast_keyword _ | Win_game _
+          | Randomize _ | Player_rule _ | Look_at _ | Cast_now _ | Redirect _
+          | Transform _ | Pair _ -> None
+        in
+        match ab.body with
+        | Core ce -> find_search ce
+        | Special _ -> None))
+  in
+  Option.map fetch_spec ~f:(fun (filter, search_tapped) ->
+    let eligible =
+      List.filter_map deck_lands ~f:(fun land_o ->
+        if not (Card.Oracle_card.is_land land_o)
+        then None
+        else (
+          let dsl_opt = Cr_card_dsl.lookup_by_name land_o.name in
+          let basic_types =
+            match dsl_opt with
+            | Some d ->
+              List.filter_map d.subtypes ~f:(function
+                | Cr_types.Subtype.Basic blt -> Some blt
+                | _ -> None)
+            | None ->
+              (match String.lowercase land_o.name with
+               | "plains" -> [ Plains ]
+               | "island" -> [ Island ]
+               | "swamp" -> [ Swamp ]
+               | "mountain" -> [ Mountain ]
+               | "forest" -> [ Forest ]
+               | _ -> [])
+          in
+          let is_basic =
+            match String.lowercase land_o.name with
+            | "plains" | "island" | "swamp" | "mountain" | "forest" | "wastes" -> true
+            | _ -> false
+          in
+          if not (filter_matches_deck_land ~basic_types ~is_basic filter)
+          then None
+          else (
+            let dummy_id = Ids.Card_instance_id.of_int 0 in
+            match
+              Bot_belief.mana_source_of_oracle
+                ~source_id:dummy_id
+                ~commander_identity
+                ~has_commander
+                land_o
+            with
+            | None -> None
+            | Some src ->
+              let etb_rule =
+                match dsl_opt with
+                | Some d -> d.land_etb
+                | None ->
+                  let txt = String.lowercase land_o.oracle_text in
+                  if has_pat p_enters_tapped txt || has_pat p_enters_bf_tapped txt
+                  then Always_tapped
+                  else Always_untapped
+              in
+              Some
+                { name = land_o.name
+                ; colors =
+                    colors_of_mana_modes src.modes
+                    |> List.dedup_and_sort ~compare:Card.Color.compare
+                ; basic_types
+                ; etb_rule
+                ; is_basic
+                })))
+    in
+    if List.is_empty eligible
+    then [], [], true, []
+    else (
+      let cols =
+        List.concat_map eligible ~f:(fun ft -> ft.colors)
+        |> List.dedup_and_sort ~compare:Card.Color.compare
+      in
+      let fetched_basics =
+        List.concat_map eligible ~f:(fun ft -> ft.basic_types)
+        |> List.dedup_and_sort ~compare:Cr_types.Basic_land_type.compare
+      in
+      let modes =
+        if List.is_empty cols
+        then []
+        else
+          [ Cr_mana.Mana_mode.Produce_choice
+              { options = List.map cols ~f:(fun c -> Cr_types.Mana_symbol.Color c)
+              ; amount = 1
+              ; life_cost = 0
+              ; self_damage = 0
+              ; sacrifice_self = false
+              ; tap_self = true
+              }
+          ]
+      in
+      modes, fetched_basics, search_tapped, eligible))
+;;
+
+let build_card_info
+  ~commander_identity
+  ~has_commander
+  ?(deck_lands = [])
+  (o : Card.Oracle_card.t)
   : card_info
   =
   let is_land = Card.Oracle_card.is_land o in
@@ -127,7 +293,8 @@ let build_card_info ~commander_identity ~has_commander (o : Card.Oracle_card.t)
   let cr_cost = Cr_types.Cr_mana_cost.of_protocol o.mana_cost in
   let role = Bot_state_eval.Card_role.classify_oracle o in
   let dummy_id = Ids.Card_instance_id.of_int 0 in
-  let mana_modes =
+  let dsl_opt = Cr_card_dsl.lookup_by_name o.name in
+  let direct_modes =
     match
       Bot_belief.mana_source_of_oracle
         ~source_id:dummy_id
@@ -137,6 +304,19 @@ let build_card_info ~commander_identity ~has_commander (o : Card.Oracle_card.t)
     with
     | Some src -> src.modes
     | None -> []
+  in
+  let fetch_opt =
+    if is_land && List.is_empty direct_modes
+    then
+      Option.bind
+        dsl_opt
+        ~f:(fetch_land_modes_from_deck ~commander_identity ~has_commander ~deck_lands)
+    else None
+  in
+  let mana_modes =
+    match fetch_opt with
+    | Some (modes, _, _, _) -> modes
+    | None -> direct_modes
   in
   let has_mana_ability = not (List.is_empty mana_modes) in
   let mana_colors = colors_of_mana_modes mana_modes in
@@ -173,28 +353,35 @@ let build_card_info ~commander_identity ~has_commander (o : Card.Oracle_card.t)
     let txt = force lower_txt in
     has_pat p_enters_tapped txt || has_pat p_enters_bf_tapped txt
   in
-  let dsl_opt = Cr_card_dsl.lookup_by_name o.name in
   let basic_land_types =
-    match dsl_opt with
-    | Some def ->
-      List.filter_map def.subtypes ~f:(function
-        | Cr_types.Subtype.Basic blt -> Some blt
-        | _ -> None)
+    match fetch_opt with
+    | Some (_, fetched_basics, _, _) -> List.take fetched_basics 1
     | None ->
-      (match String.lowercase o.name with
-       | "plains" -> [ Plains ]
-       | "island" -> [ Island ]
-       | "swamp" -> [ Swamp ]
-       | "mountain" -> [ Mountain ]
-       | "forest" -> [ Forest ]
-       | _ -> [])
+      (match dsl_opt with
+       | Some def ->
+         List.filter_map def.subtypes ~f:(function
+           | Cr_types.Subtype.Basic blt -> Some blt
+           | _ -> None)
+       | None ->
+         (match String.lowercase o.name with
+          | "plains" -> [ Plains ]
+          | "island" -> [ Island ]
+          | "swamp" -> [ Swamp ]
+          | "mountain" -> [ Mountain ]
+          | "forest" -> [ Forest ]
+          | _ -> []))
   in
   let is_basic_land =
     match String.lowercase o.name with
     | "plains" | "island" | "swamp" | "mountain" | "forest" | "wastes" -> true
     | _ -> false
   in
-  let land_etb_rule = Option.map dsl_opt ~f:(fun def -> def.land_etb) in
+  let land_etb_rule, fetch_targets =
+    match fetch_opt with
+    | Some (_, _, search_tapped, targets) ->
+      None, Some (search_tapped, targets)
+    | None -> Option.map dsl_opt ~f:(fun def -> def.land_etb), None
+  in
   { oracle = o
   ; is_land
   ; is_creature
@@ -214,7 +401,36 @@ let build_card_info ~commander_identity ~has_commander (o : Card.Oracle_card.t)
   ; basic_land_types
   ; is_basic_land
   ; land_etb_rule
+  ; fetch_targets
   }
+;;
+
+let etb_rule_enters_tapped
+  ~controlled_lands
+  ~controlled_basic_types
+  ~controlled_basic_land_count
+  ~num_alive_opponents
+  ~turn
+  (rule : Cr_card_dsl.Land_etb_condition.t)
+  =
+  match rule with
+  | Always_untapped -> false
+  | Always_tapped -> true
+  | Shock_pay_2_life | Bolt_pay_3_life -> false
+  | Untapped_first_turns n -> turn > n
+  | Untapped_if_two_or_more_opponents -> num_alive_opponents < 2
+  | Untapped_if_two_or_more_other_lands -> controlled_lands < 2
+  | Untapped_if_two_or_fewer_other_lands -> controlled_lands > 2
+  | Untapped_if_controls_basic_type reqs ->
+    not
+      (List.exists reqs ~f:(fun req ->
+         List.mem controlled_basic_types req ~equal:Cr_types.Basic_land_type.equal))
+  | Untapped_if_reveal _ -> true
+  | Untapped_if_control (Has_basic_land_type req, n) ->
+    List.count controlled_basic_types ~f:(Cr_types.Basic_land_type.equal req) < n
+  | Untapped_if_control (Has_type Land, n) -> controlled_lands < n
+  | Untapped_if_control _ -> true
+  | Untapped_if_two_or_more_basic_lands -> controlled_basic_land_count < 2
 ;;
 
 let land_enters_tapped_fast
@@ -225,21 +441,30 @@ let land_enters_tapped_fast
   ~turn
   (c : card_info)
   =
-  match c.land_etb_rule with
-  | Some Always_untapped -> false
-  | Some Always_tapped -> true
-  | Some (Shock_pay_2_life | Bolt_pay_3_life) -> false
-  | Some (Untapped_first_turns n) -> turn > n
-  | Some Untapped_if_two_or_more_opponents -> num_alive_opponents < 2
-  | Some Untapped_if_two_or_more_other_lands -> controlled_lands < 2
-  | Some Untapped_if_two_or_fewer_other_lands -> controlled_lands > 2
-  | Some (Untapped_if_controls_basic_type reqs) ->
-    not
-      (List.exists reqs ~f:(fun req ->
-         List.mem controlled_basic_types req ~equal:Cr_types.Basic_land_type.equal))
-  | Some (Untapped_if_reveal _ | Untapped_if_control _) -> true
-  | Some Untapped_if_two_or_more_basic_lands -> controlled_basic_land_count < 2
-  | None -> c.perm_enters_tapped
+  match c.fetch_targets with
+  | Some (search_tapped, targets) ->
+    if search_tapped || List.is_empty targets
+    then true
+    else
+      List.for_all targets ~f:(fun ft ->
+        etb_rule_enters_tapped
+          ~controlled_lands
+          ~controlled_basic_types
+          ~controlled_basic_land_count
+          ~num_alive_opponents
+          ~turn
+          ft.etb_rule)
+  | None ->
+    (match c.land_etb_rule with
+     | Some rule ->
+       etb_rule_enters_tapped
+         ~controlled_lands
+         ~controlled_basic_types
+         ~controlled_basic_land_count
+         ~num_alive_opponents
+         ~turn
+         rule
+     | None -> c.perm_enters_tapped)
 ;;
 
 let sim_source_of_info ~next_id ~enters_tapped (c : card_info) : sim_source option =
@@ -312,10 +537,18 @@ let try_pay_simple_sources (avail : sim_source list) (c : card_info)
         List.exists used ~f:(fun u ->
           Ids.Card_instance_id.equal s.mana_source.source_id u.mana_source.source_id)
       in
+      let same_simple_opts (a : sim_source) (b : sim_source) =
+        Option.equal
+          (List.equal Cr_types.Mana_symbol.equal)
+          a.simple_opts
+          b.simple_opts
+      in
       (* Pick [need] least-flexible unused sources ONLY when the choice is strictly
-         unambiguous (all unused sources are needed, or there is a strict flexibility gap
-         between the picked and unpicked sources). Any tie defers to Cr_mana.solve_payment
-         so tie-breaking and remaining mana colors remain 100% identical. *)
+         unambiguous (all unused sources are needed, there is a strict flexibility gap
+         between the picked and unpicked sources, or all unused sources at the boundary
+         flexibility tier produce the exact same mana options). Any remaining ambiguity
+         defers to Cr_mana.solve_payment so tie-breaking and remaining mana colors remain
+         100% identical. *)
       let pick_generic_unique ~used ~need =
         if need = 0
         then Some []
@@ -332,7 +565,10 @@ let try_pay_simple_sources (avail : sim_source list) (c : card_info)
             in
             let last_picked = List.nth_exn sorted (need - 1) in
             let first_unpicked = List.nth_exn sorted need in
-            if source_len last_picked < source_len first_unpicked
+            let boundary_len = source_len last_picked in
+            if boundary_len < source_len first_unpicked
+               || List.for_all sorted ~f:(fun s ->
+                    source_len s <> boundary_len || same_simple_opts s last_picked)
             then Some (List.take sorted need)
             else None))
       in
@@ -347,6 +583,7 @@ let try_pay_simple_sources (avail : sim_source list) (c : card_info)
         let best_src = ref None in
         let best_len = ref Int.max_value in
         let best_count = ref 0 in
+        let all_best_same = ref true in
         List.iter avail ~f:(fun s ->
           match s.simple_opts with
           | Some opts when List.mem opts target ~equal:Cr_types.Mana_symbol.equal ->
@@ -355,14 +592,20 @@ let try_pay_simple_sources (avail : sim_source list) (c : card_info)
             then (
               best_len := len;
               best_src := Some s;
-              best_count := 1)
+              best_count := 1;
+              all_best_same := true)
             else if len = !best_len
-            then incr best_count
+            then (
+              incr best_count;
+              match !best_src with
+              | Some first ->
+                if not (same_simple_opts s first) then all_best_same := false
+              | None -> ())
           | _ -> ());
         (match !best_src with
          | None -> Some None
          | Some _ when n_avail = mv -> Some (Some avail)
-         | Some s when !best_count = 1 ->
+         | Some s when !best_count = 1 || !all_best_same ->
            (match pick_generic_unique ~used:[ s ] ~need:generic with
             | Some gen_tapped -> Some (Some (s :: gen_tapped))
             | None -> None)
@@ -404,25 +647,20 @@ let try_pay_simple_sources (avail : sim_source list) (c : card_info)
             if n_avail = mv
             then Some (Some avail)
             else (
-              let has_tied_unused_mono =
-                List.exists avail ~f:(fun s ->
-                  (not (is_used used s))
-                  &&
-                  match s.simple_opts with
-                  | Some [ Cr_types.Mana_symbol.Color c ] ->
-                    List.mem colored c ~equal:Card.Color.equal
-                  | _ -> false)
-              in
-              if has_tied_unused_mono
-              then None
-              else (
-                match pick_generic_unique ~used ~need:generic with
-                | Some gen_tapped -> Some (Some (used @ gen_tapped))
-                | None -> None)))))
+              match pick_generic_unique ~used ~need:generic with
+              | Some gen_tapped -> Some (Some (used @ gen_tapped))
+              | None -> None))))
 ;;
 
-let try_pay_cost ~(pool : Cr_types.Mana_pool.t) (sources : sim_source list) (c : card_info)
-  : sim_payment option
+type avail_snapshot =
+  { upper : int
+  ; all_simple : bool
+  ; avail_sim : sim_source list
+  ; avail_mana_sources : Cr_mana.Mana_source.t list Lazy.t
+  }
+
+let snapshot_available ~(pool : Cr_types.Mana_pool.t) (sources : sim_source list)
+  : avail_snapshot
   =
   let pool_total = Cr_types.Mana_pool.total pool in
   let upper = ref pool_total in
@@ -434,25 +672,46 @@ let try_pay_cost ~(pool : Cr_types.Mana_pool.t) (sources : sim_source list) (c :
       upper := !upper + s.max_mana_out;
       if Option.is_none s.simple_opts then all_simple := false;
       avail_sim_rev := s :: !avail_sim_rev));
-  if !upper < c.mv
+  let avail_sim = List.rev !avail_sim_rev in
+  let avail_mana_sources = lazy (List.map avail_sim ~f:(fun s -> s.mana_source)) in
+  { upper = !upper; all_simple = !all_simple; avail_sim; avail_mana_sources }
+;;
+
+let try_pay_cost_with_avail
+  ~(pool : Cr_types.Mana_pool.t)
+  (avail : avail_snapshot)
+  (c : card_info)
+  : sim_payment option
+  =
+  if avail.upper < c.mv
   then None
-  else (
-    let avail_sim = List.rev !avail_sim_rev in
-    if !all_simple
-    then (
-      match try_pay_simple_sources avail_sim c with
-      | Some (Some tapped) -> Some (Tap_simple tapped)
-      | Some None -> None
-      | None ->
-        let avail = List.map avail_sim ~f:(fun s -> s.mana_source) in
-        Option.map
-          (Cr_mana.solve_payment ~pool ~sources:avail ~cost:c.cr_cost ())
-          ~f:(fun plan -> Full_plan plan))
-    else (
-      let avail = List.map avail_sim ~f:(fun s -> s.mana_source) in
+  else if avail.all_simple
+  then (
+    match try_pay_simple_sources avail.avail_sim c with
+    | Some (Some tapped) -> Some (Tap_simple tapped)
+    | Some None -> None
+    | None ->
       Option.map
-        (Cr_mana.solve_payment ~pool ~sources:avail ~cost:c.cr_cost ())
-        ~f:(fun plan -> Full_plan plan)))
+        (Cr_mana.solve_payment
+           ~pool
+           ~sources:(Lazy.force avail.avail_mana_sources)
+           ~cost:c.cr_cost
+           ())
+        ~f:(fun plan -> Full_plan plan))
+  else
+    Option.map
+      (Cr_mana.solve_payment
+         ~pool
+         ~sources:(Lazy.force avail.avail_mana_sources)
+         ~cost:c.cr_cost
+         ())
+      ~f:(fun plan -> Full_plan plan)
+;;
+
+let try_pay_cost ~(pool : Cr_types.Mana_pool.t) (sources : sim_source list) (c : card_info)
+  : sim_payment option
+  =
+  try_pay_cost_with_avail ~pool (snapshot_available ~pool sources) c
 ;;
 
 let apply_payment_plan
@@ -477,17 +736,35 @@ let apply_payment_plan
     List.iter plan.leftover_to_pool ~f:(fun sym -> Cr_types.Mana_pool.add pool sym 1)
 ;;
 
+let land_counts_of_cards (cards : card_info list) : int String.Map.t =
+  List.fold cards ~init:String.Map.empty ~f:(fun acc c ->
+    if c.is_land
+    then Map.update acc c.oracle.name ~f:(fun prev -> Option.value prev ~default:0 + 1)
+    else acc)
+;;
+
 let simulate_hand_4_turns
   ~(skip_turn1_draw : bool)
   ~(num_alive_opponents : int)
   ~(kept_hand : card_info list)
   ~(commanders : card_info list)
   ~(draws : card_info list)
+  ~(initial_library_land_counts : int String.Map.t)
   : float
   =
   let hand = ref kept_hand in
   let cmd_zone = ref commanders in
   let draw_pile = ref draws in
+  let lib_land_counts = ref initial_library_land_counts in
+  let decrement_lib_land name =
+    match Map.find !lib_land_counts name with
+    | Some n when n > 1 -> lib_land_counts := Map.set !lib_land_counts ~key:name ~data:(n - 1)
+    | Some _ -> lib_land_counts := Map.remove !lib_land_counts name
+    | None -> ()
+  in
+  let available_fetch_targets (targets : fetch_target_info list) =
+    List.filter targets ~f:(fun ft -> Map.mem !lib_land_counts ft.name)
+  in
   let sources : sim_source list ref = ref [] in
   let lands_played = ref 0 in
   let basic_types_in_play : Cr_types.Basic_land_type.t list ref = ref [] in
@@ -498,6 +775,7 @@ let simulate_hand_4_turns
     | [] -> ()
     | c :: rest ->
       draw_pile := rest;
+      if c.is_land then decrement_lib_land c.oracle.name;
       hand := c :: !hand
   in
   let score = ref 0.0 in
@@ -517,13 +795,28 @@ let simulate_hand_4_turns
        Commander everyone draws on Turn 1. *)
     if turn > 1 || not skip_turn1_draw then draw_one ();
     let land_etb_tapped l =
-      land_enters_tapped_fast
-        ~controlled_lands:!lands_played
-        ~controlled_basic_types:!basic_types_in_play
-        ~controlled_basic_land_count:!basic_lands_in_play
-        ~num_alive_opponents
-        ~turn
-        l
+      match l.fetch_targets with
+      | Some (search_tapped, targets) ->
+        let live_targets = available_fetch_targets targets in
+        if search_tapped || List.is_empty live_targets
+        then true
+        else
+          List.for_all live_targets ~f:(fun ft ->
+            etb_rule_enters_tapped
+              ~controlled_lands:!lands_played
+              ~controlled_basic_types:!basic_types_in_play
+              ~controlled_basic_land_count:!basic_lands_in_play
+              ~num_alive_opponents
+              ~turn
+              ft.etb_rule)
+      | None ->
+        land_enters_tapped_fast
+          ~controlled_lands:!lands_played
+          ~controlled_basic_types:!basic_types_in_play
+          ~controlled_basic_land_count:!basic_lands_in_play
+          ~num_alive_opponents
+          ~turn
+          l
     in
     (* 1. Choose best land to play this turn: prioritize missing colors required by hand /
           commander, then untapped vs tapped sequencing. *)
@@ -562,8 +855,19 @@ let simulate_hand_4_turns
        in
        let score_land (l : card_info) =
          let et = land_etb_tapped l in
-         let cols = l.mana_colors in
-         let dead_penalty = if List.is_empty l.mana_modes then -50 else 0 in
+         let cols, is_dead =
+           match l.fetch_targets with
+           | Some (_, targets) ->
+             let live = available_fetch_targets targets in
+             if List.is_empty live
+             then [], true
+             else
+               ( List.concat_map live ~f:(fun ft -> ft.colors)
+                 |> List.dedup_and_sort ~compare:Card.Color.compare
+               , false )
+           | None -> l.mana_colors, List.is_empty l.mana_modes
+         in
+         let dead_penalty = if is_dead then -50 else 0 in
          let missing_hits =
            List.count cols ~f:(fun col ->
              let req = Map.find max_needed_per_color col |> Option.value ~default:0 in
@@ -597,33 +901,129 @@ let simulate_hand_4_turns
               false)
             else true);
        let et = land_etb_tapped best_land in
+       let chosen_fetch_target =
+         match best_land.fetch_targets with
+         | None -> None
+         | Some (search_tapped, targets) ->
+           let live_targets = available_fetch_targets targets in
+           let pool =
+             if search_tapped || et
+             then live_targets
+             else (
+               let untapped =
+                 List.filter live_targets ~f:(fun ft ->
+                   not
+                     (etb_rule_enters_tapped
+                        ~controlled_lands:!lands_played
+                        ~controlled_basic_types:!basic_types_in_play
+                        ~controlled_basic_land_count:!basic_lands_in_play
+                        ~num_alive_opponents
+                        ~turn
+                        ft.etb_rule))
+               in
+               if List.is_empty untapped then live_targets else untapped)
+           in
+           List.max_elt pool ~compare:(fun a b ->
+             let score_ft (ft : fetch_target_info) =
+               let missing =
+                 List.count ft.colors ~f:(fun col ->
+                   let req = Map.find max_needed_per_color col |> Option.value ~default:0 in
+                   let have = Map.find produced_counts col |> Option.value ~default:0 in
+                   have < req)
+               in
+               let hits =
+                 List.count needed_colors ~f:(fun nc ->
+                   List.mem ft.colors nc ~equal:Card.Color.equal)
+               in
+               (missing * 25) + (hits * 3) + List.length ft.colors
+             in
+             Int.compare (score_ft a) (score_ft b))
+       in
+       let resolved_land =
+         match best_land.fetch_targets, chosen_fetch_target with
+         | None, _ -> best_land
+         | Some _, None ->
+           (* Depleted fetch land: no eligible targets left in library. *)
+           { best_land with
+             mana_modes = []
+           ; mana_colors = []
+           ; simple_opts = None
+           ; basic_land_types = []
+           ; is_basic_land = false
+           }
+         | Some _, Some ft ->
+           decrement_lib_land ft.name;
+           let left_in_lib = Map.find !lib_land_counts ft.name |> Option.value ~default:0 in
+           let in_pile =
+             List.count !draw_pile ~f:(fun c -> String.equal c.oracle.name ft.name)
+           in
+           if in_pile > left_in_lib
+           then (
+             let dropped = ref false in
+             draw_pile
+             := List.filter !draw_pile ~f:(fun c ->
+                  if (not !dropped) && String.equal c.oracle.name ft.name
+                  then (
+                    dropped := true;
+                    false)
+                  else true));
+           let modes =
+             if List.is_empty ft.colors
+             then []
+             else
+               [ Cr_mana.Mana_mode.Produce_choice
+                   { options =
+                       List.map ft.colors ~f:(fun c -> Cr_types.Mana_symbol.Color c)
+                   ; amount = 1
+                   ; life_cost = 0
+                   ; self_damage = 0
+                   ; sacrifice_self = false
+                   ; tap_self = true
+                   }
+               ]
+           in
+           { best_land with
+             mana_modes = modes
+           ; mana_colors = ft.colors
+           ; simple_opts = simple_opts_of_modes modes
+           ; basic_land_types = ft.basic_types
+           ; is_basic_land = ft.is_basic
+           }
+       in
        incr lands_played;
-       basic_types_in_play := best_land.basic_land_types @ !basic_types_in_play;
-       if best_land.is_basic_land then incr basic_lands_in_play;
-       Option.iter (sim_source_of_info ~next_id ~enters_tapped:et best_land) ~f:(fun s ->
-         sources := s :: !sources));
+       basic_types_in_play := resolved_land.basic_land_types @ !basic_types_in_play;
+       if resolved_land.is_basic_land then incr basic_lands_in_play;
+       Option.iter
+         (sim_source_of_info ~next_id ~enters_tapped:et resolved_land)
+         ~f:(fun s -> sources := s :: !sources));
     (* 2. Greedily cast playable spells in priority order (ramp -> draw -> commander ->
-       threats), preserving leftover floating mana within the turn. *)
+       threats), preserving leftover floating mana within the turn. Check candidates in
+       descending priority order (breaking ties identically to [List.max_elt] on
+       [hand @ cmd_zone]) so we never invoke the mana solver for spells that cannot
+       outscore an already-affordable play. *)
     let rec cast_loop () =
-      let hand_cands =
-        List.filter_mapi !hand ~f:(fun i c ->
-          if c.is_land
-          then None
-          else (
-            match c.role with
-            | Counterspell | Board_wipe -> None
-            | _ ->
-              Option.map (try_pay_cost ~pool:turn_pool !sources c) ~f:(fun plan ->
-                `Hand i, c, plan, c.prio_hand)))
-      in
-      let cmd_cands =
-        List.filter_mapi !cmd_zone ~f:(fun i c ->
-          Option.map (try_pay_cost ~pool:turn_pool !sources c) ~f:(fun plan ->
-            `Cmd i, c, plan, c.prio_cmd))
+      let avail = snapshot_available ~pool:turn_pool !sources in
+      let candidates = ref [] in
+      let hand_len = List.length !hand in
+      List.iteri !hand ~f:(fun i c ->
+        if (not c.is_land) && c.mv <= avail.upper
+        then (
+          match c.role with
+          | Counterspell | Board_wipe -> ()
+          | _ -> candidates := (`Hand i, c, c.prio_hand, i) :: !candidates));
+      List.iteri !cmd_zone ~f:(fun i c ->
+        if c.mv <= avail.upper
+        then candidates := (`Cmd i, c, c.prio_cmd, hand_len + i) :: !candidates);
+      let sorted =
+        List.sort !candidates ~compare:(fun (_, _, p1, idx1) (_, _, p2, idx2) ->
+          match Int.compare p2 p1 with
+          | 0 -> Int.compare idx1 idx2
+          | c -> c)
       in
       let best =
-        List.max_elt (hand_cands @ cmd_cands) ~compare:(fun (_, _, _, p1) (_, _, _, p2) ->
-          Int.compare p1 p2)
+        List.find_map sorted ~f:(fun (loc, c, prio, _) ->
+          Option.map (try_pay_cost_with_avail ~pool:turn_pool avail c) ~f:(fun plan ->
+            loc, c, plan, prio))
       in
       match best with
       | None -> ()
@@ -665,11 +1065,12 @@ let simulate_hand_4_turns
   List.iter !sources ~f:(fun s ->
     s.tapped <- false;
     s.summoning_sick <- false);
+  let final_avail = snapshot_available ~pool:empty_pool !sources in
   let castable_interaction_in_hand =
     List.count !hand ~f:(fun c ->
       match c.role with
       | Counterspell | Spot_removal | Board_wipe ->
-        Option.is_some (try_pay_cost ~pool:empty_pool !sources c)
+        Option.is_some (try_pay_cost_with_avail ~pool:empty_pool final_avail c)
       | _ -> false)
   in
   let interaction_bonus = Float.of_int (Int.min castable_interaction_in_hand 2) *. 4.5 in
@@ -939,16 +1340,27 @@ let eval_bottom_combo
   ~(hand : card_info array)
   ~(commanders : card_info list)
   ~(rollout_draws : card_info list array)
+  ~(library_land_counts : int String.Map.t)
   (bottom_idxs : int list)
   : float
   =
   let n = Array.length hand in
   let bottom_set = Int.Set.of_list bottom_idxs in
   let kept = ref [] in
+  let initial_library_land_counts = ref library_land_counts in
   for i = 0 to n - 1 do
-    if not (Set.mem bottom_set i) then kept := hand.(i) :: !kept
+    if Set.mem bottom_set i
+    then (
+      let c = hand.(i) in
+      if c.is_land
+      then
+        initial_library_land_counts
+        := Map.update !initial_library_land_counts c.oracle.name ~f:(fun prev ->
+             Option.value prev ~default:0 + 1))
+    else kept := hand.(i) :: !kept
   done;
   let kept_hand = List.rev !kept in
+  let initial_library_land_counts = !initial_library_land_counts in
   let n_rollouts = Array.length rollout_draws in
   if n_rollouts = 0
   then
@@ -958,6 +1370,7 @@ let eval_bottom_combo
       ~kept_hand
       ~commanders
       ~draws:[]
+      ~initial_library_land_counts
   else (
     let sum = ref 0.0 in
     for r = 0 to n_rollouts - 1 do
@@ -969,6 +1382,7 @@ let eval_bottom_combo
               ~kept_hand
               ~commanders
               ~draws:rollout_draws.(r)
+              ~initial_library_land_counts
     done;
     !sum /. Float.of_int n_rollouts)
 ;;
@@ -980,6 +1394,7 @@ let best_bottom_for_hand
   ~(commanders : card_info list)
   ~(bottom_count : int)
   ~(rollout_draws : card_info list array)
+  ~(library_land_counts : int String.Map.t)
   : int list * float
   =
   let combos = deduped_bottom_combos ~hand ~bottom_count in
@@ -993,6 +1408,7 @@ let best_bottom_for_hand
         ~hand
         ~commanders
         ~rollout_draws
+        ~library_land_counts
         idxs
     in
     if Float.(ev > !best_ev)
@@ -1039,6 +1455,7 @@ module Session = struct
     ; full_deck : card_info list
     ; full_arr : card_info array
     ; hand_arr : card_info array
+    ; keep_library_land_counts : int String.Map.t
     ; keep_draws : card_info list array
     ; keep_combos : int list array
     ; next_bottom : int
@@ -1132,20 +1549,25 @@ module Session = struct
         let rem = subtract_cards_by_role_for_synthetic full excluded_from_keep_draws in
         full, rem
     in
-    (* Precompute card_info once per distinct oracle card in this mulligan session. *)
+    let deck_lands = List.filter full_deck_raw ~f:Card.Oracle_card.is_land in
+    (* Precompute card_info once per distinct oracle card in this mulligan session;
+       per-rollout fetch availability and depletion are tracked accurately via
+       [library_land_counts] (for both keep rollouts and fresh mulligan samples). *)
     let info_cache = Hashtbl.Poly.create ~size:128 () in
     let info_of (o : Card.Oracle_card.t) : card_info =
       match Hashtbl.find info_cache o with
       | Some ci -> ci
       | None ->
-        let ci = build_card_info ~commander_identity ~has_commander o in
+        let ci = build_card_info ~commander_identity ~has_commander ~deck_lands o in
         Hashtbl.set info_cache ~key:o ~data:ci;
         ci
     in
     let hand_arr = Array.of_list_map hand_list ~f:info_of in
     let commanders = List.map commanders_raw ~f:info_of in
     let full_deck = List.map full_deck_raw ~f:info_of in
-    let rem_arr = Array.of_list_map remaining_library_raw ~f:info_of in
+    let rem_list = List.map remaining_library_raw ~f:info_of in
+    let keep_library_land_counts = land_counts_of_cards rem_list in
+    let rem_arr = Array.of_list rem_list in
     let full_arr = Array.of_list full_deck in
     let seed = deterministic_seed view ~mulligans_taken ~hand_card_ids in
     let rng = Splittable_random.of_int seed in
@@ -1179,6 +1601,7 @@ module Session = struct
     ; full_deck
     ; full_arr
     ; hand_arr
+    ; keep_library_land_counts
     ; keep_draws
     ; keep_combos
     ; next_bottom
@@ -1215,6 +1638,7 @@ module Session = struct
             ~hand:r.hand_arr
             ~commanders:r.commanders
             ~rollout_draws:r.keep_draws
+            ~library_land_counts:r.keep_library_land_counts
             idxs
         in
         if Float.(ev > r.keep_ev)
@@ -1233,13 +1657,14 @@ module Session = struct
         let sampled =
           sample_k_without_replacement r.mull_rng r.full_arr ~k:(7 + draw_prefix_len)
         in
-        let fresh_hand = Array.of_list (List.take sampled 7) in
+        let fresh_hand_list = List.take sampled 7 in
+        let fresh_hand = Array.of_list fresh_hand_list in
         let tail = List.drop sampled 7 in
+        let fresh_rem_list = subtract_card_infos_by_name r.full_deck fresh_hand_list in
+        let fresh_library_land_counts = land_counts_of_cards fresh_rem_list in
         let fresh_rem =
           if r.config.rollouts_per_mull_sample > 1
-          then
-            subtract_card_infos_by_name r.full_deck (Array.to_list fresh_hand)
-            |> Array.of_list
+          then Array.of_list fresh_rem_list
           else [||]
         in
         let sample_draws =
@@ -1256,6 +1681,7 @@ module Session = struct
             ~commanders:r.commanders
             ~bottom_count:r.next_bottom
             ~rollout_draws:sample_draws
+            ~library_land_counts:fresh_library_land_counts
         in
         r.mull_ev_sum <- r.mull_ev_sum +. ev;
         r.mull_samples_done <- r.mull_samples_done + 1
@@ -1465,5 +1891,40 @@ module For_testing = struct
       | None, _ -> false
     in
     ids_of_sim_payment fast_plan, ids_of_plan ref_plan, fast_followup, ref_followup
+  ;;
+
+  let card_info_summary
+    ?(commander_identity = Card.Color.Set.empty)
+    ?(deck_lands = [])
+    (o : Card.Oracle_card.t)
+    =
+    let has_commander = not (Set.is_empty commander_identity) in
+    let ci = build_card_info ~commander_identity ~has_commander ~deck_lands o in
+    ci.prio_hand, ci.mana_colors, not (List.is_empty ci.mana_modes)
+  ;;
+
+  let land_enters_tapped
+    ~controlled_lands
+    ~controlled_basic_types
+    ~controlled_basic_land_count
+    ~num_alive_opponents
+    ~turn
+    ?(deck_lands = [])
+    (o : Card.Oracle_card.t)
+    =
+    let ci =
+      build_card_info
+        ~commander_identity:Card.Color.Set.empty
+        ~has_commander:false
+        ~deck_lands
+        o
+    in
+    land_enters_tapped_fast
+      ~controlled_lands
+      ~controlled_basic_types
+      ~controlled_basic_land_count
+      ~num_alive_opponents
+      ~turn
+      ci
   ;;
 end

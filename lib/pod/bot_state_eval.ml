@@ -1,5 +1,6 @@
 open! Core
 open Quadrille_protocol
+open Quadrille_rules
 
 let pat s = String.Search_pattern.create s
 let has_pat p text = String.Search_pattern.matches p text
@@ -289,31 +290,265 @@ let analyze_oracle_text (raw : string) : oracle_text_info =
 module Card_role = struct
   include Card_role_base
 
+  let is_negative_toughness_mod : Cr_types.Static_mod.t -> bool = function
+    | Modify_pt (_, Scale (k, _)) -> k < 0
+    | Modify_pt (_, Const k) -> k < 0
+    | _ -> false
+  ;;
+
+  let is_positive_pt_mod : Cr_types.Static_mod.t -> bool = function
+    | Modify_pt (Const p, Const t) -> p > 0 || t > 0
+    | Modify_pt (Const p, _) -> p > 0
+    | _ -> false
+  ;;
+
+  let rec core_effect_role (ce : Cr_card_dsl.Core_effect.t) : t option =
+    match ce with
+    | Counter_spell _ -> Some Counterspell
+    | Move_matching { from_zone = `Battlefield; _ }
+    | Deal_damage_each { objects = Some _; _ } -> Some Board_wipe
+    | Apply_continuous { target = Matching _; mods; _ } ->
+      if List.exists mods ~f:is_negative_toughness_mod
+      then Some Board_wipe
+      else if List.exists mods ~f:is_positive_pt_mod
+      then Some Combat_pump
+      else None
+    | Move_object
+        ( Permanent (_, (Destroy _ | Exile | Sacrifice))
+        | Bounce _
+        | Tuck _ ) -> Some Spot_removal
+    | Deal_damage (target, _) ->
+      (match target with
+       | Target (`Player _ | `Damageable _)
+       | Divide_between_two (`Player _ | `Damageable _)
+       | Random_player _ -> Some Direct_burn
+       | Target (`Creature _ | `Damageable_permanent _)
+       | Divide_between_two (`Creature _ | `Damageable_permanent _)
+       | From_creature _ -> Some Spot_removal
+       | Event_subject | Event_controller | Affected_player -> None)
+    | Draw _ | Exile_impulse _ | Move_object (Exile_top _) -> Some Card_draw
+    | Search_library { to_zone = Battlefield; _ } | Add_mana _ -> Some Mana_ramp
+    | Sequence xs ->
+      let roles = List.filter_map xs ~f:core_effect_role in
+      let pick r = List.find roles ~f:(equal r) in
+      Option.first_some
+        (pick Counterspell)
+        (Option.first_some
+           (pick Board_wipe)
+           (Option.first_some (pick Spot_removal) (List.hd roles)))
+    | May e -> core_effect_role e
+    | Up_to_one_target { chosen; declined; _ } ->
+      Option.first_some (core_effect_role chosen) (core_effect_role declined)
+    | If { then_; else_; _ } ->
+      Option.first_some (core_effect_role then_) (core_effect_role else_)
+    | Modal { modes; _ } ->
+      let roles = List.filter_map modes ~f:(fun (_, e) -> core_effect_role e) in
+      let pick r = List.find roles ~f:(equal r) in
+      Option.first_some
+        (pick Counterspell)
+        (Option.first_some
+           (pick Board_wipe)
+           (Option.first_some (pick Spot_removal) (List.hd roles)))
+    | Choose_in_turn { choices; _ } ->
+      List.find_map choices ~f:(fun (_, e) -> core_effect_role e)
+    | Reflexive_sacrifice { body; _ } -> core_effect_role body
+    | Nop
+    | Require_target _
+    | Discard _
+    | Mill _
+    | Gain_life _
+    | Lose_life _
+    | Deal_damage_each { objects = None; _ }
+    | Move_object
+        ( Permanent (_, Hand)
+        | From_graveyard_up_to _
+        | From_graveyard _
+        | Reanimate _
+        | Exile_card _
+        | Source _
+        | Event_permanent _
+        | Linked _
+        | Open_attraction
+        | Flicker _
+        | Random_card _ )
+    | Move_matching { from_zone = `Previous_cards | `Graveyards _; _ }
+    | Choose_cards _
+    | Sacrifice_choice _
+    | Create_token _
+    | Create_copy _
+    | Search_library
+        { to_zone =
+            Hand
+            | Library
+            | Graveyard
+            | Exile
+            | Stack
+            | Command
+            | Outside_game
+            | Attraction_deck
+            | Junkyard
+            | Wishboard
+        ; _
+        }
+    | Grant_play_permission _
+    | Schedule_delayed_trigger _
+    | Counters _
+    | Set_status _
+    | Apply_continuous
+        { target = Target _ | Event_permanent | Previous_permanents | One_or_two _ | Up_to _
+        ; _
+        }
+    | Change_control _
+    | Attach_self _
+    | Copy_spell _
+    | Prevent _
+    | Extra _
+    | Grant_next_cast_keyword _
+    | Win_game _
+    | Randomize _
+    | Player_rule _
+    | Look_at _
+    | Cast_now _
+    | Redirect _
+    | Transform _
+    | Pair _ -> None
+  ;;
+
+  let special_effect_role : Cr_card_dsl.Special_effect.t -> t option = function
+    | Promise_of_loyalty | Starfall_invocation -> Some Board_wipe
+    | Chaos_warp | Deathmark | Grasp_of_fate_etb | Reins_of_power -> Some Spot_removal
+    | Gifts_ungiven | Minds_aglow | Expressive_iteration | Kwain_activate | Falcon_give ->
+      Some Card_draw
+    | Oath_land -> Some Mana_ramp
+    | Approach_of_the_second_sun
+    | Tunnel_of_love
+    | Teferis_protection
+    | Nahiri_soldier
+    | Sorin_steal
+    | Clever_concealment
+    | Dawns_truce
+    | Torrential_gearhulk_etb
+    | Tezzeret_ultimate
+    | Nelly_borca_attack -> None
+  ;;
+
+  let effect_role : Cr_card_dsl.Effect.t -> t option = function
+    | Core ce -> core_effect_role ce
+    | Special sp -> special_effect_role sp
+  ;;
+
+  let classify_card_def
+    ?(overloaded = false)
+    ~is_creature
+    ~is_land
+    ~is_permanent
+    (def : Cr_card_dsl.Card_def.t)
+    : t
+    =
+    if is_land
+    then Land
+    else (
+      let spell_role =
+        if overloaded
+        then
+          List.find_map def.alt_costs ~f:(function
+            | Cr_card_dsl.Alt_cost.Overload { body; _ } ->
+              effect_role (Cr_card_dsl.Untargeted_effect.body body)
+            | _ -> None)
+        else (
+          match def.spell with
+          | Resolve eff -> effect_role eff
+          | Permanent_aura _ -> Some Noncreature_engine)
+      in
+      match spell_role with
+      | Some r -> r
+      | None ->
+        if (not is_creature) && not (List.is_empty def.mana_abilities)
+        then Mana_ramp
+        else if is_creature
+        then Creature_threat
+        else if is_permanent
+        then Noncreature_engine
+        else Utility)
+  ;;
+
   let classify_oracle (oracle : Card.Oracle_card.t) : t =
     if Card.Oracle_card.is_land oracle
     then Land
     else (
-      match oracle.effect_spec with
-      | Basic_or_dual_land _ -> Land
-      | Mana_rock _ -> Mana_ramp
-      | Counter_target_spell _ -> Counterspell
-      | Board_wipe_creatures -> Board_wipe
-      | Destroy_target_permanent _ -> Spot_removal
-      | Direct_damage _ -> Direct_burn
-      | Pump_all_own_creatures _ -> Combat_pump
-      | Draw_cards _ -> Card_draw
-      | Etb_draw _
-      | Etb_damage_each_opponent _
-      | Etb_destroy_target_creature
-      | Vanilla_creature -> Creature_threat
-      | Gain_life _ -> Utility
-      | External ->
-        let info = analyze_oracle_text oracle.oracle_text in
-        if Card.Oracle_card.is_creature oracle
-        then info.external_role_creature
-        else if Card.Oracle_card.is_permanent oracle
-        then info.external_role_permanent
-        else info.external_role_other)
+      let is_creature = Card.Oracle_card.is_creature oracle in
+      let is_permanent = Card.Oracle_card.is_permanent oracle in
+      match Cr_card_dsl.lookup_by_name oracle.name with
+      | Some def -> classify_card_def ~overloaded:false ~is_creature ~is_land:false ~is_permanent def
+      | None ->
+        let fallback_external () =
+          let info = analyze_oracle_text oracle.oracle_text in
+          if is_creature
+          then info.external_role_creature
+          else if is_permanent
+          then info.external_role_permanent
+          else info.external_role_other
+        in
+        (match oracle.effect_spec with
+         | Basic_or_dual_land _ -> Land
+         | Mana_rock _ -> Mana_ramp
+         | Counter_target_spell _ -> Counterspell
+         | Board_wipe_creatures -> Board_wipe
+         | Destroy_target_permanent _ -> Spot_removal
+         | Direct_damage _ -> Direct_burn
+         | Pump_all_own_creatures _ -> Combat_pump
+         | Draw_cards _ -> Card_draw
+         | Etb_draw _ | Etb_damage_each_opponent _ | Etb_destroy_target_creature ->
+           if is_creature then Creature_threat else fallback_external ()
+         | Vanilla_creature ->
+           if is_creature then Creature_threat else fallback_external ()
+         | Gain_life _ -> Utility
+         | External -> fallback_external ()))
+  ;;
+
+  let classify_cast_choice ~(oracle : Card.Oracle_card.t option) ~card_name : t =
+    let overloaded =
+      String.is_substring (String.lowercase card_name) ~substring:"[overload]"
+    in
+    match oracle with
+    | Some o ->
+      if overloaded
+      then (
+        match Cr_card_dsl.lookup_by_name o.name with
+        | Some def ->
+          classify_card_def
+            ~overloaded:true
+            ~is_creature:(Card.Oracle_card.is_creature o)
+            ~is_land:(Card.Oracle_card.is_land o)
+            ~is_permanent:(Card.Oracle_card.is_permanent o)
+            def
+        | None -> classify_oracle o)
+      else classify_oracle o
+    | None ->
+      let base_name =
+        match String.lsplit2 card_name ~on:'[' with
+        | Some (lhs, _) -> String.strip lhs
+        | None -> card_name
+      in
+      (match Cr_card_dsl.lookup_by_name base_name with
+       | Some def ->
+         classify_card_def
+           ~overloaded
+           ~is_creature:false
+           ~is_land:false
+           ~is_permanent:false
+           def
+       | None -> Utility)
+  ;;
+
+  let overload_wipe_cost (oracle : Card.Oracle_card.t) : Cr_types.Cr_mana_cost.t option =
+    Option.bind (Cr_card_dsl.lookup_by_name oracle.name) ~f:(fun def ->
+      List.find_map def.alt_costs ~f:(function
+        | Cr_card_dsl.Alt_cost.Overload { cost; body } ->
+          (match effect_role (Cr_card_dsl.Untargeted_effect.body body) with
+           | Some Board_wipe -> Some cost
+           | _ -> None)
+        | _ -> None))
   ;;
 end
 
