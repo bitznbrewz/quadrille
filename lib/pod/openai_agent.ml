@@ -1023,9 +1023,11 @@ let create
         ~prompt
         ~retry_error
   in
-  let latest_priority_seq = ref 0 in
+  let latest_decision_seq = ref 0 in
   let game_ended = ref false in
   let decide ~decision_id ~tier ~view ~prompt ~retry_error =
+    incr latest_decision_seq;
+    let my_decision_seq = !latest_decision_seq in
     let cfg = endpoint_for_tier tier in
     let retry_note =
       match retry_error with
@@ -1040,8 +1042,6 @@ let create
     in
     match prompt with
     | Action.Prompt_kind.Priority choices ->
-      incr latest_priority_seq;
-      let my_priority_seq = !latest_priority_seq in
       let max_index = Int.max 0 (List.length choices - 1) in
       let allow_plan =
         Seat.equal view.for_seat view.active_seat
@@ -1162,8 +1162,8 @@ let create
                  | [] -> failwith "Missing integer choice_index field")
             in
             (* Commit delta history and enqueue turn ONLY after full parse & validation
-               succeed AND this callback has not been superseded or outlived the match. *)
-            if (not !game_ended) && my_priority_seq = !latest_priority_seq
+               succeed AND no newer decision (of any prompt kind) or Game_over arrived. *)
+            if (not !game_ended) && my_decision_seq = !latest_decision_seq
             then (
               View.Seat_view.Prompt_history.commit !priority_history_ref pending_delta;
               Queue.enqueue priority_thread (user_prompt, raw_content));

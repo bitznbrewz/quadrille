@@ -20,9 +20,10 @@ let remote_slot_to_seat_agent ~agent_name (slot : remote_seat_slot) : Seat_agent
   in
   let decide ~decision_id ~tier ~view ~prompt ~retry_error =
     let t0 = Time_ns.now () in
-    (* A new decision request strictly supersedes any earlier timed-out decision for
-       this seat, so drop stale pending Ivars immediately. *)
+    (* A new request strictly supersedes any earlier timed-out decision or speech for
+       this seat, so drop all stale pending Ivars immediately. *)
     Hashtbl.clear slot.pending_decisions;
+    Hashtbl.clear slot.pending_speeches;
     let ivar = Ivar.create () in
     Hashtbl.set slot.pending_decisions ~key:decision_id ~data:ivar;
     send (Decision_request { decision_id; tier; view; prompt; retry_error });
@@ -42,6 +43,7 @@ let remote_slot_to_seat_agent ~agent_name (slot : remote_seat_slot) : Seat_agent
     action, meta
   in
   let speak ~window_id ~trigger ~view ~max_chars =
+    Hashtbl.clear slot.pending_decisions;
     Hashtbl.clear slot.pending_speeches;
     let ivar = Ivar.create () in
     Hashtbl.set slot.pending_speeches ~key:window_id ~data:ivar;
@@ -388,8 +390,7 @@ let run_async_rpc_seat_client ~host ~port ?preferred_seat ~(agent : Seat_agent.t
         let assigned_seat = ref None in
         let final_outcome = ref None in
         let match_ended = ref false in
-        let latest_decision_id = ref None in
-        let latest_window_id = ref None in
+        let latest_request_seq = ref 0 in
         let%bind () =
           Pipe.iter pipe ~f:(fun msg ->
             match msg with
@@ -399,19 +400,17 @@ let run_async_rpc_seat_client ~host ~port ?preferred_seat ~(agent : Seat_agent.t
             | Decision_request { decision_id; tier; view; prompt; retry_error } ->
               (* Do not block the pipe reader on a slow or timed-out agent decision so
                  subsequent requests and [Game_over] remain deliverable. Fence stale and
-                 post-match completions so superseded callbacks never dispatch or race. *)
-              latest_decision_id := Some decision_id;
+                 post-match completions with a single monotonic sequence across both
+                 decisions and speeches. *)
+              incr latest_request_seq;
+              let my_seq = !latest_request_seq in
               don't_wait_for
                 (let%bind action, _meta =
                    agent.decide ~decision_id ~tier ~view ~prompt ~retry_error
                  in
                  if !match_ended
                     || Rpc.Connection.is_closed conn
-                    || not
-                         (Option.equal
-                            Ids.Decision_id.equal
-                            !latest_decision_id
-                            (Some decision_id))
+                    || !latest_request_seq <> my_seq
                  then return ()
                  else (
                    let seat = Option.value !assigned_seat ~default:view.for_seat in
@@ -424,18 +423,15 @@ let run_async_rpc_seat_client ~host ~port ?preferred_seat ~(agent : Seat_agent.t
                    ()));
               return ()
             | Talk_request { window_id; trigger; view; max_chars } ->
-              latest_window_id := Some window_id;
+              incr latest_request_seq;
+              let my_seq = !latest_request_seq in
               don't_wait_for
                 (let%bind { submission; intent } =
                    agent.speak ~window_id ~trigger ~view ~max_chars
                  in
                  if !match_ended
                     || Rpc.Connection.is_closed conn
-                    || not
-                         (Option.equal
-                            Ids.Talk_window_id.equal
-                            !latest_window_id
-                            (Some window_id))
+                    || !latest_request_seq <> my_seq
                  then return ()
                  else (
                    let seat = Option.value !assigned_seat ~default:view.for_seat in

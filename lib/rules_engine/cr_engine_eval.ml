@@ -27,11 +27,26 @@ let attacking t id =
   && List.exists t.combat.attacks ~f:(fun attack -> Ids.Card_instance_id.equal id attack.attacker)
 ;;
 
-let filter_world t eval : Eval_filter.world =
+let filter_world_with ~raw_graveyard t eval : Eval_filter.world =
   let bf_lazy =
     lazy (Map.to_alist eval |> List.map ~f:(fun (id, ev) -> obj_exn t id, ev))
   in
-  let rec make_world ~visiting : Eval_filter.world =
+  let raw_gy_cache = Array.create ~len:(Array.length t.players) None in
+  let resolved_gy_cache = Array.create ~len:(Array.length t.players) None in
+  let raw_gy_for seat =
+    let idx = Seat.to_int seat in
+    match raw_gy_cache.(idx) with
+    | Some entries -> entries
+    | None ->
+      let entries =
+        List.map (player t seat).graveyard ~f:(fun id ->
+          let obj = obj_exn t id in
+          obj, Cr_layers.outside_battlefield ~extra_defs:t.extra_defs obj)
+      in
+      raw_gy_cache.(idx) <- Some entries;
+      entries
+  in
+  let make_world ~graveyard : Eval_filter.world =
     { active = t.active_seat
     ; all_seats = all_seats t
     ; in_game = still_playing t
@@ -51,20 +66,42 @@ let filter_world t eval : Eval_filter.world =
     ; hand_size = (fun s -> List.length (player t s).hand)
     ; library_size = (fun s -> List.length (player t s).library)
     ; graveyard_size = (fun s -> List.length (player t s).graveyard)
-    ; graveyard =
+    ; graveyard
+    ; commander_casts =
         (fun s ->
-          List.map (player t s).graveyard ~f:(fun id ->
-            let obj = obj_exn t id in
-            let ev = Cr_layers.outside_battlefield ~extra_defs:t.extra_defs obj in
+          Map.fold (player t s).commander_casts ~init:0 ~f:(fun ~key:_ ~data n -> n + data))
+    ; creatures_died = t.creatures_died_this_turn
+    ; noncombat_damage = (fun s -> (player t s).noncombat_damage_dealt_to_opps_this_turn)
+    ; player_dealt_damage = (fun s -> (player t s).dealt_damage_this_turn)
+    ; damaged_by =
+        (fun source victim ->
+          Option.exists (Map.find t.damage_pairs_this_turn source) ~f:(fun ids ->
+            Set.mem ids victim))
+    ; attacking = attacking t
+    ; battlefield = bf_lazy
+    }
+  in
+  let raw_world = make_world ~graveyard:raw_gy_for in
+  if raw_graveyard
+  then raw_world
+  else (
+    (* Two-pass O(N) graveyard CDA evaluation: Pass 1 populates base characteristics for
+       all graveyard cards; Pass 2 evaluates each graveyard card's [*/*] CDA once against
+       [raw_world] (the same snapshot used by direct [outside_characteristics]), avoiding
+       factorial recursion and keeping direct and nested evaluations 100% consistent. *)
+    let resolved_gy_for seat =
+      let idx = Seat.to_int seat in
+      match resolved_gy_cache.(idx) with
+      | Some entries -> entries
+      | None ->
+        let entries =
+          List.map (raw_gy_for seat) ~f:(fun (obj, ev) ->
             let def = Dsl.rules_for_face ~extra_defs:t.extra_defs ev.face in
             let ev =
-              (* CR 604.3: Characteristic-defining abilities function in all zones,
-                 including the graveyard, using the shared battlefield snapshot and a
-                 per-object cycle guard so nested graveyard CDAs agree with direct evaluation. *)
               match Dsl.Static_def.self_cda_pt def.statics with
-              | Some (pq, tq) when not (Set.mem visiting id) ->
+              | Some (pq, tq) ->
                 let cda_ctx : Eval_filter.context =
-                  { world = make_world ~visiting:(Set.add visiting id)
+                  { world = raw_world
                   ; controller = obj.owner
                   ; source = Some obj
                   ; affected = None
@@ -80,29 +117,48 @@ let filter_world t eval : Eval_filter.world =
                 ; power = Some p
                 ; toughness = Some tg
                 }
-              | Some _ | None -> ev
+              | None -> ev
             in
-            obj, ev))
-    ; commander_casts =
-        (fun s ->
-          Map.fold (player t s).commander_casts ~init:0 ~f:(fun ~key:_ ~data n -> n + data))
-    ; creatures_died = t.creatures_died_this_turn
-    ; noncombat_damage = (fun s -> (player t s).noncombat_damage_dealt_to_opps_this_turn)
-    ; player_dealt_damage = (fun s -> (player t s).dealt_damage_this_turn)
-    ; damaged_by =
-        (fun source victim ->
-          Option.exists (Map.find t.damage_pairs_this_turn source) ~f:(fun ids ->
-            Set.mem ids victim))
-    ; attacking = attacking t
-    ; battlefield = bf_lazy
-    }
-  in
-  make_world ~visiting:Ids.Card_instance_id.Set.empty
+            obj, ev)
+        in
+        resolved_gy_cache.(idx) <- Some entries;
+        entries
+    in
+    make_world ~graveyard:resolved_gy_for)
 ;;
 
-let filter_context ?source ?affected ?(x = 0) ?(trigger_amount = 0) t ~eval ~controller
-  : Eval_filter.context =
-  { world = filter_world t eval; controller; source; affected; x; trigger_amount }
+let filter_world t eval = filter_world_with ~raw_graveyard:false t eval
+
+let filter_context_with
+  ~raw_graveyard
+  ?source
+  ?affected
+  ?(x = 0)
+  ?(trigger_amount = 0)
+  t
+  ~eval
+  ~controller
+  : Eval_filter.context
+  =
+  { world = filter_world_with ~raw_graveyard t eval
+  ; controller
+  ; source
+  ; affected
+  ; x
+  ; trigger_amount
+  }
+;;
+
+let filter_context ?source ?affected ?(x = 0) ?(trigger_amount = 0) t ~eval ~controller =
+  filter_context_with
+    ~raw_graveyard:false
+    ?source
+    ?affected
+    ~x
+    ~trigger_amount
+    t
+    ~eval
+    ~controller
 ;;
 
 (* CR 608.2h. A filter on a pending ability can still refer to the
@@ -766,7 +822,14 @@ let outside_characteristics ?casting_from t (obj : Cr_object.t) =
   let controller = ev.controller in
   List.fold (active_rules t ev).statics ~init:ev ~f:(fun ev -> function
     | Continuous_grant { cond; filter = Self; mods } ->
-      let ctx = filter_context t ~eval:(evaluate_battlefield t) ~controller ~source:obj in
+      let ctx =
+        filter_context_with
+          ~raw_graveyard:(Zone.equal obj.zone Graveyard)
+          t
+          ~eval:(evaluate_battlefield t)
+          ~controller
+          ~source:obj
+      in
       let ctx =
         Option.value_map casting_from ~default:ctx ~f:(fun from_zone ->
           Eval_filter.when_casting ctx ~from_zone ~owner:obj.owner)

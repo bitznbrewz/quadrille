@@ -829,82 +829,187 @@ let%test_unit "Astra Review #3 bot & replay regressions: P1 #5 (Shared_card_allo
                non-artifact), P2 #6 (projected shockland + pain life)"
   =
   let pod = playgroup_pod () in
-  (* 1. P1 #5: Unversioned Shared_card_allocator journal (9751750 generation) verifies
-        cleanly even with face-down Disguise combat blockers. *)
-  let eng_rec =
-    Cr_engine.create
-      ~game_id:(Ids.Game_id.of_int 801)
-      ~seed:79000
-      ~max_turns:4
-      ~enable_talk:false
-      ~opening_mulligans:false
-      ~decks:pod
-      ()
-    |> Result.ok_or_failwith
+  (* 1. P1 #5: Historical journals with actual Foretell + Disguise combat blockers verify
+        cleanly under BOTH Shared_card_no_foretell (9751750) AND Disjoint_no_foretell
+        (57281db), and re-export preserves their encoding! *)
+  let falcon = find_playgroup "Coveted Falcon" in
+  let island = find_playgroup "Island" in
+  let sol_ring = find_playgroup "Sol Ring" in
+  let plains = find_playgroup "Plains" in
+  let swamp = find_playgroup "Swamp" in
+  let mountain =
+    List.find_exn
+      (Sample_decks.default_pod
+       |> List.concat_map ~f:(fun (_, (d : Deck.t)) -> d.commander :: d.mainboard))
+      ~f:(fun c -> String.equal c.name "Mountain")
   in
-  Cr_engine.Inspect.set_public_id_allocator eng_rec `Shared_card_id;
-  let recorder =
-    Replay_journal.Recorder.create
-      ~game_id:(Ids.Game_id.of_int 801)
-      ~seed:79000
-      ~max_turns:4
-      ~enable_talk:false
-      ~opening_mulligans:false
-      ~decks:pod
-      ()
+  let dbf : Card.Oracle_card.t =
+    { name = "Delayed Blast Fireball"
+    ; mana_cost = Card.Mana_cost.make ~generic:1 [ R; R ]
+    ; types = [ Instant ]
+    ; is_legendary = false
+    ; color_identity = [ R ]
+    ; oracle_text = "Foretell {4}{R}{R}"
+    ; power = None
+    ; toughness = None
+    ; keywords = []
+    ; effect_spec = External
+    }
   in
-  let rec_act seat action =
-    let ok = Result.is_ok (Cr_engine.apply_action eng_rec seat action) in
-    Replay_journal.Recorder.record_action recorder ~seat ~action ~expected_ok:ok;
-    assert ok
+  let zedruu_cmd = (List.hd_exn pod |> snd).commander in
+  let disguise_decks =
+    let d0 : Deck.t =
+      { name = "DisguiseRec"
+      ; commander = zedruu_cmd
+      ; partner = None
+      ; mainboard =
+          List.init 33 ~f:(fun _ -> island)
+          @ List.init 22 ~f:(fun _ -> sol_ring)
+          @ List.init 22 ~f:(fun _ -> dbf)
+          @ List.init 22 ~f:(fun _ -> falcon)
+      ; attractions = []
+      ; wishboard = []
+      ; primer = ""
+      }
+    in
+    let bears_deck : Deck.t =
+      { name = "BlockerRec"
+      ; commander = zedruu_cmd
+      ; partner = None
+      ; mainboard =
+          List.init 50 ~f:(fun _ -> mountain)
+          @ List.init 49 ~f:(fun _ -> find_playgroup "Bazaar Trader")
+      ; attractions = []
+      ; wishboard = []
+      ; primer = ""
+      }
+    in
+    [ Seat.Seat_0, d0; Seat.Seat_1, bears_deck ]
   in
-  let rec drive_to_end steps =
-    if steps >= 12
-    then ()
-    else (
-      match Cr_engine.advance eng_rec with
-      | Finished _ | Needs_talk _ -> ()
-      | Needs_decision { seat; prompt; _ } ->
-        let a = Cr_engine.fallback_action eng_rec prompt in
-        rec_act seat a;
-        drive_to_end (steps + 1))
-  in
-  drive_to_end 0;
-  let j_shared =
+  let record_disguise_combat ~allocator ~unversioned_public_flag ~encoding_opt =
+    let eng_rec =
+      Cr_engine.create
+        ~game_id:(Ids.Game_id.of_int 801)
+        ~seed:11
+        ~max_turns:8
+        ~enable_talk:false
+        ~opening_mulligans:false
+        ~decks:disguise_decks
+        ()
+      |> Result.ok_or_failwith
+    in
+    Cr_engine.Inspect.set_public_id_allocator eng_rec allocator;
+    let recorder =
+      Replay_journal.Recorder.create
+        ~game_id:(Ids.Game_id.of_int 801)
+        ~seed:11
+        ~max_turns:8
+        ~enable_talk:false
+        ~opening_mulligans:false
+        ~decks:disguise_decks
+        ()
+    in
+    let saw_foretell = ref false in
+    let saw_disguise_block = ref false in
+    let rec_act seat action =
+      let ok = Result.is_ok (Cr_engine.apply_action eng_rec seat action) in
+      Replay_journal.Recorder.record_action recorder ~seat ~action ~expected_ok:ok;
+      assert ok
+    in
+    let rec drive steps =
+      if steps >= 180 || !saw_disguise_block
+      then ()
+      else (
+        match Cr_engine.advance eng_rec with
+        | Finished _ | Needs_talk _ -> ()
+        | Needs_decision { seat; prompt; _ } ->
+          let action =
+            match prompt with
+            | Priority choices ->
+              let find_idx f =
+                List.find_mapi choices ~f:(fun i c -> Option.some_if (f c) i)
+              in
+              (match
+                 find_idx (function
+                   | Play_land _ -> true
+                   | _ -> false)
+               with
+               | Some i -> Action.Choose_legal_index { index = i; mana_constraint = None }
+               | None ->
+                 (match
+                    find_idx (function
+                      | Special_action { action = `Foretell; _ } -> not !saw_foretell
+                      | _ -> false)
+                  with
+                  | Some i ->
+                    saw_foretell := true;
+                    Choose_legal_index { index = i; mana_constraint = None }
+                  | None ->
+                    (match
+                       find_idx (function
+                         | Cast_spell { card_name; _ } ->
+                           String.is_substring card_name ~substring:"Sol Ring"
+                           || (!saw_foretell
+                               && String.is_substring card_name ~substring:"Disguise")
+                           || String.is_substring card_name ~substring:"Bazaar Trader"
+                         | _ -> false)
+                     with
+                     | Some i -> Choose_legal_index { index = i; mana_constraint = None }
+                     | None -> Pass { standing_yield = None })))
+            | Declare_attackers { eligible_attackers; legal_defenders } ->
+              (match eligible_attackers, legal_defenders with
+               | a :: _, d :: _ when Seat.equal seat Seat_0 ->
+                 Declare_attackers [ { attacker = a; defender = d } ]
+               | _ -> Declare_attackers [])
+            | Declare_blockers { incoming_attackers; eligible_blockers } ->
+              (match incoming_attackers, eligible_blockers with
+               | atk :: _, blk :: _ ->
+                 saw_disguise_block := true;
+                 Declare_blockers [ { blocker = blk; attacker = atk } ]
+               | _ -> Declare_blockers [])
+            | _ -> Cr_engine.fallback_action eng_rec prompt
+          in
+          rec_act seat action;
+          drive (steps + 1))
+    in
+    drive 0;
+    assert !saw_foretell;
+    assert !saw_disguise_block;
     let base =
       Replay_journal.Recorder.finalize ~events:(Cr_engine.events eng_rec) recorder
     in
-    { base with public_face_down_ids = false; face_down_id_encoding = None }
+    { base with
+      public_face_down_ids = unversioned_public_flag
+    ; face_down_id_encoding = encoding_opt
+    }
   in
-  assert (Result.is_ok (Replay_journal.verify ~check_invariants:true j_shared));
-  (* 2. P1 #6: Two Plains, three Swamps, Damn + Swords in hand, 6 opposing creatures ->
-     Damn [Overload] must NOT attach leave_open=[W] (which needs 3 white sources), so
-     engine accepts the chosen action cleanly! *)
-  let eng_damn =
-    Cr_engine.create
-      ~game_id:(Ids.Game_id.of_int 802)
-      ~seed:1
-      ~opening_mulligans:false
-      ~enable_talk:false
-      ~decks:pod
-      ()
-    |> Result.ok_or_failwith
+  let j_9751750 =
+    record_disguise_combat
+      ~allocator:`Shared_card_no_foretell
+      ~unversioned_public_flag:false
+      ~encoding_opt:None
   in
-  let plains = find_playgroup "Plains" in
-  let swamp = find_playgroup "Swamp" in
+  let j_57281db =
+    record_disguise_combat
+      ~allocator:`Disjoint_no_foretell
+      ~unversioned_public_flag:true
+      ~encoding_opt:None
+  in
+  let j_v2 =
+    record_disguise_combat
+      ~allocator:`Disjoint_all
+      ~unversioned_public_flag:true
+      ~encoding_opt:(Some Replay_journal.Face_down_id_encoding.Disjoint_public_ids_v2)
+  in
+  assert (Result.is_ok (Replay_journal.verify ~check_invariants:true j_9751750));
+  assert (Result.is_ok (Replay_journal.verify ~check_invariants:true j_57281db));
+  assert (Result.is_ok (Replay_journal.verify ~check_invariants:true j_v2));
+  (* 2. P1 #6: Two Plains, three Swamps, Damn + Swords in hand, 6 opposing creatures, and
+     NO land drop left -> planner MUST select Damn [Overload] with mana_constraint = None,
+     accepted by engine! *)
   let damn = find_playgroup "Damn" in
   let swords = find_playgroup "Swords to Plowshares" in
   let bears = find_playgroup "Bazaar Trader" in
-  Cr_engine.Inspect.set_phase eng_damn ~active:Seat_0 Precombat_main;
-  (* Clear Seat_0's hand and place only Damn + Swords, plus 2 Plains + 3 Swamps on board *)
-  List.iter (Cr_engine.Inspect.hand eng_damn Seat_0) ~f:(fun o ->
-    ignore
-      (Cr_engine.Inspect.put_in_graveyard
-         eng_damn
-         ~owner:Seat_0
-         (Cr_types.Cr_object.For_view.oracle o)
-       : Cr_types.Cr_object.t);
-    ignore o);
   let eng_damn2 =
     Cr_engine.create
       ~game_id:(Ids.Game_id.of_int 803)
@@ -920,9 +1025,22 @@ let%test_unit "Astra Review #3 bot & replay regressions: P1 #5 (Shared_card_allo
     |> Result.ok_or_failwith
   in
   Cr_engine.Inspect.set_phase eng_damn2 ~active:Seat_0 Precombat_main;
-  ignore
-    (Cr_engine.Inspect.put_on_battlefield eng_damn2 ~owner:Seat_0 plains
-     : Cr_types.Cr_object.t);
+  (* Play 1 Plains so land drop for the turn is spent, then add 1 Plains + 3 Swamps (= 2
+     Plains + 3 Swamps total) and 6 opposing creatures. *)
+  (match advance_to_decision eng_damn2 with
+   | Seat_0, Priority choices ->
+     let land_i =
+       List.find_mapi choices ~f:(fun i -> function
+         | Action.Legal_choice.Play_land _ -> Some i
+         | _ -> None)
+       |> Option.value_exn
+     in
+     Cr_engine.apply_action
+       eng_damn2
+       Seat_0
+       (Choose_legal_index { index = land_i; mana_constraint = None })
+     |> Result.ok_or_failwith
+   | _, p -> raise_s [%message "Expected Seat_0 land play" (p : Action.Prompt_kind.t)]);
   ignore
     (Cr_engine.Inspect.put_on_battlefield eng_damn2 ~owner:Seat_0 plains
      : Cr_types.Cr_object.t);
@@ -944,13 +1062,89 @@ let%test_unit "Astra Review #3 bot & replay regressions: P1 #5 (Shared_card_allo
     (Cr_engine.Inspect.put_in_hand eng_damn2 ~owner:Seat_0 damn : Cr_types.Cr_object.t);
   ignore
     (Cr_engine.Inspect.put_in_hand eng_damn2 ~owner:Seat_0 swords : Cr_types.Cr_object.t);
-  (* Mark land already played this turn so planner evaluates spells directly *)
   (match advance_to_decision eng_damn2 with
    | Seat_0, Priority choices ->
      let view = Cr_engine.project_for_seat eng_damn2 Seat_0 in
      let ledger = Table_talk.Social_ledger.empty ~self:Seat_0 in
      let chosen = Bot_planner.choose_priority_action view ~ledger ~choices in
+     (match chosen with
+      | Choose_legal_index { index; mana_constraint } ->
+        let choice = List.nth_exn choices index in
+        (match choice with
+         | Cast_spell { card_name; _ } ->
+           assert (String.is_substring card_name ~substring:"[Overload]");
+           [%test_eq: Action.Mana_constraint.t option] None mana_constraint
+         | other ->
+           raise_s [%message "Expected Damn [Overload]" (other : Action.Legal_choice.t)])
+      | other -> raise_s [%message "Expected Choose_legal_index" (other : Action.t)]);
      assert (Result.is_ok (Cr_engine.apply_action eng_damn2 Seat_0 chosen))
+   | _, p -> raise_s [%message "Expected Seat_0 Priority" (p : Action.Prompt_kind.t)]);
+  (* Review #4 P1 #4: Extus, Oriq Overlord // Awaken the Blood Avatar front face with 1
+     Plains, 2 Swamps, 2 Mountains + Swords must NOT set leave_open=[W]! *)
+  let extus : Card.Oracle_card.t =
+    { name = "Extus, Oriq Overlord // Awaken the Blood Avatar"
+    ; mana_cost = Card.Mana_cost.make ~generic:1 [ W; B; B ]
+    ; types = [ Creature ]
+    ; is_legendary = true
+    ; color_identity = [ W; B; R ]
+    ; oracle_text = "Double strike"
+    ; power = Some 2
+    ; toughness = Some 4
+    ; keywords = [ Double_strike ]
+    ; effect_spec = Vanilla_creature
+    }
+  in
+  let eng_extus =
+    Cr_engine.create
+      ~game_id:(Ids.Game_id.of_int 804)
+      ~seed:1
+      ~opening_mulligans:false
+      ~enable_talk:false
+      ~decks:
+        (List.map pod ~f:(fun (s, (d : Deck.t)) ->
+           if Seat.equal s Seat_0
+           then s, { d with mainboard = List.init 99 ~f:(fun _ -> plains) }
+           else s, d))
+      ()
+    |> Result.ok_or_failwith
+  in
+  Cr_engine.Inspect.set_phase eng_extus ~active:Seat_0 Precombat_main;
+  (match advance_to_decision eng_extus with
+   | Seat_0, Priority choices ->
+     let land_i =
+       List.find_mapi choices ~f:(fun i -> function
+         | Action.Legal_choice.Play_land _ -> Some i
+         | _ -> None)
+       |> Option.value_exn
+     in
+     Cr_engine.apply_action
+       eng_extus
+       Seat_0
+       (Choose_legal_index { index = land_i; mana_constraint = None })
+     |> Result.ok_or_failwith
+   | _, p -> raise_s [%message "Expected Seat_0 land play" (p : Action.Prompt_kind.t)]);
+  ignore
+    (Cr_engine.Inspect.put_on_battlefield eng_extus ~owner:Seat_0 swamp
+     : Cr_types.Cr_object.t);
+  ignore
+    (Cr_engine.Inspect.put_on_battlefield eng_extus ~owner:Seat_0 swamp
+     : Cr_types.Cr_object.t);
+  ignore
+    (Cr_engine.Inspect.put_on_battlefield eng_extus ~owner:Seat_0 mountain
+     : Cr_types.Cr_object.t);
+  ignore
+    (Cr_engine.Inspect.put_on_battlefield eng_extus ~owner:Seat_0 mountain
+     : Cr_types.Cr_object.t);
+  ignore
+    (Cr_engine.Inspect.put_in_hand eng_extus ~owner:Seat_0 extus : Cr_types.Cr_object.t);
+  ignore
+    (Cr_engine.Inspect.put_in_hand eng_extus ~owner:Seat_0 swords : Cr_types.Cr_object.t);
+  (match advance_to_decision eng_extus with
+   | Seat_0, Priority choices ->
+     let view = Cr_engine.project_for_seat eng_extus Seat_0 in
+     let ledger = Table_talk.Social_ledger.empty ~self:Seat_0 in
+     let chosen = Bot_planner.choose_priority_action view ~ledger ~choices in
+     assert (Result.is_ok (Cr_engine.apply_action eng_extus Seat_0 chosen))
    | _, p -> raise_s [%message "Expected Seat_0 Priority" (p : Action.Prompt_kind.t)]);
   (* 3. P2 #3: Creature spells on stack classify as Creature_threat (matching hand!). *)
   List.iter
@@ -1168,5 +1362,134 @@ let%test_unit "Astra Review #3 bot & replay regressions: P1 #5 (Shared_card_allo
   let opp_at_3 = Map.find_exn (Bot_belief.infer (mk_life_view 3)).opponents Seat_1 in
   let opp_at_4 = Map.find_exn (Bot_belief.infer (mk_life_view 4)).opponents Seat_1 in
   assert (Float.(opp_at_3.p_board_wipe_next_turn = 0.0));
-  assert (Float.(opp_at_4.p_board_wipe_next_turn = 1.0))
+  assert (Float.(opp_at_4.p_board_wipe_next_turn = 1.0));
+  (* Review #4 P2 #3: Dawn's Truce with Ancient Den (artifact land) promises gift against
+     overloaded Vandalblast! *)
+  let ancient_den : Card.Oracle_card.t =
+    { name = "Ancient Den"
+    ; mana_cost = Card.Mana_cost.zero
+    ; types = [ Artifact; Land ]
+    ; is_legendary = false
+    ; color_identity = [ W ]
+    ; oracle_text = "{T}: Add {W}."
+    ; power = None
+    ; toughness = None
+    ; keywords = []
+    ; effect_spec = Basic_or_dual_land [ W ]
+    }
+  in
+  let v_ancient_den =
+    { v_vandal with
+      battlefield = [ { (List.hd_exn v_vandal.battlefield) with oracle = ancient_den } ]
+    }
+  in
+  let ad_choice =
+    Bot_planner.choose_options
+      v_ancient_den
+      ~header:"Promise a gift to an opponent?"
+      ~min_choices:1
+      ~max_choices:1
+      ~options:[ "No gift"; "Seat_1"; "Seat_2"; "Seat_3" ]
+  in
+  assert (not (List.equal Int.equal ad_choice [ 0 ]));
+  (* Review #4 P2 #4: Revealed Sink into Stupor (MDFC boltland) + Fumigate at 40 life
+     yields wipe probability 1.0, and at 3 life yields 0.0! *)
+  let sink_into_stupor = find_playgroup "Sink into Stupor" in
+  let mk_sink_view life =
+    { (mk_life_view life) with
+      privately_revealed_to_me =
+        [ ( Seat_1
+          , { instance_id = Ids.Card_instance_id.of_int 50; oracle = sink_into_stupor } )
+        ; Seat_1, { instance_id = Ids.Card_instance_id.of_int 51; oracle = fumigate }
+        ]
+    }
+  in
+  let opp_sink_40 = Map.find_exn (Bot_belief.infer (mk_sink_view 40)).opponents Seat_1 in
+  let opp_sink_3 = Map.find_exn (Bot_belief.infer (mk_sink_view 3)).opponents Seat_1 in
+  assert (Float.(opp_sink_40.p_board_wipe_next_turn = 1.0));
+  assert (Float.(opp_sink_3.p_board_wipe_next_turn = 0.0));
+  (* Review #4 P2 #5: Soporific Springs (blue MDFC boltland) with 0 existing mana and only
+     Swords to Plowshares ([{W}]) in hand chooses "Enter tapped"! *)
+  let v_soporific =
+    { v_vandal with
+      turn = 1
+    ; active_seat = Seat_0
+    ; priority_seat = Seat_0
+    ; battlefield = []
+    ; stack = []
+    ; my_hand = [ { instance_id = Ids.Card_instance_id.of_int 99; oracle = swords } ]
+    }
+  in
+  [%test_eq: int list]
+    [ 0 ]
+    (Bot_planner.choose_options
+       v_soporific
+       ~header:"Soporific Springs"
+       ~min_choices:1
+       ~max_choices:1
+       ~options:[ "Enter tapped"; "Pay 3 life to enter untapped" ]);
+  (* Review #4 P2 #2: Scalding Tarn must NOT fetch an Island that is already held in hand
+     (remaining library has zero Islands/Mountains)! *)
+  let counterspell =
+    { swords with
+      name = "UU Spell"
+    ; mana_cost = Card.Mana_cost.make [ U; U ]
+    ; types = [ Sorcery ]
+    ; color_identity = [ U ]
+    ; oracle_text = "Draw two cards."
+    }
+  in
+  let make_mull_view hand =
+    { v_vandal with
+      turn = 1
+    ; active_seat = Seat_0
+    ; priority_seat = Seat_0
+    ; battlefield = []
+    ; stack = []
+    ; my_hand =
+        List.mapi hand ~f:(fun i oracle ->
+          { View.Hand_card_view.instance_id = Ids.Card_instance_id.of_int (200 + i)
+          ; oracle
+          })
+    }
+  in
+  let hand_tarn =
+    [ island; tarn; counterspell; counterspell; counterspell; counterspell; counterspell ]
+  in
+  let hand_two_islands =
+    [ island
+    ; island
+    ; counterspell
+    ; counterspell
+    ; counterspell
+    ; counterspell
+    ; counterspell
+    ]
+  in
+  let known_deck_one_island =
+    [ island; tarn ] @ List.init 97 ~f:(fun _ -> counterspell)
+  in
+  let known_deck_two_islands =
+    [ island; island ] @ List.init 97 ~f:(fun _ -> counterspell)
+  in
+  let ids7 = List.init 7 ~f:(fun i -> Ids.Card_instance_id.of_int (200 + i)) in
+  let eval_tarn =
+    Bot_mulligan.evaluate_opening_hand
+      ~known_deck:known_deck_one_island
+      (make_mull_view hand_tarn)
+      ~mulligans_taken:0
+      ~bottom_if_keep:0
+      ~can_mulligan:true
+      ~hand_card_ids:ids7
+  in
+  let eval_two_islands =
+    Bot_mulligan.evaluate_opening_hand
+      ~known_deck:known_deck_two_islands
+      (make_mull_view hand_two_islands)
+      ~mulligans_taken:0
+      ~bottom_if_keep:0
+      ~can_mulligan:true
+      ~hand_card_ids:ids7
+  in
+  assert (Float.(eval_tarn.keep_ev < eval_two_islands.keep_ev))
 ;;

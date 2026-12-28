@@ -931,6 +931,7 @@ let infer_opponent (view : View.Seat_view.t) (player : View.Public_player_summar
     in
     let known_untapped_land_sources =
       List.filter_mapi known_next_turn_cards ~f:(fun i o ->
+        let source_id = Ids.Card_instance_id.of_int (-9000 - i) in
         if Card.Oracle_card.is_land o
            && not
                 (enters_tapped_in_context
@@ -944,7 +945,7 @@ let infer_opponent (view : View.Seat_view.t) (player : View.Public_player_summar
         then
           Option.map
             (mana_source_of_oracle
-               ~source_id:(Ids.Card_instance_id.of_int (-9000 - i))
+               ~source_id
                ~commander_identity:inferred_colors
                ~has_commander:has_seen_commander
                o)
@@ -956,7 +957,56 @@ let infer_opponent (view : View.Seat_view.t) (player : View.Public_player_summar
                 | Some _ | None -> 0
               in
               src, etb_life_cost)
-        else None)
+        else (
+          (* Also account for known MDFC boltlands/modal lands (e.g. Sink into Stupor //
+             Soporific Springs) whose front face is a spell rather than a land. *)
+          match Cr_card_dsl.lookup_by_name o.name with
+          | Some { faces = Cr_card_dsl.Face_def.Modal_land lf; _ } ->
+            let etb_life_cost_opt =
+              match lf.etb with
+              | Always_untapped -> Some 0
+              | Shock_pay_2_life -> if player.life > 2 then Some 2 else None
+              | Bolt_pay_3_life -> if player.life > 3 then Some 3 else None
+              | Always_tapped -> None
+              | Untapped_first_turns n -> if view.turn + 1 <= n then Some 0 else None
+              | Untapped_if_two_or_more_opponents ->
+                if num_alive_opponents >= 2 then Some 0 else None
+              | Untapped_if_two_or_more_other_lands ->
+                if controlled_lands >= 2 then Some 0 else None
+              | Untapped_if_two_or_fewer_other_lands ->
+                if controlled_lands <= 2 then Some 0 else None
+              | Untapped_if_controls_basic_type reqs ->
+                if List.exists reqs ~f:(fun req ->
+                     List.mem
+                       controlled_basic_types
+                       req
+                       ~equal:Cr_types.Basic_land_type.equal)
+                then Some 0
+                else None
+              | Untapped_if_control (Has_basic_land_type req, n) ->
+                if List.count controlled_basic_types ~f:(Cr_types.Basic_land_type.equal req)
+                   >= n
+                then Some 0
+                else None
+              | Untapped_if_control (Has_type Land, n) ->
+                if controlled_lands >= n then Some 0 else None
+              | Untapped_if_control _ | Untapped_if_reveal _ -> None
+              | Untapped_if_two_or_more_basic_lands ->
+                if controlled_basic_land_count >= 2 then Some 0 else None
+            in
+            Option.map etb_life_cost_opt ~f:(fun etb_life_cost ->
+              let cols =
+                List.dedup_and_sort
+                  (lf.colors @ List.map lf.land_types ~f:Cr_types.Basic_land_type.color)
+                  ~compare:Card.Color.compare
+              in
+              let src =
+                if List.is_empty cols
+                then Cr_mana.Mana_source.colorless_source source_id ~name:lf.name ~amount:1 ()
+                else Cr_mana.Mana_source.simple_land source_id ~name:lf.name cols
+              in
+              src, etb_life_cost)
+          | Some _ | None -> None))
     in
     let p_hit_unknown_land ~draws ~color_fraction =
       if draws <= 0 || Float.(color_fraction <= 0.0)

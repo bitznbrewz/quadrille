@@ -119,6 +119,7 @@ module Face_down_id_encoding = struct
     | Physical_legacy
     | Shared_card_allocator
     | Disjoint_public_ids
+    | Disjoint_public_ids_v2
   [@@deriving sexp, compare, equal, yojson]
 end
 
@@ -155,6 +156,7 @@ module Recorder = struct
     ; enable_talk : bool
     ; opening_mulligans : bool
     ; mutable extra_defs : (string * Cr_card_dsl.Card_def.t) list
+    ; mutable face_down_id_encoding : Face_down_id_encoding.t
     ; decks : (Seat.t * Deck.t) list
     ; mutable steps_rev : Recorded_step.t list
     }
@@ -174,12 +176,16 @@ module Recorder = struct
     ; enable_talk
     ; opening_mulligans
     ; extra_defs = []
+    ; face_down_id_encoding = Face_down_id_encoding.Disjoint_public_ids_v2
     ; decks
     ; steps_rev = []
     }
   ;;
 
   let set_extra_defs t extra_defs = t.extra_defs <- extra_defs
+  ;;
+
+  let set_face_down_id_encoding t encoding = t.face_down_id_encoding <- encoding
   ;;
 
   let push t step = t.steps_rev <- step :: t.steps_rev
@@ -217,8 +223,9 @@ module Recorder = struct
     ; enable_talk = t.enable_talk
     ; opening_mulligans = t.opening_mulligans
     ; round_mulligans = t.opening_mulligans
-    ; public_face_down_ids = true
-    ; face_down_id_encoding = Some Face_down_id_encoding.Disjoint_public_ids
+    ; public_face_down_ids =
+        not (Face_down_id_encoding.equal t.face_down_id_encoding Physical_legacy)
+    ; face_down_id_encoding = Some t.face_down_id_encoding
     ; extra_defs = Option.value extra_defs ~default:t.extra_defs
     ; decks = t.decks
     ; steps
@@ -586,12 +593,13 @@ let verify_with_encoding
     Cr_engine.Inspect.set_public_id_allocator
       engine
       (match encoding with
-       | Shared_card_allocator -> `Shared_card_id
-       | Physical_legacy | Disjoint_public_ids -> `Disjoint);
+       | Shared_card_allocator -> `Shared_card_no_foretell
+       | Physical_legacy | Disjoint_public_ids -> `Disjoint_no_foretell
+       | Disjoint_public_ids_v2 -> `Disjoint_all);
     let public_face_down_ids =
       match encoding with
       | Physical_legacy -> false
-      | Shared_card_allocator | Disjoint_public_ids -> true
+      | Shared_card_allocator | Disjoint_public_ids | Disjoint_public_ids_v2 -> true
     in
     if check_invariants then Cr_engine.set_check_invariants engine true;
     let in_talk_window = ref false in

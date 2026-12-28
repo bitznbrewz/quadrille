@@ -1067,5 +1067,223 @@ let%test_unit "Astra Review #3 regressions: P1 #1 (Abrade/Gearhulk/Nelly disclos
   ignore (I.put_in_graveyard t_ncda ~owner:Seat_0 gy_cda_oracle : Cr_object.t);
   let reader = I.put_on_battlefield t_ncda ~owner:Seat_0 reader_oracle in
   let reader_ev = I.evaluated_object t_ncda reader.id |> Option.value_exn in
-  [%test_eq: int] 2 (E.effective_power reader_ev)
+  [%test_eq: int] 2 (E.effective_power reader_ev);
+  (* Review #4 P2 #6: 8 copies in graveyard must evaluate in O(N) without factorial
+     blowup, giving power 1 + 8 = 9. *)
+  for _ = 1 to 7 do
+    ignore (I.put_in_graveyard t_ncda ~owner:Seat_0 gy_cda_oracle : Cr_object.t)
+  done;
+  let reader_ev8 = I.evaluated_object t_ncda reader.id |> Option.value_exn in
+  [%test_eq: int] 9 (E.effective_power reader_ev8);
+  (* Review #4 P2 #6b: Self-referential power-filter graveyard CDA agrees between direct
+     [matches_filter] and nested battlefield reader. *)
+  let self_pow_oracle = { gy_cda_oracle with name = "GY Self Power" } in
+  let self_pow_def =
+    { (Dsl.Card_def.default ~name:"GY Self Power" ~coverage:Full) with
+      statics =
+        [ Dsl.Static_def.Continuous_grant
+            { cond = Always
+            ; filter = Self
+            ; mods =
+                [ Set_cda_pt
+                    ( Count_graveyard (And [ Has_type Creature; Power (Ge, Const 1) ])
+                    , Const 1 )
+                ]
+            }
+        ]
+    }
+  in
+  let t_sp =
+    Cr_engine.create
+      ~game_id:(Ids.Game_id.of_int 707)
+      ~seed:1
+      ~opening_mulligans:false
+      ~extra_defs:
+        (String.Map.of_alist_exn
+           [ "GY Self Power", self_pow_def; "GY Nested Reader", reader_def ])
+      ~decks:Sample_decks.default_pod
+      ()
+    |> Result.ok_or_failwith
+  in
+  let sp_gy = I.put_in_graveyard t_sp ~owner:Seat_0 self_pow_oracle in
+  let sp_reader = I.put_on_battlefield t_sp ~owner:Seat_0 reader_oracle in
+  let direct_match =
+    I.matches_filter
+      t_sp
+      ~controller:Seat_0
+      (And [ Has_type Creature; Power (Ge, Const 1) ])
+      sp_gy.id
+  in
+  let nested_count =
+    (I.evaluated_object t_sp sp_reader.id |> Option.value_exn |> E.effective_power) - 1
+  in
+  [%test_eq: bool] direct_match (nested_count >= 1);
+  (* Review #4 P1 #1a: Damn against indestructible disguised Falcon must NOT leak "Coveted
+     Falcon is indestructible" in recent_public_log. *)
+  let t_ind = engine () in
+  Cr_engine.set_check_invariants t_ind true;
+  let f_ind = I.put_in_hand t_ind ~owner:Seat_0 (find_playgroup "Coveted Falcon") in
+  let damn_ind = I.put_in_hand t_ind ~owner:Seat_1 (find_playgroup "Damn") in
+  I.add_mana t_ind Seat_0 Colorless 3;
+  A.activate t_ind f_ind "Disguise";
+  settle t_ind;
+  I.add_continuous_effect
+    t_ind
+    { id = 99910
+    ; source_id = None
+    ; source_controller = Seat_0
+    ; timestamp = 99910
+    ; duration = Until_end_of_turn
+    ; filter = Specific f_ind.id
+    ; modification = Add_keyword Indestructible
+    ; from_static_ability = false
+    };
+  I.set_phase t_ind ~active:Seat_1 Precombat_main;
+  I.add_mana t_ind Seat_1 (Color B) 2;
+  let c_ind = priority t_ind Seat_1 in
+  let pub_ind = I.public_id_for_viewer t_ind ~viewer:(Some Seat_1) f_ind.id in
+  let damn_idx =
+    Cr_rules_test.find_choice_idx c_ind ~f:(function
+      | Cast_spell { card_id; target = Some (Permanent tid); _ } ->
+        Ids.Card_instance_id.equal card_id damn_ind.id
+        && Ids.Card_instance_id.equal tid pub_ind
+      | _ -> false)
+    |> Option.value_exn
+  in
+  act t_ind Seat_1 (Choose_legal_index { index = damn_idx; mana_constraint = None });
+  let rec settle_ind guard =
+    if guard <= 0
+    then ()
+    else (
+      match Cr_engine.advance t_ind with
+      | Finished _ -> ()
+      | Needs_talk _ -> settle_ind (guard - 1)
+      | Needs_decision { seat; prompt; _ } ->
+        (match prompt with
+         | Choose_options { options; _ } ->
+           let idx =
+             List.find_mapi options ~f:(fun i o ->
+               Option.some_if (String.is_prefix (String.lowercase o) ~prefix:"pay ") i)
+             |> Option.value ~default:0
+           in
+           act t_ind seat (Choose_option_indices [ idx ])
+         | _ -> act t_ind seat (Cr_engine.fallback_action t_ind prompt));
+        if not (List.is_empty (I.stack_entries t_ind)) then settle_ind (guard - 1))
+  in
+  I.add_mana t_ind Seat_1 Colorless 2;
+  settle_ind 30;
+  let v_ind = Cr_engine.project_for_seat t_ind Seat_1 in
+  assert (
+    List.exists v_ind.recent_public_log ~f:(fun line ->
+      String.is_substring line ~substring:"Face-down creature (#"
+      && String.is_substring line ~substring:"is indestructible"));
+  assert (
+    not
+      (List.exists v_ind.recent_public_log ~f:(fun line ->
+         String.is_substring line ~substring:"Coveted Falcon")));
+  (* Review #4 P1 #2: Moonsnare Prototype tuck suspended at owner choice -> determinized
+     snapshot for Seat_1 must NOT contain "Coveted Falcon" in
+     resolving_stack_context.previous! *)
+  let t_moon = engine () in
+  Cr_engine.set_check_invariants t_moon true;
+  let f_moon = I.put_in_hand t_moon ~owner:Seat_0 (find_playgroup "Coveted Falcon") in
+  let moon = I.put_in_hand t_moon ~owner:Seat_1 (from_catalog "Moonsnare Prototype") in
+  I.add_mana t_moon Seat_0 Colorless 3;
+  A.activate t_moon f_moon "Disguise";
+  settle t_moon;
+  I.set_phase t_moon ~active:Seat_1 Precombat_main;
+  I.add_mana t_moon Seat_1 (Color U) 1;
+  I.add_mana t_moon Seat_1 Colorless 6;
+  let c_moon = priority t_moon Seat_1 in
+  let pub_moon = I.public_id_for_viewer t_moon ~viewer:(Some Seat_1) f_moon.id in
+  let moon_idx =
+    Cr_rules_test.find_choice_idx c_moon ~f:(function
+      | Cast_spell { card_id; target = Some (Permanent tid); _ } ->
+        Ids.Card_instance_id.equal card_id moon.id
+        && Ids.Card_instance_id.equal tid pub_moon
+      | _ -> false)
+    |> Option.value_exn
+  in
+  act t_moon Seat_1 (Choose_legal_index { index = moon_idx; mana_constraint = None });
+  let rec reach_tuck guard =
+    if guard <= 0
+    then failwith "Did not reach Moonsnare Prototype top/bottom choice"
+    else (
+      match decision t_moon with
+      | Seat_0, Choose_options { options; _ }
+        when List.mem options "Top" ~equal:String.equal -> ()
+      | seat, Choose_options { options; _ } ->
+        let idx =
+          List.find_mapi options ~f:(fun i o ->
+            Option.some_if (String.is_prefix (String.lowercase o) ~prefix:"pay ") i)
+          |> Option.value ~default:0
+        in
+        act t_moon seat (Choose_option_indices [ idx ]);
+        reach_tuck (guard - 1)
+      | seat, prompt ->
+        act t_moon seat (Cr_engine.fallback_action t_moon prompt);
+        reach_tuck (guard - 1))
+  in
+  reach_tuck 30;
+  let det_moon =
+    Cr_engine.determinize_for_seat
+      t_moon
+      ~observer:Seat_1
+      ~seed:19
+      ~sample_opponent_cards:
+        (fun
+          ~seat:_ ~unknown_hand_count ~unknown_library_count ~rng:_ ->
+        ( List.init unknown_hand_count ~f:(fun _ -> card "Plains")
+        , List.init unknown_library_count ~f:(fun _ -> card "Plains") ))
+  in
+  Cr_engine.invariant det_moon;
+  let det_moon_str = Sexp.to_string (I.gameplay_snapshot det_moon) in
+  assert (not (String.is_substring det_moon_str ~substring:"Coveted Falcon"));
+  (* Review #4 P1 #3c: Face-up Nelly Borca preserves exact historical summary text
+     "Suspected and goaded Bazaar Trader" (no (#id) suffix). *)
+  let t_nelly_fu = engine () in
+  Cr_engine.set_check_invariants t_nelly_fu true;
+  let trader =
+    I.put_on_battlefield t_nelly_fu ~owner:Seat_0 (find_playgroup "Bazaar Trader")
+  in
+  let nelly_fu =
+    I.put_on_battlefield
+      t_nelly_fu
+      ~owner:Seat_1
+      (find_playgroup "Nelly Borca, Impulsive Accuser")
+  in
+  nelly_fu.summoning_sick <- false;
+  I.set_phase t_nelly_fu ~active:Seat_1 Declare_attackers;
+  ignore (decision t_nelly_fu : Seat.t * Action.Prompt_kind.t);
+  act
+    t_nelly_fu
+    Seat_1
+    (Declare_attackers [ { attacker = nelly_fu.id; defender = Seat_0 } ]);
+  let rec settle_fu guard =
+    if guard <= 0 || trader.suspected
+    then ()
+    else (
+      match Cr_engine.advance t_nelly_fu with
+      | Finished _ -> ()
+      | Needs_talk _ -> settle_fu (guard - 1)
+      | Needs_decision { seat; prompt; _ } ->
+        (match prompt with
+         | Choose_options { options; _ } ->
+           let idx =
+             List.find_mapi options ~f:(fun i o ->
+               Option.some_if (String.is_substring o ~substring:"Bazaar Trader") i)
+             |> Option.value ~default:0
+           in
+           act t_nelly_fu seat (Choose_option_indices [ idx ])
+         | _ -> act t_nelly_fu seat (Cr_engine.fallback_action t_nelly_fu prompt));
+        settle_fu (guard - 1))
+  in
+  settle_fu 30;
+  assert trader.suspected;
+  assert (
+    List.exists (Cr_engine.events t_nelly_fu) ~f:(fun ev ->
+      match ev.payload with
+      | Stack_resolved { effect_summary; _ } ->
+        String.equal effect_summary "Suspected and goaded Bazaar Trader"
+      | _ -> false))
 ;;

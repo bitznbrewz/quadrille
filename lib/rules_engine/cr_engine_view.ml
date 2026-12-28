@@ -1002,16 +1002,79 @@ let determinize_for_seat
   (* Scrub unrevealed face-down permanents on the battlefield AND face-down spells on the
      stack so their real printed face and morph/disguise/manifest turn-up eligibility never
      leak before or after resolution. *)
+  let neutral_printed = Printed_characteristics.of_oracle ~subtypes:[] neutral_hidden_oracle in
+  let scrubbed_fd_timestamps = ref Int.Set.empty in
   let scrub_face_down_obj id =
     let o = obj_exn det id in
     if o.face_down && (not o.is_commander) && not (can_view_face_down o)
-    then replace_with_oracle ~preserve_face_down:true id neutral_hidden_oracle
+    then (
+      scrubbed_fd_timestamps := Set.add !scrubbed_fd_timestamps o.timestamp;
+      replace_with_oracle ~preserve_face_down:true id neutral_hidden_oracle)
+  in
+  let scrub_eval_result ~f (r : Eval_filter.result) : Eval_filter.result =
+    { r with
+      objects =
+        List.map r.objects ~f:(fun (o, ev) ->
+          let new_id = f o.id in
+          if o.face_down && (not o.is_commander) && not (can_view_face_down o)
+          then (
+            let scrubbed_obj =
+              match find_obj det new_id with
+              | Some cur when cur.face_down -> { cur with id = new_id }
+              | _ -> { o with id = new_id; printed = neutral_printed }
+            in
+            let scrubbed_ev = { ev with face = neutral_printed } in
+            scrubbed_obj, scrubbed_ev)
+          else { o with id = new_id }, ev)
+    }
+  in
+  let scrub_loop_ev id (ev : Evaluated_characteristics.t) =
+    match find_obj det id with
+    | Some o when o.face_down && (not o.is_commander) && not (can_view_face_down o) ->
+      { ev with face = neutral_printed }
+    | _ -> ev
   in
   List.iter det.battlefield ~f:scrub_face_down_obj;
   List.iter (visible_stack det) ~f:(fun item ->
     match item.kind with
     | Spell { plan = { obj_id; _ }; origin = Cast_card } -> scrub_face_down_obj obj_id
     | Spell { origin = Cast_copy _ | Spell_copy; _ } | Triggered _ | Activated _ -> ());
+  (* Also scrub frozen Eval_filter.result snapshots, source_history, and loop_history
+     immediately so unrevealed face-down printed names never leak even when no ID remap
+     occurs (#09 / Review #4 P1 #2). *)
+  det.resolving_stack_context
+  <- Option.map det.resolving_stack_context ~f:(fun rc ->
+       { rc with previous = Option.map rc.previous ~f:(scrub_eval_result ~f:Fn.id) });
+  det.stack
+  <- List.map det.stack ~f:(fun item ->
+       match item.kind with
+       | Activated ({ paid = Some r; _ } as ac) ->
+         { item with
+           kind = Activated { ac with paid = Some (scrub_eval_result ~f:Fn.id r) }
+         }
+       | Spell _ | Triggered _ | Activated { paid = None; _ } -> item);
+  det.loop_history
+  <- { det.loop_history with
+       positions =
+         List.map det.loop_history.positions ~f:(fun (k, prog) ->
+           let permanents =
+             List.map k.permanents ~f:(fun (id, ev, tapped, c1, c2) ->
+               id, scrub_loop_ev id ev, tapped, c1, c2)
+           in
+           { k with permanents }, prog)
+     };
+  if not (Set.is_empty !scrubbed_fd_timestamps)
+  then
+    det.source_history
+    <- Map.mapi det.source_history ~f:(fun ~key:ts ~data:snap ->
+         if Set.mem !scrubbed_fd_timestamps ts
+         then
+           { snap with
+             characteristics =
+               Option.map snap.characteristics ~f:(fun ev ->
+                 { ev with face = neutral_printed })
+           }
+         else snap);
   (* Collect any library cards that [observer] is actively inspecting in a suspended
      continuation so those exact cards stay at the top of [observer]'s library while the
      remaining hidden tail is canonically shuffled. *)
@@ -1192,8 +1255,12 @@ let determinize_for_seat
           match item.kind with
           | Spell ({ plan; _ } as sp) ->
             Spell { sp with plan = f_cast_plan plan }
-          | Activated ({ source; _ } as ac) ->
-            Activated { ac with source = f_src source }
+          | Activated ({ source; paid; _ } as ac) ->
+            Activated
+              { ac with
+                source = f_src source
+              ; paid = Option.map paid ~f:(scrub_eval_result ~f)
+              }
           | Triggered tr -> Triggered (f_trigger tr)
         in
         { item with
@@ -1682,7 +1749,34 @@ let determinize_for_seat
            | (Finish_cleanup | Finish_resolution _) as leaf -> leaf);
       det.resolving_stack_context
       <- Option.map det.resolving_stack_context ~f:(fun rc ->
-           { rc with resolving = f_stack_item rc.resolving });
+           { rc with
+             resolving = f_stack_item rc.resolving
+           ; previous = Option.map rc.previous ~f:(scrub_eval_result ~f)
+           });
+      det.extra_combats <- List.map det.extra_combats ~f:(Option.map ~f:f_trigger);
+      det.loop_history
+      <- { positions =
+             List.map det.loop_history.positions ~f:(fun (k, prog) ->
+               ( { k with
+                   source = f k.source
+                 ; target = f_target_opt k.target
+                 ; permanents =
+                     List.map k.permanents ~f:(fun (id, ev, tapped, c1, c2) ->
+                       f id, ev, tapped, c1, c2)
+                 }
+               , prog ))
+         ; closest =
+             List.map det.loop_history.closest ~f:(fun ((id, cond), n) ->
+               (f id, cond), n)
+         };
+      det.source_history
+      <- Map.map det.source_history ~f:(fun snap ->
+           { snap with
+             was_attached_to =
+               Option.map snap.was_attached_to ~f:(fun (id, ts) -> f id, ts)
+           ; was_paired_with =
+               Option.map snap.was_paired_with ~f:(fun (id, ts) -> f id, ts)
+           });
       det.pending_target_choices
       <- List.map det.pending_target_choices ~f:(fun (sid, s, lbl, ts) ->
            sid, s, lbl, f_target_list ts);
@@ -2543,7 +2637,7 @@ let create
           ; departed_tokens = []
           ; public_id_aliases = Ids.Card_instance_id.Map.empty
           ; next_public_id = 1_000_000
-          ; public_id_allocator = `Disjoint
+          ; public_id_allocator = `Disjoint_all
           ; extra_turns = []
           ; combats_started = 0
           ; extra_combats = []

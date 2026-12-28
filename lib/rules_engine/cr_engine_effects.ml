@@ -114,6 +114,16 @@ let public_permanent t id =
   format_object_for_viewer t ~viewer:None ~name id
 ;;
 
+(* Preserve exact historical resolution text for face-up permanents while redacting
+   face-down permanents behind their public alias (#09 / Review #4 P1 #1 & P1 #3). *)
+let public_object_label t (obj : Cr_object.t) =
+  if obj.face_down then public_permanent t obj.id else Cr_object.physical_name obj
+;;
+
+let public_object_name t (obj : Cr_object.t) =
+  if obj.face_down then public_permanent t obj.id else Cr_object.name obj
+;;
+
 let moves t ?(top = true) zone ids =
   move_cards t ~to_top:top (List.map ids ~f:(fun id -> obj_exn t id, zone))
 ;;
@@ -1071,7 +1081,7 @@ let rec resolve t (ctx : F.context) (eff : Dsl.Effect.t) : string =
         | None -> "Target left battlefield"
         | Some (obj : Cr_object.t) ->
           record_object obj;
-          let name = Cr_object.physical_name obj in
+          let name = public_object_label t obj in
           (match (destination : Dsl.Movement.destination) with
            | Destroy _ ->
              if destroy_permanent t obj ~bypass_indestructible:false ()
@@ -1261,8 +1271,8 @@ let rec resolve t (ctx : F.context) (eff : Dsl.Effect.t) : string =
             if (not obj.is_token) && Zone.equal obj.zone Exile && still_playing t obj.owner
             then (
               enter_battlefield_object t obj ~controller:obj.owner ();
-              sprintf "Flickered %s" (public_permanent t obj.id))
-            else sprintf "Exiled %s" (public_permanent t obj.id)
+              sprintf "Flickered %s" (public_object_label t obj))
+            else sprintf "Exiled %s" (public_object_label t obj)
           | None -> "Target left battlefield"))
     | Move_matching { from_zone; filter; destination } ->
       let victims =
@@ -1657,7 +1667,7 @@ let rec resolve t (ctx : F.context) (eff : Dsl.Effect.t) : string =
       record (n * List.length objects);
       (match who, objects with
        | Matching Self, _ -> sprintf "Added %d counter(s) to %s" n source_name
-       | Target _, [ obj ] -> sprintf "Added %d counter(s) to %s" n (public_permanent t obj.id)
+       | Target _, [ obj ] -> sprintf "Added %d counter(s) to %s" n (public_object_label t obj)
        | _ -> source_name)
     | Counters (On_player (who, kind), count) ->
       let changed =
@@ -2308,7 +2318,7 @@ let rec resolve t (ctx : F.context) (eff : Dsl.Effect.t) : string =
                  && (not suspected.phased_out)
                  && Option.exists (Map.find eval id) ~f:Evaluated_characteristics.is_creature
               then suspected.goaded_by <- Set.add suspected.goaded_by controller);
-            sprintf "Suspected and goaded %s" (public_permanent t o.id)
+            sprintf "Suspected and goaded %s" (public_object_label t o)
           | None -> "Target gone")
        | _ -> "No target")
     | Torrential_gearhulk_etb -> failwith "Gearhulk casts through the stack"
@@ -2385,7 +2395,7 @@ and effect_step t (ctx : F.context) (step : F.step) =
         t
         (sprintf
            "Returned %s to %s"
-           (public_permanent t obj.id)
+           (public_object_label t obj)
            (Zone.to_string obj.zone))
     | Record_draws (seats, before) ->
       let total =
@@ -2815,7 +2825,7 @@ let resume_effect_choice t seat (ctx : F.context) (choice : F.choice) indices =
   | Designate_bearer ids ->
     let obj = obj_exn t (List.nth_exn ids (one ())) in
     (player t controller).ring_bearer <- Some (obj.id, obj.timestamp);
-    report_resolution t ("Chose " ^ public_permanent t obj.id ^ " as Ring-bearer")
+    report_resolution t ("Chose " ^ public_object_name t obj ^ " as Ring-bearer")
   | Choose_branch (rest, header, choices) ->
     (* Each option finishes, including nested cast decisions, before the next player
        chooses. Only this branch binds the affected player. *)

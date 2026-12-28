@@ -1079,6 +1079,7 @@ val lookup : ?extra_defs:Card_def.t String.Map.t -> Card.Oracle_card.t -> Card_d
 val rules_for_face : extra_defs:Card_def.t String.Map.t -> Printed_characteristics.t -> Card_def.t
 
 val lookup_by_name : ?extra_defs:Card_def.t String.Map.t -> string -> Card_def.t option
+val lookup_modal_land_face : string -> Face_def.land_face option
 val uses_wishboard : string -> bool
 val has_builtin : string -> bool
 val has_compiled : ?extra_defs:Card_def.t String.Map.t -> string -> bool

@@ -118,7 +118,10 @@ module Inspect : sig
     -> 'a list
 
   val event_revision : t -> int
-  val set_public_id_allocator : t -> [ `Disjoint | `Shared_card_id ] -> unit
+  val set_public_id_allocator
+    :  t
+    -> [ `Disjoint_all | `Disjoint_no_foretell | `Shared_card_no_foretell ]
+    -> unit
 
   val combat_attackers : t -> (Ids.Card_instance_id.t * Seat.t) list
   val combat_blockers : t -> (Ids.Card_instance_id.t * Ids.Card_instance_id.t) list

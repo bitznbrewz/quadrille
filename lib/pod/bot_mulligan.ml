@@ -1462,7 +1462,21 @@ module Session = struct
         full, rem
     in
     let deck_lands = List.filter full_deck_raw ~f:Card.Oracle_card.is_land in
-    (* Precompute card_info once per distinct oracle card in this mulligan session. *)
+    let library_lands = List.filter remaining_library_raw ~f:Card.Oracle_card.is_land in
+    (* Precompute card_info once per distinct oracle card in this mulligan session.
+       For the current opening hand & keep rollouts, fetch targets are restricted to
+       lands STILL IN THE LIBRARY (excluding lands already held in hand). *)
+    let keep_info_cache = Hashtbl.Poly.create ~size:128 () in
+    let keep_info_of (o : Card.Oracle_card.t) : card_info =
+      match Hashtbl.find keep_info_cache o with
+      | Some ci -> ci
+      | None ->
+        let ci =
+          build_card_info ~commander_identity ~has_commander ~deck_lands:library_lands o
+        in
+        Hashtbl.set keep_info_cache ~key:o ~data:ci;
+        ci
+    in
     let info_cache = Hashtbl.Poly.create ~size:128 () in
     let info_of (o : Card.Oracle_card.t) : card_info =
       match Hashtbl.find info_cache o with
@@ -1472,10 +1486,10 @@ module Session = struct
         Hashtbl.set info_cache ~key:o ~data:ci;
         ci
     in
-    let hand_arr = Array.of_list_map hand_list ~f:info_of in
+    let hand_arr = Array.of_list_map hand_list ~f:keep_info_of in
     let commanders = List.map commanders_raw ~f:info_of in
     let full_deck = List.map full_deck_raw ~f:info_of in
-    let rem_arr = Array.of_list_map remaining_library_raw ~f:info_of in
+    let rem_arr = Array.of_list_map remaining_library_raw ~f:keep_info_of in
     let full_arr = Array.of_list full_deck in
     let seed = deterministic_seed view ~mulligans_taken ~hand_card_ids in
     let rng = Splittable_random.of_int seed in

@@ -1983,9 +1983,68 @@ let%test_unit "VTT Disguise hides physical IDs in public logs (P1 #2), matches s
           let%bind () = submit acting_seat (Choose_option_indices { indices = [ 0 ] }) in
           loop (steps + 1))
     in
-    let%map () = loop 0 in
+    let%bind () = loop 0 in
     assert !checked_turn_up_preview;
     assert !checked_attack_log;
     assert !checked_stack_arrows;
+    (* Review #4 P1 #3: Persisted_state round-trip preserves face_down_id_encoding across
+       repeated restore -> export -> restore cycles! *)
+    let exported = Rules_session.export_persisted_state session in
+    [%test_eq: Quadrille_pod.Replay_journal.Face_down_id_encoding.t option]
+      (Some Quadrille_pod.Replay_journal.Face_down_id_encoding.Disjoint_public_ids_v2)
+      exported.face_down_id_encoding;
+    let%bind restored1 =
+      Rules_session.restore
+        ~room_code:"vtt-disguise-review2"
+        ~bot_think_delay:Time_ns.Span.zero
+        ~persisted:exported
+        ~on_update
+        ~on_bots_changed
+        ()
+      >>| Result.ok_or_failwith
+    in
+    let exported2 = Rules_session.export_persisted_state restored1 in
+    [%test_eq: Quadrille_pod.Replay_journal.Face_down_id_encoding.t option]
+      exported.face_down_id_encoding
+      exported2.face_down_id_encoding;
+    let%bind restored2 =
+      Rules_session.restore
+        ~room_code:"vtt-disguise-review2"
+        ~bot_think_delay:Time_ns.Span.zero
+        ~persisted:exported2
+        ~on_update
+        ~on_bots_changed
+        ()
+      >>| Result.ok_or_failwith
+    in
+    (* Also verify unversioned [face_down_id_encoding = None] restores, records the
+       resolved encoding on re-export, and survives a second restore! *)
+    let unversioned = { exported with face_down_id_encoding = None } in
+    let%bind restored_unv1 =
+      Rules_session.restore
+        ~room_code:"vtt-disguise-review2"
+        ~bot_think_delay:Time_ns.Span.zero
+        ~persisted:unversioned
+        ~on_update
+        ~on_bots_changed
+        ()
+      >>| Result.ok_or_failwith
+    in
+    let exported_unv2 = Rules_session.export_persisted_state restored_unv1 in
+    assert (Option.is_some exported_unv2.face_down_id_encoding);
+    let%map restored_unv2 =
+      Rules_session.restore
+        ~room_code:"vtt-disguise-review2"
+        ~bot_think_delay:Time_ns.Span.zero
+        ~persisted:exported_unv2
+        ~on_update
+        ~on_bots_changed
+        ()
+      >>| Result.ok_or_failwith
+    in
+    Rules_session.close restored_unv2;
+    Rules_session.close restored_unv1;
+    Rules_session.close restored2;
+    Rules_session.close restored1;
     Rules_session.close session)
 ;;

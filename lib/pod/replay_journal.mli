@@ -67,6 +67,7 @@ module Face_down_id_encoding : sig
     | Physical_legacy
     | Shared_card_allocator
     | Disjoint_public_ids
+    | Disjoint_public_ids_v2
   [@@deriving sexp, compare, equal, yojson]
 end
 
@@ -115,6 +116,7 @@ module Recorder : sig
     -> t
 
   val set_extra_defs : t -> (string * Cr_card_dsl.Card_def.t) list -> unit
+  val set_face_down_id_encoding : t -> Face_down_id_encoding.t -> unit
 
   val record_advance_talk : t -> trigger:Table_talk.Trigger.t -> unit
   val record_action : t -> seat:Seat.t -> action:Action.t -> expected_ok:bool -> unit

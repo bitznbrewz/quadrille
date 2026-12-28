@@ -1083,8 +1083,12 @@ type t =
       (Ids.Card_instance_id.t * Timestamp.t) Ids.Card_instance_id.Map.t
       [@sexp_drop_if Map.is_empty]
   ; mutable next_public_id : int [@sexp_drop_if fun n -> n = 1_000_000]
-  ; mutable public_id_allocator : [ `Disjoint | `Shared_card_id ]
-      [@sexp_drop_if function `Disjoint -> true | `Shared_card_id -> false]
+  ; mutable public_id_allocator :
+      [ `Disjoint_all | `Disjoint_no_foretell | `Shared_card_no_foretell ]
+      [@sexp_drop_if
+        function
+        | `Disjoint_all -> true
+        | `Disjoint_no_foretell | `Shared_card_no_foretell -> false]
   ; mutable extra_turns : Seat.t list
   ; mutable combats_started : int
   ; mutable extra_combats : pending_trigger option list
@@ -1237,11 +1241,11 @@ let find_obj t id = Hashtbl.find t.objects id
 let assign_public_id t (obj : Cr_object.t) =
   let pid =
     match t.public_id_allocator with
-    | `Disjoint ->
+    | `Disjoint_all | `Disjoint_no_foretell ->
       let id = Ids.Card_instance_id.of_int t.next_public_id in
       t.next_public_id <- t.next_public_id + 1;
       id
-    | `Shared_card_id ->
+    | `Shared_card_no_foretell ->
       let id = t.next_card_id in
       t.next_card_id <- Ids.Card_instance_id.succ id;
       id

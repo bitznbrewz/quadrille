@@ -3796,10 +3796,14 @@ let start_trigger_batches t =
   t.trigger_batches <- batches regular @ batches dependent
 ;;
 
-let trigger_description (tr : pending_trigger) =
+let trigger_description t (tr : pending_trigger) =
+  let viewer = Some tr.controller in
   let subject = match tr.subject with
     | Some (Event_cards _) -> ""
-    | Some (Event_permanent obj) -> sprintf "permanent #%d" (Ids.Card_instance_id.to_int obj.source_id)
+    | Some (Event_permanent obj) ->
+      sprintf
+        "permanent #%d"
+        (Ids.Card_instance_id.to_int (projected_id t ~viewer obj.source_id))
     | Some (Event_spell ({ stack_id = id; _ }, _) | Event_stack_item id) -> sprintf "stack #%d" (Ids.Stack_item_id.to_int id)
     | Some (Event_player seat) -> Seat.to_string seat
     | None -> "" in
@@ -3817,7 +3821,10 @@ let trigger_description (tr : pending_trigger) =
       ; Option.value_map tr.affected_seat ~default:"" ~f:Seat.to_string
       ; (if tr.trigger_amount = 0 then "" else sprintf "amount %d" tr.trigger_amount)
       ] in
-  sprintf "%s (#%d)%s" tr.label (Ids.Card_instance_id.to_int tr.source.source_id)
+  sprintf
+    "%s (#%d)%s"
+    tr.label
+    (Ids.Card_instance_id.to_int (projected_id t ~viewer tr.source.source_id))
     (if List.is_empty details then "" else " — " ^ String.concat ~sep:", " details)
 ;;
 
@@ -3834,7 +3841,7 @@ let order_triggers t group =
   | first :: _ ->
     choose_order t first.controller
       "Order your triggers from bottom to top. The last one chosen resolves first."
-      group ~describe:trigger_description (Zone_choice (Trigger_order group))
+      group ~describe:(trigger_description t) (Zone_choice (Trigger_order group))
 ;;
 
 let check_sbas_and_flush t =

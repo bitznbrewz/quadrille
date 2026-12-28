@@ -223,6 +223,7 @@ type t =
   ; mutable chat_messages_rev : Persisted_state.Chat_message.t list
   ; mutable in_flight_talk : bool
   ; mutable resumed_pending_talk : (P_talk.Trigger.t * P_seat.t list) option
+  ; mutable face_down_id_encoding : Quadrille_pod.Replay_journal.Face_down_id_encoding.t
   ; mutable closed : bool
   }
 
@@ -1297,6 +1298,8 @@ let create
           ; chat_messages_rev = []
           ; in_flight_talk = false
           ; resumed_pending_talk = None
+          ; face_down_id_encoding =
+              Quadrille_pod.Replay_journal.Face_down_id_encoding.Disjoint_public_ids_v2
           ; closed = false
           }
         in
@@ -2466,8 +2469,7 @@ let export_persisted_state t : Persisted_state.t =
   ; chat_messages = List.rev t.chat_messages_rev
   ; expected_outcome
   ; round_mulligans = true
-  ; face_down_id_encoding =
-      Some Quadrille_pod.Replay_journal.Face_down_id_encoding.Disjoint_public_ids
+  ; face_down_id_encoding = Some t.face_down_id_encoding
   ; snapshot_step_count = Some (List.length steps)
   ; snapshot_step_digest = Some (Quadrille_pod.Replay_journal.compute_step_digest steps)
   ; snapshot_engine_event_count
@@ -2830,15 +2832,20 @@ let restore
     with
     | Error _ as err -> return err
     | Ok session ->
+      session.face_down_id_encoding <- encoding;
+      Quadrille_pod.Replay_journal.Recorder.set_face_down_id_encoding
+        session.recorder
+        encoding;
       Cr_engine.Inspect.set_public_id_allocator
         session.engine
         (match encoding with
-         | Shared_card_allocator -> `Shared_card_id
-         | Physical_legacy | Disjoint_public_ids -> `Disjoint);
+         | Shared_card_allocator -> `Shared_card_no_foretell
+         | Physical_legacy | Disjoint_public_ids -> `Disjoint_no_foretell
+         | Disjoint_public_ids_v2 -> `Disjoint_all);
       let public_face_down_ids =
         match encoding with
         | Physical_legacy -> false
-        | Shared_card_allocator | Disjoint_public_ids -> true
+        | Shared_card_allocator | Disjoint_public_ids | Disjoint_public_ids_v2 -> true
       in
       (match%map
          replay_recorded_steps_into_session
@@ -2892,12 +2899,15 @@ let restore
   match persisted.face_down_id_encoding with
   | Some encoding -> restore_with_encoding encoding
   | None ->
-    (match%bind restore_with_encoding Physical_legacy with
+    (match%bind restore_with_encoding Disjoint_public_ids with
      | Ok _ as ok -> return ok
      | Error first_err ->
-       (match%map restore_with_encoding Shared_card_allocator with
-        | Ok _ as ok -> ok
-        | Error _ -> Error first_err))
+       (match%bind restore_with_encoding Physical_legacy with
+        | Ok _ as ok -> return ok
+        | Error _ ->
+          (match%map restore_with_encoding Shared_card_allocator with
+           | Ok _ as ok -> ok
+           | Error _ -> Error first_err)))
 ;;
 
 let verify_replay_journal ?check_invariants journal =
