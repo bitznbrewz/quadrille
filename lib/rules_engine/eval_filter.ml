@@ -32,6 +32,7 @@ type world =
   ; damaged_by : Timestamp.t -> Timestamp.t -> bool
   ; attacking : Ids.Card_instance_id.t -> bool
   ; battlefield : (Cr_object.t * Evaluated_characteristics.t) list Lazy.t
+  ; with_battlefield : (Cr_object.t * Evaluated_characteristics.t) list Lazy.t -> world
   }
 
 (* CR 608.2h. Saved by one instruction for the following instruction,
@@ -236,9 +237,8 @@ and quantity ?previous ?target_player ?recipient ctx ~controller (expr : Quantit
   | Count_graveyard filter ->
     let rec player_rel_is_static (r : Player_rel.t) =
       match r with
-      | Any | You | Opponent | Owner | Seat _ | Active_player | Dealt_damage_this_turn ->
-        true
-      | Affected_player -> false
+      | Any | You | Opponent | Seat _ | Active_player | Dealt_damage_this_turn -> true
+      | Owner | Affected_player -> false
     and filter_is_cacheable (f : Object_filter.t) =
       match f with
       | Any
@@ -321,6 +321,54 @@ and quantity ?previous ?target_player ?recipient ctx ~controller (expr : Quantit
       | Half_rounded_up inner | Scale (_, inner) -> quantity_is_cacheable inner
       | Add (a, b) | Max (a, b) -> quantity_is_cacheable a && quantity_is_cacheable b
     in
+    (* Every card in [controller]'s graveyard has [ev.controller = controller] (CR 400.3),
+       so any [Power]/[Toughness]/[Mana_value] quantity inside [filter] is loop-invariant
+       across all N graveyard cards. Constant-folding those quantities once turns nested
+       forms like [Count_graveyard (Mana_value (Le, Count_graveyard (Not Self)))] into
+       cacheable [Mana_value (Le, Const k)] queries, preserving strict O(N) scaling. *)
+    let rec fold_quantities (f : Object_filter.t) : Object_filter.t =
+      match f with
+      | Power (_, Const _) | Toughness (_, Const _) | Mana_value (_, Const _) -> f
+      | Power (cmp, q) -> Power (cmp, Const (quantity ctx ~controller q))
+      | Toughness (cmp, q) -> Toughness (cmp, Const (quantity ctx ~controller q))
+      | Mana_value (cmp, q) -> Mana_value (cmp, Const (quantity ctx ~controller q))
+      | And fs -> And (List.map fs ~f:fold_quantities)
+      | Or fs -> Or (List.map fs ~f:fold_quantities)
+      | Not inner -> Not (fold_quantities inner)
+      | Any
+      | Self
+      | Attached_to_source
+      | Paired_with_source
+      | Named _
+      | In_zone _
+      | Has_type _
+      | Has_subtype _
+      | Has_basic_land_type _
+      | Has_color _
+      | Colorless
+      | Monocolored
+      | Legendary
+      | Basic
+      | Token
+      | Historic
+      | Planeswalker
+      | Permanent
+      | Controlled_by _
+      | Owned_by _
+      | Tapped
+      | Attacking
+      | Attacked_this_turn
+      | Prepared
+      | Damaged_by_source_this_turn
+      | Phased_by_source
+      | Dealt_damage_this_turn
+      | Suspected
+      | Has_counter _
+      | Has_keyword _
+      | Specific _
+      | Resolved_group _ -> f
+    in
+    let filter = fold_quantities filter in
     let count_cached f =
       let key = controller, f in
       match Hashtbl.find ctx.world.count_graveyard_cache key with

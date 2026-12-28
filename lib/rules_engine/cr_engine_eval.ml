@@ -27,152 +27,48 @@ let attacking t id =
   && List.exists t.combat.attacks ~f:(fun attack -> Ids.Card_instance_id.equal id attack.attacker)
 ;;
 
-let rec filter_reads_pt (f : Object_filter.t) : bool =
-  match f with
-  | Power _ | Toughness _ -> true
-  | Any
-  | Self
-  | Attached_to_source
-  | Paired_with_source
-  | Named _
-  | In_zone _
-  | Has_type _
-  | Has_subtype _
-  | Has_basic_land_type _
-  | Has_color _
-  | Colorless
-  | Monocolored
-  | Legendary
-  | Basic
-  | Token
-  | Historic
-  | Planeswalker
-  | Permanent
-  | Controlled_by _
-  | Owned_by _
-  | Tapped
-  | Attacking
-  | Attacked_this_turn
-  | Prepared
-  | Damaged_by_source_this_turn
-  | Phased_by_source
-  | Dealt_damage_this_turn
-  | Suspected
-  | Has_counter _
-  | Has_keyword _
-  | Specific _
-  | Resolved_group _ -> false
-  | Mana_value (_, q) -> quantity_reads_gy_pt q
-  | And fs | Or fs -> List.exists fs ~f:filter_reads_pt
-  | Not inner -> filter_reads_pt inner
-
-and filter_reads_gy_pt (f : Object_filter.t) : bool =
-  match f with
-  | Any
-  | Self
-  | Attached_to_source
-  | Paired_with_source
-  | Named _
-  | In_zone _
-  | Has_type _
-  | Has_subtype _
-  | Has_basic_land_type _
-  | Has_color _
-  | Colorless
-  | Monocolored
-  | Legendary
-  | Basic
-  | Token
-  | Historic
-  | Planeswalker
-  | Permanent
-  | Controlled_by _
-  | Owned_by _
-  | Tapped
-  | Attacking
-  | Attacked_this_turn
-  | Prepared
-  | Damaged_by_source_this_turn
-  | Phased_by_source
-  | Dealt_damage_this_turn
-  | Suspected
-  | Has_counter _
-  | Has_keyword _
-  | Specific _
-  | Resolved_group _ -> false
-  | Power (_, q) | Toughness (_, q) | Mana_value (_, q) -> quantity_reads_gy_pt q
-  | And fs | Or fs -> List.exists fs ~f:filter_reads_gy_pt
-  | Not inner -> filter_reads_gy_pt inner
-
-and quantity_reads_gy_pt (q : Object_filter.quantity) : bool =
-  match q with
-  | Count_graveyard f -> filter_reads_pt f || filter_reads_gy_pt f
-  | Const _
-  | X
-  | Trigger_amount
-  | Commander_casts
-  | Creatures_died_this_turn
-  | Smallest_hand_size
-  | Controller_life
-  | Controller_hand_size
-  | Source_level
-  | Visits_this_turn
-  | Controller_library_size
-  | Controller_graveyard_size
-  | Source_counters _
-  | Opponent_noncombat_damage_this_turn
-  | Devotion _
-  | Source_counter_total
-  | Spells_cast_this_turn
-  | Instants_sorceries_cast_this_turn
-  | Life_gained_this_turn
-  | Life_lost_this_turn _
-  | Cards_drawn_this_turn _
-  | Experience_counters
-  | Rad_counters
-  | Recipient_hand_size
-  | Recipient_life_lost_this_turn
-  | Half_recipient_life_rounded_up
-  | Target_hand_size _
-  | Previous_max_count
-  | Previous_count
-  | Previous_power
-  | Previous_mana_value
-  | Attacking_creature_count -> false
-  | Count_objects f
-  | Count_colors f
-  | Count_basic_land_types f
-  | Count_distinct_names f
-  | Sum_power f
-  | Greatest_power f
-  | Least_toughness f
-  | Total_mana_value f
-  | Previous_matching f -> filter_reads_gy_pt f
-  | Half_rounded_up inner | Scale (_, inner) -> quantity_reads_gy_pt inner
-  | Add (a, b) | Max (a, b) -> quantity_reads_gy_pt a || quantity_reads_gy_pt b
+let continuous_grant_of_static = function
+  | Dsl.Static_def.Continuous_grant g -> Some g
+  | Cost_modifier _
+  | Grant_cast_keyword _
+  | Entry _
+  | Additional_spell_triggers _
+  | Mana_rule _
+  | Opening_hand_battlefield
+  | Max_hand_size _
+  | Look_at_library_top _
+  | Play_from_top _
+  | Attack_tax _
+  | Cant_be_countered _
+  | Channel_reduction _
+  | Untap_on_others_steps _
+  | Combat_requirement _
+  | Replace_tokens _
+  | Activation_cost_modifier _
+  | Sacrifice_when_unattached
+  | Extra_modes_with_commander
+  | Replace _
+  | Skip_opp_extra_turns
+  | Doesnt_untap_in_untap_step
+  | Replace_graveyard_with_exile
+  | Additional_land_drops _
+  | Saga_chapters _
+  | Special _ -> None
 ;;
 
-let filter_world_with ~gy_mode t eval : Eval_filter.world =
-  let bf_lazy =
-    lazy (Map.to_alist eval |> List.map ~f:(fun (id, ev) -> obj_exn t id, ev))
-  in
+let static_condition (ctx : Eval_filter.context) ~value (cond : Dsl.Static_condition.t) =
+  let source f = Option.exists ctx.source ~f in
+  match cond with
+  | Always -> true
+  | Your_turn -> Seat.equal ctx.world.active ctx.controller
+  | Untapped -> source (fun o -> not o.tapped)
+  | Attached -> source (fun o -> Option.is_some o.attached_to)
+  | Paired -> source (fun o -> Option.is_some o.paired_with)
+  | Compare (a, op, b) -> Eval_filter.compare_int (value a) op (value b)
+;;
+
+let rec filter_world_for_bf t ~bf_lazy : Eval_filter.world =
   let n_players = Array.length t.players in
-  let raw_gy_cache = Array.create ~len:n_players None in
-  let non_gy_pt_cache = Array.create ~len:n_players None in
-  let resolved_gy_cache = Array.create ~len:n_players None in
-  let raw_gy_for seat =
-    let idx = Seat.to_int seat in
-    match raw_gy_cache.(idx) with
-    | Some entries -> entries
-    | None ->
-      let entries =
-        List.map (player t seat).graveyard ~f:(fun id ->
-          let obj = obj_exn t id in
-          obj, Cr_layers.outside_battlefield ~extra_defs:t.extra_defs obj)
-      in
-      raw_gy_cache.(idx) <- Some entries;
-      entries
-  in
   let make_world ~graveyard : Eval_filter.world =
     let gy_index_cache = Array.create ~len:n_players None in
     let graveyard_entry seat id =
@@ -224,121 +120,123 @@ let filter_world_with ~gy_mode t eval : Eval_filter.world =
             Set.mem ids victim))
     ; attacking = attacking t
     ; battlefield = bf_lazy
+    ; with_battlefield = (fun new_bf_lazy -> filter_world_for_bf t ~bf_lazy:new_bf_lazy)
     }
   in
-  let raw_world = make_world ~graveyard:raw_gy_for in
-  match gy_mode with
-  | `Raw -> raw_world
-  | (`Non_gy_pt_cdas | `Resolved) as mode ->
-    (* Stratified 3-pass O(N) graveyard CDA evaluation:
-       Pass 1 ([raw_gy_for]): base characteristics for all graveyard cards.
-       Pass 2 ([non_gy_pt_for]): evaluate all CDAs that do NOT inspect graveyard P/T
-       (e.g. Psychosis Crawler's hand-size CDA, Tarmogoyf's card-type CDA, and
-       creature-counting CDAs like [Count_graveyard (Has_type Creature)]) against
-       [raw_world], using [Eval_filter.world.count_graveyard_cache] for O(N) scaling
-       even with [Not Self] and nested counts.
-       Pass 3 ([resolved_gy_for]): evaluate CDAs that inspect graveyard P/T (e.g.
-       counting positive-power creatures in graveyard) once against [non_gy_pt_world],
-       preserving acyclic chains (A -> B -> reader) while preventing cycles and keeping
-       direct [outside_characteristics] and nested evaluations 100% consistent. *)
-    let eval_cda world (obj : Cr_object.t) (ev : Evaluated_characteristics.t) pq tq =
-      let cda_ctx : Eval_filter.context =
-        { world
-        ; controller = obj.owner
-        ; source = Some obj
-        ; affected = None
-        ; x = 0
-        ; trigger_amount = 0
-        }
-      in
-      let p = Eval_filter.quantity cda_ctx ~controller:obj.owner pq in
-      let tg = Eval_filter.quantity cda_ctx ~controller:obj.owner tq in
-      { ev with
-        base_power = Some p
-      ; base_toughness = Some tg
-      ; power = Some p
-      ; toughness = Some tg
-      }
-    in
-    let non_gy_pt_for seat =
-      let idx = Seat.to_int seat in
-      match non_gy_pt_cache.(idx) with
-      | Some entries -> entries
-      | None ->
-        let entries =
-          List.map (raw_gy_for seat) ~f:(fun (obj, ev) ->
-            let def = Dsl.rules_for_face ~extra_defs:t.extra_defs ev.face in
-            let ev =
-              match Dsl.Static_def.self_cda_pt def.statics with
-              | Some (pq, tq)
-                when not (quantity_reads_gy_pt pq || quantity_reads_gy_pt tq) ->
-                eval_cda raw_world obj ev pq tq
-              | Some _ | None -> ev
-            in
-            obj, ev)
-        in
-        non_gy_pt_cache.(idx) <- Some entries;
-        entries
-    in
-    let non_gy_pt_world = make_world ~graveyard:non_gy_pt_for in
-    (match mode with
-     | `Non_gy_pt_cdas -> non_gy_pt_world
-     | `Resolved ->
-       let resolved_gy_for seat =
-         let idx = Seat.to_int seat in
-         match resolved_gy_cache.(idx) with
-         | Some entries -> entries
-         | None ->
-           let entries =
-             List.map (non_gy_pt_for seat) ~f:(fun (obj, ev) ->
-               let def = Dsl.rules_for_face ~extra_defs:t.extra_defs ev.face in
-               let ev =
-                 match Dsl.Static_def.self_cda_pt def.statics with
-                 | Some (pq, tq)
-                   when quantity_reads_gy_pt pq || quantity_reads_gy_pt tq ->
-                   eval_cda non_gy_pt_world obj ev pq tq
-                 | Some _ | None -> ev
-               in
-               obj, ev)
-           in
-           resolved_gy_cache.(idx) <- Some entries;
-           entries
+  (* Bounded iterative fixed-point graveyard CDA resolution against this exact layer's
+     [bf_lazy]: resolves arbitrary acyclic CDA chains (e.g. A -> B -> C -> reader, or
+     graveyard Master of Etherium counting battlefield artifacts), terminates cleanly on
+     cycles, and runs in strictly O(N) per pass via [count_graveyard_cache]. *)
+  let resolved_all_gy =
+    lazy
+      (let raw_arr =
+         Array.init n_players ~f:(fun idx ->
+           List.map t.players.(idx).graveyard ~f:(fun id ->
+             let obj = obj_exn t id in
+             obj, Cr_layers.outside_battlefield ~extra_defs:t.extra_defs obj))
        in
-       make_world ~graveyard:resolved_gy_for)
+       let distinct_cda_names =
+         Array.fold raw_arr ~init:String.Set.empty ~f:(fun acc entries ->
+           List.fold entries ~init:acc ~f:(fun acc (_, (ev : Evaluated_characteristics.t)) ->
+             let def = Dsl.rules_for_face ~extra_defs:t.extra_defs ev.face in
+             match Dsl.Static_def.self_cda_pt def.statics with
+             | Some _ -> Set.add acc ev.name
+             | None -> acc))
+       in
+       let num_distinct = Set.length distinct_cda_names in
+       if num_distinct = 0
+       then raw_arr
+       else (
+         let max_iters = Int.min (num_distinct + 1) 8 in
+         let cur = ref raw_arr in
+         let iter = ref 0 in
+         let changed = ref true in
+         while !changed && !iter < max_iters do
+           changed := false;
+           let prev_arr = !cur in
+           let prev_world = make_world ~graveyard:(fun s -> prev_arr.(Seat.to_int s)) in
+           let next_arr =
+             Array.map prev_arr ~f:(fun entries ->
+               List.map entries ~f:(fun ((obj : Cr_object.t), (ev : Evaluated_characteristics.t)) ->
+                 let def = Dsl.rules_for_face ~extra_defs:t.extra_defs ev.face in
+                 let updated =
+                   List.fold def.statics ~init:ev ~f:(fun acc static_def ->
+                     match continuous_grant_of_static static_def with
+                     | Some { cond; filter = Self; mods } ->
+                       let cda_ctx : Eval_filter.context =
+                         { world = prev_world
+                         ; controller = obj.owner
+                         ; source = Some obj
+                         ; affected = None
+                         ; x = 0
+                         ; trigger_amount = 0
+                         }
+                       in
+                       let value q = Eval_filter.quantity cda_ctx ~controller:obj.owner q in
+                       if not (static_condition cda_ctx ~value cond)
+                       then acc
+                       else
+                         List.fold mods ~init:acc ~f:(fun acc2 -> function
+                           | Set_cda_pt (pq, tq) ->
+                             let p = Some (value pq)
+                             and tg = Some (value tq) in
+                             { acc2 with
+                               base_power = p
+                             ; base_toughness = tg
+                             ; power = p
+                             ; toughness = tg
+                             }
+                           | Add_legendary
+                           | Remove_legendary
+                           | Add_type _
+                           | Add_subtype _
+                           | Set_types_and_subtypes _
+                           | Become_basic_land _
+                           | Add_basic_land_type _
+                           | Set_colors _
+                           | Add_color _
+                           | Remove_all_abilities
+                           | Add_keyword _
+                           | Grant_ability _
+                           | Restrict _
+                           | Cant_block
+                           | Set_base_stat _
+                           | Set_base_pt _
+                           | Modify_pt _
+                           | Switch_pt -> acc2)
+                     | Some _ | None -> acc)
+                 in
+                 if not
+                      (Option.equal Int.equal ev.power updated.power
+                       && Option.equal Int.equal ev.toughness updated.toughness)
+                 then changed := true;
+                 obj, updated))
+           in
+           cur := next_arr;
+           incr iter
+         done;
+         !cur))
+  in
+  make_world ~graveyard:(fun s -> (Lazy.force resolved_all_gy).(Seat.to_int s))
 ;;
 
-let filter_world t eval = filter_world_with ~gy_mode:`Resolved t eval
+let filter_world t eval =
+  let bf_lazy =
+    lazy (Map.to_alist eval |> List.map ~f:(fun (id, ev) -> obj_exn t id, ev))
+  in
+  filter_world_for_bf t ~bf_lazy
+;;
 
-let filter_context_with
-  ~gy_mode
-  ?source
-  ?affected
-  ?(x = 0)
-  ?(trigger_amount = 0)
-  t
-  ~eval
-  ~controller
+let filter_context ?source ?affected ?(x = 0) ?(trigger_amount = 0) t ~eval ~controller
   : Eval_filter.context
   =
-  { world = filter_world_with ~gy_mode t eval
+  { world = filter_world t eval
   ; controller
   ; source
   ; affected
   ; x
   ; trigger_amount
   }
-;;
-
-let filter_context ?source ?affected ?(x = 0) ?(trigger_amount = 0) t ~eval ~controller =
-  filter_context_with
-    ~gy_mode:`Resolved
-    ?source
-    ?affected
-    ~x
-    ~trigger_amount
-    t
-    ~eval
-    ~controller
 ;;
 
 (* CR 608.2h. A filter on a pending ability can still refer to the
@@ -425,17 +323,6 @@ let can_equip t eval (equipment : Cr_object.t) wearer =
   | _ -> false
 ;;
 
-let static_condition (ctx : Eval_filter.context) ~value (cond : Dsl.Static_condition.t) =
-  let source f = Option.exists ctx.source ~f in
-  match cond with
-  | Always -> true
-  | Your_turn -> Seat.equal ctx.world.active ctx.controller
-  | Untapped -> source (fun o -> not o.tapped)
-  | Attached -> source (fun o -> Option.is_some o.attached_to)
-  | Paired -> source (fun o -> Option.is_some o.paired_with)
-  | Compare (a, op, b) -> Eval_filter.compare_int (value a) op (value b)
-;;
-
 (* Static abilities evaluate their expressions against the current layer.
    Resolving effects use the same lowering once, before adding a group of
    floating effects (CR 611.2c). *)
@@ -481,35 +368,6 @@ let static_mod_layer (modification : Dsl.Static_mod.t) : Cr_layers.Layer.t =
   | Set_base_stat _ | Set_base_pt _ -> L7b_set_pt
   | Modify_pt _ -> L7c_modify_pt
   | Switch_pt -> L7d_switch_pt
-;;
-
-let continuous_grant_of_static = function
-  | Dsl.Static_def.Continuous_grant g -> Some g
-  | Cost_modifier _
-  | Grant_cast_keyword _
-  | Entry _
-  | Additional_spell_triggers _
-  | Mana_rule _
-  | Opening_hand_battlefield
-  | Max_hand_size _
-  | Look_at_library_top _
-  | Play_from_top _
-  | Attack_tax _
-  | Cant_be_countered _
-  | Channel_reduction _
-  | Untap_on_others_steps _
-  | Combat_requirement _
-  | Replace_tokens _
-  | Activation_cost_modifier _
-  | Sacrifice_when_unattached
-  | Extra_modes_with_commander
-  | Replace _
-  | Skip_opp_extra_turns
-  | Doesnt_untap_in_untap_step
-  | Replace_graveyard_with_exile
-  | Additional_land_drops _
-  | Saga_chapters _
-  | Special _ -> None
 ;;
 
 let static_layer_mask ~(obj : Cr_object.t) ~(def : Dsl.Card_def.t) : int =
@@ -998,37 +856,33 @@ let set_prepared t (obj : Cr_object.t) prepared =
    Death's Shadow) do not. A proposed spell has already left the hand for
    the purposes of calculating its cost under CR 601.2a,f. *)
 let outside_characteristics ?casting_from t (obj : Cr_object.t) =
-  let ev = Cr_layers.outside_battlefield ~extra_defs:t.extra_defs obj in
-  let controller = ev.controller in
-  let gy_mode =
-    if not (Zone.equal obj.zone Graveyard)
-    then `Resolved
-    else (
-      match Dsl.Static_def.self_cda_pt (active_rules t ev).statics with
-      | Some (pq, tq) when quantity_reads_gy_pt pq || quantity_reads_gy_pt tq ->
-        `Non_gy_pt_cdas
-      | Some _ | None -> `Raw)
-  in
-  List.fold (active_rules t ev).statics ~init:ev ~f:(fun ev -> function
-    | Continuous_grant { cond; filter = Self; mods } ->
-      let ctx =
-        filter_context_with ~gy_mode t ~eval:(evaluate_battlefield t) ~controller ~source:obj
-      in
-      let ctx =
-        Option.value_map casting_from ~default:ctx ~f:(fun from_zone ->
-          Eval_filter.when_casting ctx ~from_zone ~owner:obj.owner)
-      in
-      let value q = Eval_filter.quantity ctx ~controller q in
-      if not (static_condition ctx ~value cond)
-      then ev
-      else
-        List.fold mods ~init:ev ~f:(fun ev -> function
-          | Set_cda_pt (power, toughness) ->
-            let power = Some (value power)
-            and toughness = Some (value toughness) in
-            { ev with power; toughness; base_power = power; base_toughness = toughness }
-          | _ -> ev)
-    | _ -> ev)
+  match casting_from with
+  | None when Zone.equal obj.zone Graveyard ->
+    let world = filter_world t (evaluate_battlefield t) in
+    (match world.graveyard_entry obj.owner obj.id with
+     | Some (_, resolved_ev) -> resolved_ev
+     | None -> Cr_layers.outside_battlefield ~extra_defs:t.extra_defs obj)
+  | _ ->
+    let ev = Cr_layers.outside_battlefield ~extra_defs:t.extra_defs obj in
+    let controller = ev.controller in
+    List.fold (active_rules t ev).statics ~init:ev ~f:(fun ev -> function
+      | Continuous_grant { cond; filter = Self; mods } ->
+        let ctx = filter_context t ~eval:(evaluate_battlefield t) ~controller ~source:obj in
+        let ctx =
+          Option.value_map casting_from ~default:ctx ~f:(fun from_zone ->
+            Eval_filter.when_casting ctx ~from_zone ~owner:obj.owner)
+        in
+        let value q = Eval_filter.quantity ctx ~controller q in
+        if not (static_condition ctx ~value cond)
+        then ev
+        else
+          List.fold mods ~init:ev ~f:(fun ev -> function
+            | Set_cda_pt (power, toughness) ->
+              let power = Some (value power)
+              and toughness = Some (value toughness) in
+              { ev with power; toughness; base_power = power; base_toughness = toughness }
+            | _ -> ev)
+      | _ -> ev)
 ;;
 
 (* The proposed face and casting player determine characteristics for

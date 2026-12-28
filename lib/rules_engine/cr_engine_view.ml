@@ -2327,16 +2327,89 @@ let determinize_for_seat
              update_choose_options prompt_seat ~header ~min:min_s ~max:count opts)
          | Stack_choice (Retrace (cast, _ids)) ->
            det.eval_cache <- None;
-           let new_ids =
+           let is_land_id id =
+             Evaluated_characteristics.is_land (characteristics det (obj_exn det id))
+           in
+           let ensure_hand_land () =
+             let has_land =
+               List.exists p_prompt.hand ~f:(fun id ->
+                 (not (Ids.Card_instance_id.equal id cast.plan.obj_id)) && is_land_id id)
+             in
+             if not has_land
+             then (
+               let non_land_in_hand =
+                 List.find p_prompt.hand ~f:(fun id ->
+                   (not (Ids.Card_instance_id.equal id cast.plan.obj_id))
+                   && not (Card.Visibility.is_visible_to (obj_exn det id).visibility observer))
+               in
+               let land_in_lib =
+                 List.find p_prompt.library ~f:(fun id ->
+                   is_land_id id
+                   && not (Card.Visibility.is_visible_to (obj_exn det id).visibility observer))
+               in
+               match non_land_in_hand, land_in_lib with
+               | Some hid, Some lid ->
+                 let h_obj = obj_exn det hid in
+                 let l_obj = obj_exn det lid in
+                 h_obj.zone <- Library;
+                 h_obj.visibility <- Hidden_from_all;
+                 l_obj.zone <- Hand;
+                 l_obj.visibility <- Only [ prompt_seat ];
+                 p_prompt.hand
+                 <- List.sort
+                      (lid
+                       :: List.filter p_prompt.hand ~f:(fun id ->
+                            not (Ids.Card_instance_id.equal id hid)))
+                      ~compare:Ids.Card_instance_id.compare;
+                 p_prompt.library
+                 <- List.map p_prompt.library ~f:(fun id ->
+                      if Ids.Card_instance_id.equal id lid then hid else id)
+               | Some hid, None ->
+                 let h_obj = obj_exn det hid in
+                 let fallback_land : Card.Oracle_card.t =
+                   { name = "Hidden Land"
+                   ; mana_cost = Card.Mana_cost.zero
+                   ; types = [ Land ]
+                   ; is_legendary = false
+                   ; color_identity = []
+                   ; oracle_text = "{T}: Add {C}."
+                   ; power = None
+                   ; toughness = None
+                   ; keywords = []
+                   ; effect_spec = Basic_or_dual_land []
+                   }
+                 in
+                 Hashtbl.set
+                   det.objects
+                   ~key:hid
+                   ~data:
+                     { h_obj with
+                       printed = Printed_characteristics.of_oracle fallback_land
+                     }
+               | None, _ -> ())
+           in
+           ensure_hand_land ();
+           let new_lands =
              List.filter p_prompt.hand ~f:(fun id ->
-               (not (Ids.Card_instance_id.equal id cast.plan.obj_id))
-               && Evaluated_characteristics.is_land (characteristics det (obj_exn det id)))
+               (not (Ids.Card_instance_id.equal id cast.plan.obj_id)) && is_land_id id)
+           in
+           let new_discardable =
+             List.filter p_prompt.hand ~f:(fun id ->
+               not (Ids.Card_instance_id.equal id cast.plan.obj_id))
            in
            let cast' =
-             { cast with extra = { cast.extra with retrace_lands = Some new_ids } }
+             { cast with
+               retrace_land = None
+             ; discard = None
+             ; extra =
+                 { cast.extra with
+                   retrace_lands = Some new_lands
+                 ; discardable = new_discardable
+                 }
+             }
            in
            let opts =
-             List.map new_ids ~f:(fun id ->
+             List.map new_lands ~f:(fun id ->
                sprintf
                  "Discard %s (#%d)"
                  (Cr_object.physical_name (obj_exn det id))
@@ -2344,16 +2417,101 @@ let determinize_for_seat
            in
            det.pending_continuation
            <- Some
-                (Await_choice { origin; decision = Stack_choice (Retrace (cast', new_ids)) });
-           if not (List.is_empty opts)
-           then update_choose_options prompt_seat ~header ~min:min_c ~max:max_c opts
+                (Await_choice
+                   { origin; decision = Stack_choice (Retrace (cast', new_lands)) });
+           update_choose_options prompt_seat ~header ~min:min_c ~max:max_c opts
          | Stack_choice (Life_or_discard (cast, _ids, pay_opt)) ->
+           det.eval_cache <- None;
+           let is_land_id id =
+             Evaluated_characteristics.is_land (characteristics det (obj_exn det id))
+           in
+           let new_retrace_land =
+             match cast.retrace_land with
+             | None -> None
+             | Some _ ->
+               let has_land =
+                 List.exists p_prompt.hand ~f:(fun id ->
+                   (not (Ids.Card_instance_id.equal id cast.plan.obj_id)) && is_land_id id)
+               in
+               if not has_land
+               then (
+                 let non_land_in_hand =
+                   List.find p_prompt.hand ~f:(fun id ->
+                     (not (Ids.Card_instance_id.equal id cast.plan.obj_id))
+                     && not
+                          (Card.Visibility.is_visible_to
+                             (obj_exn det id).visibility
+                             observer))
+                 in
+                 let land_in_lib =
+                   List.find p_prompt.library ~f:(fun id ->
+                     is_land_id id
+                     && not
+                          (Card.Visibility.is_visible_to
+                             (obj_exn det id).visibility
+                             observer))
+                 in
+                 match non_land_in_hand, land_in_lib with
+                 | Some hid, Some lid ->
+                   let h_obj = obj_exn det hid in
+                   let l_obj = obj_exn det lid in
+                   h_obj.zone <- Library;
+                   h_obj.visibility <- Hidden_from_all;
+                   l_obj.zone <- Hand;
+                   l_obj.visibility <- Only [ prompt_seat ];
+                   p_prompt.hand
+                   <- List.sort
+                        (lid
+                         :: List.filter p_prompt.hand ~f:(fun id ->
+                              not (Ids.Card_instance_id.equal id hid)))
+                        ~compare:Ids.Card_instance_id.compare;
+                   p_prompt.library
+                   <- List.map p_prompt.library ~f:(fun id ->
+                        if Ids.Card_instance_id.equal id lid then hid else id)
+                 | Some hid, None ->
+                   let h_obj = obj_exn det hid in
+                   let fallback_land : Card.Oracle_card.t =
+                     { name = "Hidden Land"
+                     ; mana_cost = Card.Mana_cost.zero
+                     ; types = [ Land ]
+                     ; is_legendary = false
+                     ; color_identity = []
+                     ; oracle_text = "{T}: Add {C}."
+                     ; power = None
+                     ; toughness = None
+                     ; keywords = []
+                     ; effect_spec = Basic_or_dual_land []
+                     }
+                   in
+                   Hashtbl.set
+                     det.objects
+                     ~key:hid
+                     ~data:
+                       { h_obj with
+                         printed = Printed_characteristics.of_oracle fallback_land
+                       }
+                 | None, _ -> ());
+               List.find p_prompt.hand ~f:(fun id ->
+                 (not (Ids.Card_instance_id.equal id cast.plan.obj_id)) && is_land_id id)
+           in
+           let new_lands =
+             Option.map cast.extra.retrace_lands ~f:(fun _ ->
+               List.filter p_prompt.hand ~f:(fun id ->
+                 (not (Ids.Card_instance_id.equal id cast.plan.obj_id)) && is_land_id id))
+           in
            let new_ids =
              List.filter p_prompt.hand ~f:(fun id ->
                (not (Ids.Card_instance_id.equal id cast.plan.obj_id))
-               && not (Option.exists cast.retrace_land ~f:(Ids.Card_instance_id.equal id)))
+               && not (Option.exists new_retrace_land ~f:(Ids.Card_instance_id.equal id)))
            in
-           let cast' = { cast with extra = { cast.extra with discardable = new_ids } } in
+           let cast' =
+             { cast with
+               retrace_land = new_retrace_land
+             ; discard = None
+             ; extra =
+                 { cast.extra with retrace_lands = new_lands; discardable = new_ids }
+             }
+           in
            let discard_opts =
              List.map new_ids ~f:(fun id ->
                sprintf
@@ -2372,8 +2530,39 @@ let determinize_for_seat
                    { origin
                    ; decision = Stack_choice (Life_or_discard (cast', new_ids, pay_opt))
                    });
-           if not (List.is_empty opts)
-           then update_choose_options prompt_seat ~header ~min:min_c ~max:max_c opts
+           update_choose_options prompt_seat ~header ~min:min_c ~max:max_c opts
+         | Stack_choice
+             ((Improvise (cast, _) | Delve (cast, _) | Pay_casualty (cast, _, _)) as sc) ->
+           let is_land_id id =
+             Evaluated_characteristics.is_land (characteristics det (obj_exn det id))
+           in
+           let new_lands =
+             Option.map cast.extra.retrace_lands ~f:(fun _ ->
+               List.filter p_prompt.hand ~f:(fun id ->
+                 (not (Ids.Card_instance_id.equal id cast.plan.obj_id)) && is_land_id id))
+           in
+           let new_discardable =
+             List.filter p_prompt.hand ~f:(fun id ->
+               not (Ids.Card_instance_id.equal id cast.plan.obj_id))
+           in
+           let cast' =
+             { cast with
+               extra =
+                 { cast.extra with
+                   retrace_lands = new_lands
+                 ; discardable = new_discardable
+                 }
+             }
+           in
+           let sc' =
+             match sc with
+             | Improvise (_, ids) -> Stack_frame.Improvise (cast', ids)
+             | Delve (_, ids) -> Delve (cast', ids)
+             | Pay_casualty (_, counts, ids) -> Pay_casualty (cast', counts, ids)
+             | other -> other
+           in
+           det.pending_continuation
+           <- Some (Await_choice { origin; decision = Stack_choice sc' })
          | _ -> ())
       | Some (Choose_activation_payment { plan; candidates = _ }) ->
         let header =

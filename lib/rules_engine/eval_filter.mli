@@ -32,6 +32,7 @@ type world =
   ; damaged_by : Timestamp.t -> Timestamp.t -> bool
   ; attacking : Ids.Card_instance_id.t -> bool
   ; battlefield : (Cr_object.t * Evaluated_characteristics.t) list Lazy.t
+  ; with_battlefield : (Cr_object.t * Evaluated_characteristics.t) list Lazy.t -> world
   }
 
 (* CR 608.2h. Saved by one instruction for the following instruction,

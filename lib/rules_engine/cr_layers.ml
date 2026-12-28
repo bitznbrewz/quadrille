@@ -490,12 +490,10 @@ let evaluate_battlefield
         Map.set acc ~key:o.id ~data:o)
     in
     let world eval_map =
-      { ctx.world with
-        battlefield =
-          lazy
-            (Map.to_alist eval_map
-             |> List.map ~f:(fun (id, ev) -> Map.find_exn obj_map id, ev))
-      }
+      ctx.world.with_battlefield
+        (lazy
+          (Map.to_alist eval_map
+           |> List.map ~f:(fun (id, ev) -> Map.find_exn obj_map id, ev)))
     in
     let rebuild_static_sources_after_copy eval_map =
       for li = 1 to num_layers - 1 do

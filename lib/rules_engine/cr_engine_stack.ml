@@ -377,12 +377,15 @@ let commit_cast t (cast : S.cast) orders =
    | _ ->
      obj.mana_spent_colors <- payment.colors_spent;
      obj.mana_spent_total <- payment.total_mana_spent);
-  move_cards
-    t
-    ~is_cost:true
-    (List.map
-       (List.filter_opt [ retrace_land; discard ])
-       ~f:(fun id -> obj_exn t id, Zone.Graveyard));
+  let hand_discards =
+    List.filter_map [ retrace_land; discard ] ~f:(fun id_opt ->
+      Option.bind id_opt ~f:(fun id ->
+        match find_obj t id with
+        | Some obj when Zone.equal obj.zone Hand && Seat.equal obj.owner seat ->
+          Some (obj, Zone.Graveyard)
+        | Some _ | None -> None))
+  in
+  move_cards t ~is_cost:true hand_discards;
   if x_life > 0 then lose_life t seat x_life ~reason:additional ~is_payment:true ();
   if additional_life > 0
   then lose_life t seat additional_life ~reason:additional ~is_payment:true ();

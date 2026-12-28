@@ -119,7 +119,7 @@ let public_permanent t id =
    [t.record_legacy_summaries] is enabled during historical digest verification, also
    record the historical string in [t.pending_legacy_summary_rewrites] without ever
    emitting unredacted names into [t.events_rev] or [Rules_log]. *)
-let public_object_label ?(in_nelly = false) t (obj : Cr_object.t) =
+let public_object_label ?(ba0d59a_used_public_permanent = false) t (obj : Cr_object.t) =
   let live =
     if obj.face_down then public_permanent t obj.id else Cr_object.physical_name obj
   in
@@ -129,7 +129,7 @@ let public_object_label ?(in_nelly = false) t (obj : Cr_object.t) =
      if obj.face_down
      then record_legacy_summary_rewrite t ~live ~legacy:(Cr_object.physical_name obj)
    | Some `Ba0d59a ->
-     if in_nelly
+     if ba0d59a_used_public_permanent
      then (
        if not obj.face_down
        then record_legacy_summary_rewrite t ~live ~legacy:(public_permanent t obj.id))
@@ -142,9 +142,12 @@ let public_object_name t (obj : Cr_object.t) =
   let live = if obj.face_down then public_permanent t obj.id else Cr_object.name obj in
   (match t.record_legacy_summaries with
    | None -> ()
-   | Some (`Pre_redacted | `Ba0d59a) ->
+   | Some `Pre_redacted ->
      if obj.face_down
-     then record_legacy_summary_rewrite t ~live ~legacy:(Cr_object.name obj));
+     then record_legacy_summary_rewrite t ~live ~legacy:(Cr_object.name obj)
+   | Some `Ba0d59a ->
+     if not obj.face_down
+     then record_legacy_summary_rewrite t ~live ~legacy:(public_permanent t obj.id));
   live
 ;;
 
@@ -1295,8 +1298,8 @@ let rec resolve t (ctx : F.context) (eff : Dsl.Effect.t) : string =
             if (not obj.is_token) && Zone.equal obj.zone Exile && still_playing t obj.owner
             then (
               enter_battlefield_object t obj ~controller:obj.owner ();
-              sprintf "Flickered %s" (public_object_label t obj))
-            else sprintf "Exiled %s" (public_object_label t obj)
+              sprintf "Flickered %s" (public_object_label ~ba0d59a_used_public_permanent:true t obj))
+            else sprintf "Exiled %s" (public_object_label ~ba0d59a_used_public_permanent:true t obj)
           | None -> "Target left battlefield"))
     | Move_matching { from_zone; filter; destination } ->
       let victims =
@@ -1691,7 +1694,7 @@ let rec resolve t (ctx : F.context) (eff : Dsl.Effect.t) : string =
       record (n * List.length objects);
       (match who, objects with
        | Matching Self, _ -> sprintf "Added %d counter(s) to %s" n source_name
-       | Target _, [ obj ] -> sprintf "Added %d counter(s) to %s" n (public_object_label t obj)
+       | Target _, [ obj ] -> sprintf "Added %d counter(s) to %s" n (public_object_label ~ba0d59a_used_public_permanent:true t obj)
        | _ -> source_name)
     | Counters (On_player (who, kind), count) ->
       let changed =
@@ -2348,7 +2351,7 @@ let rec resolve t (ctx : F.context) (eff : Dsl.Effect.t) : string =
                  && (not suspected.phased_out)
                  && Option.exists (Map.find eval id) ~f:Evaluated_characteristics.is_creature
               then suspected.goaded_by <- Set.add suspected.goaded_by controller);
-            sprintf "Suspected and goaded %s" (public_object_label ~in_nelly:true t o)
+            sprintf "Suspected and goaded %s" (public_object_label ~ba0d59a_used_public_permanent:true t o)
           | None -> "Target gone")
        | _ -> "No target")
     | Torrential_gearhulk_etb -> failwith "Gearhulk casts through the stack"
@@ -2425,7 +2428,7 @@ and effect_step t (ctx : F.context) (step : F.step) =
         t
         (sprintf
            "Returned %s to %s"
-           (public_object_label t obj)
+           (public_object_label ~ba0d59a_used_public_permanent:true t obj)
            (Zone.to_string obj.zone))
     | Record_draws (seats, before) ->
       let total =
