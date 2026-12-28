@@ -577,9 +577,10 @@ let apply_recorded_step
     Error (sprintf "Step %d raised exception during replay: %s" idx (Exn.to_string exn))
 ;;
 
-let verify_with_encoding
+let verify_with_encoding_once
       ?(check_invariants = true)
       ?legacy_pre_track_b_until_step
+      ?(legacy_at_exact_cutoff = true)
       (encoding : Face_down_id_encoding.t)
       (journal : t)
   : (Verify_report.t, string) Result.t
@@ -662,7 +663,8 @@ let verify_with_encoding
      | Error _ as err -> err
      | Ok () ->
        let legacy_finalize =
-         Option.exists legacy_cutoff ~f:(fun cutoff -> total_steps <= cutoff)
+         Option.exists legacy_cutoff ~f:(fun cutoff ->
+           if legacy_at_exact_cutoff then total_steps <= cutoff else total_steps < cutoff)
        in
        Cr_engine.Inspect.set_legacy_pre_track_b_rules engine legacy_finalize;
        let final_step_res =
@@ -790,6 +792,47 @@ let verify_with_encoding
               | exn ->
                 Error
                   (sprintf "Final Cr_engine invariant failed: %s" (Exn.to_string exn))))))
+;;
+
+let verify_with_encoding
+      ?(check_invariants = true)
+      ?legacy_pre_track_b_until_step
+      (encoding : Face_down_id_encoding.t)
+      (journal : t)
+  : (Verify_report.t, string) Result.t
+  =
+  let total_steps = List.length journal.steps in
+  let effective_cutoff =
+    match legacy_pre_track_b_until_step with
+    | Some _ as explicit -> explicit
+    | None -> journal.legacy_pre_track_b_until_step
+  in
+  match
+    verify_with_encoding_once
+      ~check_invariants
+      ?legacy_pre_track_b_until_step
+      ~legacy_at_exact_cutoff:true
+      encoding
+      journal
+  with
+  | Ok _ as ok -> ok
+  | Error first_err ->
+    (* When a migrated session advances under current rules at the exact cutoff step
+       ([total_steps = cutoff]) before the next human action is recorded, finalization
+       happened under current rules rather than legacy rules (Review #15 P1 #1). *)
+    if Option.exists effective_cutoff ~f:(fun cutoff -> Int.equal total_steps cutoff)
+    then (
+      match
+        verify_with_encoding_once
+          ~check_invariants
+          ?legacy_pre_track_b_until_step
+          ~legacy_at_exact_cutoff:false
+          encoding
+          journal
+      with
+      | Ok _ as ok -> ok
+      | Error _ -> Error first_err)
+    else Error first_err
 ;;
 
 let verify ?(check_invariants = true) (journal : t) : (Verify_report.t, string) Result.t =

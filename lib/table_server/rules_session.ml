@@ -2489,6 +2489,7 @@ let replay_recorded_steps_into_session
       ~round_mulligans
       ~public_face_down_ids
       ~(legacy_pre_track_b_until_step : int option)
+      ~legacy_at_exact_cutoff
       ~(snapshot_step_count : int option)
       ~(snapshot_step_digest : string option)
       ~(snapshot_engine_event_count : int option)
@@ -2664,7 +2665,8 @@ let replay_recorded_steps_into_session
   | Error _ as err -> err
   | Ok () ->
     let legacy_finalize =
-      Option.exists legacy_pre_track_b_until_step ~f:(fun cutoff -> total_steps <= cutoff)
+      Option.exists legacy_pre_track_b_until_step ~f:(fun cutoff ->
+        if legacy_at_exact_cutoff then total_steps <= cutoff else total_steps < cutoff)
     in
     Cr_engine.Inspect.set_legacy_pre_track_b_rules t.engine legacy_finalize;
     let finalize_res =
@@ -2858,8 +2860,10 @@ let restore
       ; bot
       })
   in
-  let restore_with_encoding
+  let total_steps = List.length persisted.steps in
+  let restore_with_encoding_once
         ?(legacy_pre_track_b_until_step = persisted.legacy_pre_track_b_until_step)
+        ?(legacy_at_exact_cutoff = true)
         (encoding : Quadrille_pod.Replay_journal.Face_down_id_encoding.t)
     =
     match%bind
@@ -2917,6 +2921,7 @@ let restore
            ~round_mulligans:persisted.round_mulligans
            ~public_face_down_ids
            ~legacy_pre_track_b_until_step
+           ~legacy_at_exact_cutoff
            ~snapshot_step_count:persisted.snapshot_step_count
            ~snapshot_step_digest:persisted.snapshot_step_digest
            ~snapshot_engine_event_count:persisted.snapshot_engine_event_count
@@ -2964,7 +2969,31 @@ let restore
          session.on_persist_event <- on_persist_event;
          Ok session)
   in
-  let total_steps = List.length persisted.steps in
+  let restore_with_encoding
+        ?(legacy_pre_track_b_until_step = persisted.legacy_pre_track_b_until_step)
+        encoding
+    =
+    match%bind
+      restore_with_encoding_once
+        ~legacy_pre_track_b_until_step
+        ~legacy_at_exact_cutoff:true
+        encoding
+    with
+    | Ok _ as ok -> return ok
+    | Error first_err ->
+      if Option.exists legacy_pre_track_b_until_step ~f:(fun cutoff ->
+           Int.equal total_steps cutoff)
+      then (
+        match%map
+          restore_with_encoding_once
+            ~legacy_pre_track_b_until_step
+            ~legacy_at_exact_cutoff:false
+            encoding
+        with
+        | Ok _ as ok -> ok
+        | Error _ -> Error first_err)
+      else return (Error first_err)
+  in
   match persisted.legacy_pre_track_b_until_step with
   | Some cutoff when cutoff < 0 || cutoff > total_steps ->
     return

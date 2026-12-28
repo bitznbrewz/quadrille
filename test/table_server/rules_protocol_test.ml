@@ -2524,3 +2524,292 @@ let%test_unit "Review #12 P1 #1: restored pre-Track-B Kambal VTT save persists r
     Rules_session.close session2;
     Rules_session.close session1)
 ;;
+
+let%test_unit "Review #15 P1 #1: migrated legacy session advanced at exact cutoff step \
+               (Sink into Stupor + Opt auto-pass) verifies and restores cleanly before \
+               next human action"
+  =
+  Async.Thread_safe.block_on_async_exn (fun () ->
+    let open Async in
+    let island =
+      { Quadrille_protocol.Card.Oracle_card.name = "Island"
+      ; mana_cost = Quadrille_protocol.Card.Mana_cost.zero
+      ; types = [ Land ]
+      ; is_legendary = false
+      ; color_identity = [ U ]
+      ; oracle_text = "{T}: Add {U}."
+      ; power = None
+      ; toughness = None
+      ; keywords = []
+      ; effect_spec = Basic_or_dual_land [ U ]
+      }
+    in
+    let opt_card =
+      { Quadrille_protocol.Card.Oracle_card.name = "Opt"
+      ; mana_cost = Quadrille_protocol.Card.Mana_cost.make [ U ]
+      ; types = [ Instant ]
+      ; is_legendary = false
+      ; color_identity = [ U ]
+      ; oracle_text = "Scry 1. Draw a card."
+      ; power = None
+      ; toughness = None
+      ; keywords = []
+      ; effect_spec = External
+      }
+    in
+    let sink_card =
+      { Quadrille_protocol.Card.Oracle_card.name = "Sink into Stupor"
+      ; mana_cost = Quadrille_protocol.Card.Mana_cost.make ~generic:1 [ U; U ]
+      ; types = [ Instant ]
+      ; is_legendary = false
+      ; color_identity = [ U ]
+      ; oracle_text =
+          "Return target spell or nonland permanent an opponent controls to its owner's \
+           hand."
+      ; power = None
+      ; toughness = None
+      ; keywords = []
+      ; effect_spec = External
+      }
+    in
+    let zedruu_cmd =
+      { Quadrille_protocol.Card.Oracle_card.name = "Zedruu the Greathearted"
+      ; mana_cost = Quadrille_protocol.Card.Mana_cost.make ~generic:1 [ U; R; W ]
+      ; types = [ Creature ]
+      ; is_legendary = true
+      ; color_identity = [ U; R; W ]
+      ; oracle_text = ""
+      ; power = Some 2
+      ; toughness = Some 4
+      ; keywords = []
+      ; effect_spec = Vanilla_creature
+      }
+    in
+    let d0 : Quadrille_rules.Deck.t =
+      { name = "SinkOpt"
+      ; commander = zedruu_cmd
+      ; partner = None
+      ; mainboard =
+          List.init 60 ~f:(fun _ -> island)
+          @ List.init 20 ~f:(fun _ -> opt_card)
+          @ List.init 19 ~f:(fun _ -> sink_card)
+      ; attractions = []
+      ; wishboard = []
+      ; primer = ""
+      }
+    in
+    let d1 : Quadrille_rules.Deck.t =
+      { name = "Islands"
+      ; commander = zedruu_cmd
+      ; partner = None
+      ; mainboard = List.init 99 ~f:(fun _ -> island)
+      ; attractions = []
+      ; wishboard = []
+      ; primer = ""
+      }
+    in
+    let decks = [ Quadrille_protocol.Seat.Seat_0, d0; Seat_1, d1 ] in
+    let game_id =
+      Quadrille_protocol.Ids.Game_id.of_int
+        (Int.abs (String.hash "vtt-legacy-cutoff-r15") lxor 1701)
+    in
+    let leg_eng =
+      Quadrille_rules.Cr_engine.create
+        ~game_id
+        ~seed:1701
+        ~max_turns:12
+        ~enable_talk:true
+        ~opening_mulligans:true
+        ~decks
+        ()
+      |> Result.ok_or_failwith
+    in
+    Quadrille_rules.Cr_engine.Inspect.set_legacy_pre_track_b_rules leg_eng true;
+    let leg_rec =
+      Quadrille_pod.Replay_journal.Recorder.create
+        ~game_id
+        ~seed:1701
+        ~max_turns:12
+        ~enable_talk:true
+        ~opening_mulligans:true
+        ~decks
+        ()
+    in
+    let reached_sink_only_prompt = ref false in
+    let rec drive steps =
+      if steps >= 600 || !reached_sink_only_prompt
+      then ()
+      else (
+        match Quadrille_rules.Cr_engine.advance leg_eng with
+        | Finished _ -> ()
+        | Needs_talk { trigger; seats_to_ask } ->
+          Quadrille_pod.Replay_journal.Recorder.record_advance_talk leg_rec ~trigger;
+          List.iter seats_to_ask ~f:(fun seat ->
+            Quadrille_rules.Cr_engine.record_speech
+              leg_eng
+              seat
+              trigger
+              Quadrille_protocol.Table_talk.Submission.Silent;
+            Quadrille_pod.Replay_journal.Recorder.record_talk
+              leg_rec
+              ~seat
+              ~trigger
+              ~submission:Quadrille_protocol.Table_talk.Submission.Silent
+              ());
+          drive (steps + 1)
+        | Needs_decision { seat; prompt; _ } ->
+          let is_sink_only =
+            match prompt with
+            | Priority choices when Quadrille_protocol.Seat.equal seat Seat_0 ->
+              let non_pass =
+                List.filter choices ~f:(function
+                  | Quadrille_protocol.Action.Legal_choice.Pass -> false
+                  | _ -> true)
+              in
+              (not (List.is_empty non_pass))
+              && List.for_all non_pass ~f:(function
+                | Cast_spell { card_name; _ } ->
+                  String.is_substring card_name ~substring:"Sink into Stupor"
+                | _ -> false)
+            | _ -> false
+          in
+          if is_sink_only
+          then reached_sink_only_prompt := true
+          else (
+            let action =
+              match prompt with
+              | Priority choices ->
+                let find_idx pred =
+                  List.find_mapi choices ~f:(fun i c -> Option.some_if (pred c) i)
+                in
+                (match
+                   find_idx (function
+                     | Play_land _ -> true
+                     | _ -> false)
+                 with
+                 | Some i ->
+                   Quadrille_protocol.Action.Choose_legal_index
+                     { index = i; mana_constraint = None }
+                 | None ->
+                   let lands =
+                     List.count (Quadrille_rules.Cr_engine.Inspect.battlefield leg_eng) ~f:(fun o ->
+                       Quadrille_protocol.Seat.equal o.controller Seat_0)
+                   in
+                   let has_sink =
+                     List.exists (Quadrille_rules.Cr_engine.Inspect.hand leg_eng Seat_0) ~f:(fun o ->
+                       String.equal
+                         (Quadrille_rules.Cr_types.Cr_object.physical_name o)
+                         "Sink into Stupor")
+                   in
+                   if Quadrille_protocol.Seat.equal seat Seat_0 && lands >= 4 && has_sink
+                   then (
+                     match
+                       find_idx (function
+                         | Cast_spell { card_name; _ } ->
+                           String.is_substring card_name ~substring:"Opt"
+                         | _ -> false)
+                     with
+                     | Some i -> Choose_legal_index { index = i; mana_constraint = None }
+                     | None -> Pass { standing_yield = None })
+                   else Pass { standing_yield = None })
+              | _ -> Quadrille_rules.Cr_engine.fallback_action leg_eng prompt
+            in
+            let ok = Result.is_ok (Quadrille_rules.Cr_engine.apply_action leg_eng seat action) in
+            Quadrille_pod.Replay_journal.Recorder.record_action
+              leg_rec
+              ~seat
+              ~action
+              ~expected_ok:ok;
+            assert ok;
+            drive (steps + 1)))
+    in
+    drive 0;
+    assert !reached_sink_only_prompt;
+    let legacy_steps = Quadrille_pod.Replay_journal.Recorder.steps leg_rec in
+    let legacy_trace =
+      Quadrille_pod.Replay_journal.engine_event_trace
+        (Quadrille_rules.Cr_engine.events leg_eng)
+    in
+    let mk_seat_wire seat name (deck : Quadrille_rules.Deck.t) =
+      { Rules_session.Persisted_state.Seat_wire.seat
+      ; name
+      ; deck =
+          { deck
+          ; card_art = []
+          ; commander_name = deck.commander.name
+          ; deck_name = deck.name
+          }
+      ; bot = None
+      }
+    in
+    let persisted_legacy : Rules_session.Persisted_state.t =
+      { seed = 1701
+      ; max_turns = 12
+      ; initial_version = 1
+      ; current_version = None
+      ; initial_log_id = 1
+      ; seats = [ mk_seat_wire 0 "Seat_0" d0; mk_seat_wire 1 "Seat_1" d1 ]
+      ; extra_defs = []
+      ; steps = legacy_steps
+      ; chat_messages = []
+      ; expected_outcome = None
+      ; round_mulligans = true
+      ; face_down_id_encoding = None
+      ; legacy_pre_track_b_until_step = None
+      ; snapshot_step_count = Some (List.length legacy_steps)
+      ; snapshot_step_digest =
+          Some (Quadrille_pod.Replay_journal.compute_step_digest legacy_steps)
+      ; snapshot_engine_event_count = Some (List.length legacy_trace)
+      ; snapshot_event_digest =
+          Some
+            (Quadrille_pod.Replay_journal.snapshot_digest
+               ~legacy_counters:false
+               legacy_trace)
+      }
+    in
+    let on_update ~new_logs:_ = ()
+    and on_bots_changed () = () in
+    let%bind session1 =
+      Rules_session.restore
+        ~room_code:"vtt-legacy-cutoff-r15"
+        ~bot_think_delay:Time_ns.Span.zero
+        ~persisted:persisted_legacy
+        ~on_update
+        ~on_bots_changed
+        ()
+      >>| Result.ok_or_failwith
+    in
+    (* Immediately after restore (before live advance): journal verifies at legacy count. *)
+    let j_before = Rules_session.export_replay_journal session1 in
+    assert (
+      Result.is_ok (Rules_session.verify_replay_journal ~check_invariants:true j_before));
+    (* Advance live under current rules WITHOUT submitting any new action: Sink into
+       Stupor self-target is gone, so Seat_0 auto-passes into Opt's Scry prompt! *)
+    let%bind () = Rules_session.advance_until_human_or_done session1 in
+    let st_after =
+      Rules_session.project_rules_state
+        ~viewer:(Viewer.Seat 0)
+        ~seats_readiness:[]
+        session1
+    in
+    (match st_after.pending_prompt with
+     | Some (Choose_options _) -> ()
+     | _ -> failwith "Expected Opt Scry prompt after live cutoff advance");
+    let j_after = Rules_session.export_replay_journal session1 in
+    assert (j_after.engine_event_count > j_before.engine_event_count);
+    assert (
+      Result.is_ok (Rules_session.verify_replay_journal ~check_invariants:true j_after));
+    let exp_after = Rules_session.export_persisted_state session1 in
+    let%map session2 =
+      Rules_session.restore
+        ~room_code:"vtt-legacy-cutoff-r15"
+        ~bot_think_delay:Time_ns.Span.zero
+        ~persisted:exp_after
+        ~on_update
+        ~on_bots_changed
+        ()
+      >>| Result.ok_or_failwith
+    in
+    Rules_session.close session2;
+    Rules_session.close session1)
+;;

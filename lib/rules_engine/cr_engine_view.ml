@@ -1199,12 +1199,20 @@ let determinize_for_seat
          in
          obs_lib_cards, None, None, None, None
        | Zone_choice (Commander (round, _, _, _)) ->
+         let deferred_step_ids =
+           List.concat_map det.pending_steps ~f:(function
+             | Effect_step (ctx, Bottom (left, _)) when Seat.equal ctx.controller observer
+               -> left
+             | Effect_step (ctx, Iteration rest) when Seat.equal ctx.controller observer ->
+               rest
+             | _ -> [])
+         in
          let obs_lib_cards =
-           List.filter_map round.moves.cards ~f:(fun (id, _) ->
+           (List.map round.moves.cards ~f:fst @ deferred_step_ids)
+           |> List.filter ~f:(fun id ->
              match find_obj det id with
-             | Some o when Seat.equal o.owner observer && Zone.equal o.zone Library ->
-               Some id
-             | _ -> None)
+             | Some o -> Seat.equal o.owner observer && Zone.equal o.zone Library
+             | None -> false)
            |> List.dedup_and_sort ~compare:Ids.Card_instance_id.compare
          in
          obs_lib_cards, None, None, None, None
@@ -1327,8 +1335,9 @@ let determinize_for_seat
      - Preserves publicly revealed [Move] batches such as Gifts Ungiven (Review #13 P1 #5).
      - Preserves already-announced [round.orders] and the observer's own currently
        displayed graveyard prompt (Review #13 P1 #3, P2 #1).
-     - Preserves commander [Command] destinations so non-commanders can never be sent to
-       the command zone (Review #13 P1 #4).
+     - Preserves observer's own and revealed/battlefield [Command] destinations while
+       normalizing unannounced opponent [Command] destinations in unrevealed [Move]
+       batches back to their underlying [Hand]/[Library] destination (Review #14 P1 #4).
      - Includes undisclosed observer-owned library cards in multiplayer Mill (where the
        observer's own library was reshuffled before their prompt appears, Review #13 P1 #3)
        and opponent library/hand cards whose destination is private (Professor Onyx +1
@@ -2193,19 +2202,43 @@ let determinize_for_seat
           | hd :: tl, _ when is_temporarily_revealed hd -> [ hd ], tl
           | xs, _ -> [], xs
         in
-        let is_known id =
+        let has_obs_pinned_hand_or_search =
+          (match observer_pinned_opp_hand_oracles with
+           | Some (ps, _) when Seat.equal ps s -> true
+           | _ -> false)
+          ||
+          match observer_pinned_opp_search with
+          | Some (ps, _, _, _) when Seat.equal ps s -> true
+          | _ -> false
+        in
+        let is_location_known id =
           let o = obj_exn det id in
-          o.is_commander
+          (has_obs_pinned_hand_or_search && o.is_commander)
           || Card.Visibility.is_visible_to o.visibility observer
           || Set.mem entering_card_ids id
           || Set.mem announced_gy_order_ids id
         in
-        let revealed_hand_ids, hidden_hand_ids = List.partition_tf p.hand ~f:is_known in
-        let revealed_rest_lib_ids, hidden_lib_ids =
-          List.partition_tf rest_lib_ids ~f:is_known
+        let revealed_hand_ids, unrevealed_hand_ids =
+          List.partition_tf p.hand ~f:is_location_known
+        in
+        let revealed_rest_lib_ids, unrevealed_lib_ids =
+          List.partition_tf rest_lib_ids ~f:is_location_known
+        in
+        let hidden_cmd_hand, hidden_hand_ids =
+          List.partition_tf unrevealed_hand_ids ~f:(fun id -> (obj_exn det id).is_commander)
+        in
+        let hidden_cmd_lib, hidden_lib_ids =
+          List.partition_tf unrevealed_lib_ids ~f:(fun id -> (obj_exn det id).is_commander)
+        in
+        let hidden_cmd_ids =
+          List.sort
+            (hidden_cmd_hand @ hidden_cmd_lib)
+            ~compare:Ids.Card_instance_id.compare
         in
         let hidden_hand_count = List.length hidden_hand_ids in
         let hidden_lib_count = List.length hidden_lib_ids in
+        let total_hidden_hand_count = List.length unrevealed_hand_ids in
+        let total_hidden_lib_count = List.length unrevealed_lib_ids in
         (* Include unrevealed face-down objects owned by [s] (on battlefield, stack, or
            face-down exile such as Foretell) in the canonical ID pool so swapping opening
            deck slots yields identical IDs across all zones (#09 / P1 #2, P2 #6). *)
@@ -2290,122 +2323,192 @@ let determinize_for_seat
               ~new_timestamp:(Ids.Card_instance_id.to_int hid);
             Hashtbl.set det.objects ~key:hid ~data:base);
           remap_det_ids remap);
-        let hidden_with_ts =
-          List.map all_hidden_ids ~f:(fun id -> id, Ids.Card_instance_id.to_int id)
-        in
-        let canon_hand_with_ts, canon_lib_with_ts =
-          split_list hidden_with_ts hidden_hand_count
-        in
-        let sampled_hand, sampled_lib =
-          sample_opponent_cards
-            ~seat:s
-            ~unknown_hand_count:hidden_hand_count
-            ~unknown_library_count:hidden_lib_count
-            ~rng:(Splittable_random.split det_rng)
-        in
-        let assign_samples ~zone ~visibility id_ts_list samples =
-          let rem = ref samples in
-          List.iter id_ts_list ~f:(fun (id, ts) ->
+        if not (List.is_empty hidden_cmd_ids)
+        then (
+          (* Tucked/hidden opponent commanders retain their true identity & [is_commander]
+             flag, while being shuffled across the combined hidden [Hand ∪ Library] pool
+             so their real hidden zone never leaks to [observer] (Review #15 pre-existing
+             P1). *)
+          let n_cmd = List.length hidden_cmd_ids in
+          let req_lib = Int.max 0 (total_hidden_lib_count - n_cmd) in
+          let rem_cmd = Int.max 0 (n_cmd - total_hidden_lib_count) in
+          let req_hand = Int.max 0 (total_hidden_hand_count - rem_cmd) in
+          let sampled_hand, sampled_lib =
+            sample_opponent_cards
+              ~seat:s
+              ~unknown_hand_count:req_hand
+              ~unknown_library_count:req_lib
+              ~rng:(Splittable_random.split det_rng)
+          in
+          let pinned_top_ids, non_cmd_for_mix =
+            match observer_pinned_opp_top_oracle, known_top, all_hidden_ids with
+            | Some (pinned_seat, top_oracle), [], top_id :: rest_non_cmd
+              when Seat.equal pinned_seat s ->
+              replace_with_oracle
+                ~zone:Library
+                ~visibility:Hidden_from_all
+                ~timestamp:(Ids.Card_instance_id.to_int top_id)
+                top_id
+                top_oracle;
+              rebuilt_obs_top_id := Some top_id;
+              [ top_id ], rest_non_cmd
+            | _ -> [], all_hidden_ids
+          in
+          let all_samples = ref (sampled_hand @ sampled_lib) in
+          List.iter non_cmd_for_mix ~f:(fun id ->
             let oracle =
-              match !rem with
+              match !all_samples with
               | o :: rest ->
-                rem := rest;
+                all_samples := rest;
                 o
               | [] -> neutral_hidden_oracle
             in
-            replace_with_oracle ~zone ~visibility ~timestamp:ts id oracle)
-        in
-        let hand_samples =
-          match observer_pinned_opp_hand_oracles with
-          | Some (pinned_seat, oracles) when Seat.equal pinned_seat s -> oracles
-          | _ -> sampled_hand
-        in
-        assign_samples ~zone:Hand ~visibility:(Only [ s ]) canon_hand_with_ts hand_samples;
-        let pinned_top_ids, rest_canon_lib_ids =
-          match observer_pinned_opp_top_oracle, known_top, canon_lib_with_ts with
-          | Some (pinned_seat, top_oracle), [], (top_id, top_ts) :: rest_lib
-            when Seat.equal pinned_seat s ->
             replace_with_oracle
               ~zone:Library
               ~visibility:Hidden_from_all
-              ~timestamp:top_ts
-              top_id
-              top_oracle;
-            assign_samples ~zone:Library ~visibility:Hidden_from_all rest_lib sampled_lib;
-            rebuilt_obs_top_id := Some top_id;
-            [ top_id ], List.map rest_lib ~f:fst
-          | _ ->
-            (match observer_pinned_opp_search with
-             | Some (pinned_seat, search_ctx, search_filter, pinned_oracles)
-               when Seat.equal pinned_seat s ->
-               let pinned_slots, rest_slots =
-                 split_list canon_lib_with_ts (List.length pinned_oracles)
-               in
-               assign_samples
-                 ~zone:Library
-                 ~visibility:Hidden_from_all
-                 pinned_slots
-                 pinned_oracles;
-               assign_samples
-                 ~zone:Library
-                 ~visibility:Hidden_from_all
-                 rest_slots
-                 sampled_lib;
-               (* Ensure non-pinned sampled library slots do not introduce phantom extra
-                  matches beyond the observer's active search prompt (Review #10 P2 #1). *)
-               let det_eval = evaluate_battlefield det in
-               let source =
-                 match Option.bind search_ctx.item ~f:ability_source with
-                 | Some ability -> Some (filter_source det ability)
-                 | None -> find_obj det search_ctx.source_id
-               in
-               let fctx =
-                 filter_context
-                   det
-                   ~eval:det_eval
-                   ~controller:search_ctx.controller
-                   ?source
-                   ?affected:search_ctx.affected_seat
-                   ?x:search_ctx.chosen_x
-                   ~trigger_amount:search_ctx.trigger_amount
-               in
-               List.iter rest_slots ~f:(fun (id, ts) ->
-                 let obj = obj_exn det id in
-                 if Eval_filter.matches fctx search_filter obj (characteristics det obj)
-                 then (
-                   replace_with_oracle
-                     ~zone:Library
-                     ~visibility:Hidden_from_all
-                     ~timestamp:ts
-                     id
-                     fallback_land;
-                   let obj2 = obj_exn det id in
-                   if Eval_filter.matches fctx search_filter obj2 (characteristics det obj2)
-                   then
+              ~timestamp:(Ids.Card_instance_id.to_int id)
+              id
+              oracle);
+          let mixed_pool = canonical_shuffle (hidden_cmd_ids @ non_cmd_for_mix) in
+          let new_hand_ids, new_lib_ids =
+            split_list mixed_pool total_hidden_hand_count
+          in
+          let place_hidden ~zone ~visibility ids =
+            List.iter ids ~f:(fun id ->
+              let o = obj_exn det id in
+              Cr_object.reset_for_zone_change
+                o
+                ~new_zone:zone
+                ~new_timestamp:(Ids.Card_instance_id.to_int id);
+              o.visibility <- visibility)
+          in
+          place_hidden ~zone:Hand ~visibility:(Only [ s ]) new_hand_ids;
+          place_hidden ~zone:Library ~visibility:Hidden_from_all new_lib_ids;
+          p.hand
+          <- List.sort
+               (revealed_hand_ids @ new_hand_ids)
+               ~compare:Ids.Card_instance_id.compare;
+          p.library
+          <- known_top
+             @ pinned_top_ids
+             @ canonical_shuffle (revealed_rest_lib_ids @ new_lib_ids))
+        else (
+          let hidden_with_ts =
+            List.map all_hidden_ids ~f:(fun id -> id, Ids.Card_instance_id.to_int id)
+          in
+          let canon_hand_with_ts, canon_lib_with_ts =
+            split_list hidden_with_ts hidden_hand_count
+          in
+          let sampled_hand, sampled_lib =
+            sample_opponent_cards
+              ~seat:s
+              ~unknown_hand_count:hidden_hand_count
+              ~unknown_library_count:hidden_lib_count
+              ~rng:(Splittable_random.split det_rng)
+          in
+          let assign_samples ~zone ~visibility id_ts_list samples =
+            let rem = ref samples in
+            List.iter id_ts_list ~f:(fun (id, ts) ->
+              let oracle =
+                match !rem with
+                | o :: rest ->
+                  rem := rest;
+                  o
+                | [] -> neutral_hidden_oracle
+              in
+              replace_with_oracle ~zone ~visibility ~timestamp:ts id oracle)
+          in
+          let hand_samples =
+            match observer_pinned_opp_hand_oracles with
+            | Some (pinned_seat, oracles) when Seat.equal pinned_seat s -> oracles
+            | _ -> sampled_hand
+          in
+          assign_samples ~zone:Hand ~visibility:(Only [ s ]) canon_hand_with_ts hand_samples;
+          let pinned_top_ids, rest_canon_lib_ids =
+            match observer_pinned_opp_top_oracle, known_top, canon_lib_with_ts with
+            | Some (pinned_seat, top_oracle), [], (top_id, top_ts) :: rest_lib
+              when Seat.equal pinned_seat s ->
+              replace_with_oracle
+                ~zone:Library
+                ~visibility:Hidden_from_all
+                ~timestamp:top_ts
+                top_id
+                top_oracle;
+              assign_samples ~zone:Library ~visibility:Hidden_from_all rest_lib sampled_lib;
+              rebuilt_obs_top_id := Some top_id;
+              [ top_id ], List.map rest_lib ~f:fst
+            | _ ->
+              (match observer_pinned_opp_search with
+               | Some (pinned_seat, search_ctx, search_filter, pinned_oracles)
+                 when Seat.equal pinned_seat s ->
+                 let pinned_slots, rest_slots =
+                   split_list canon_lib_with_ts (List.length pinned_oracles)
+                 in
+                 assign_samples
+                   ~zone:Library
+                   ~visibility:Hidden_from_all
+                   pinned_slots
+                   pinned_oracles;
+                 assign_samples
+                   ~zone:Library
+                   ~visibility:Hidden_from_all
+                   rest_slots
+                   sampled_lib;
+                 (* Ensure non-pinned sampled library slots do not introduce phantom extra
+                    matches beyond the observer's active search prompt (Review #10 P2 #1). *)
+                 let det_eval = evaluate_battlefield det in
+                 let source =
+                   match Option.bind search_ctx.item ~f:ability_source with
+                   | Some ability -> Some (filter_source det ability)
+                   | None -> find_obj det search_ctx.source_id
+                 in
+                 let fctx =
+                   filter_context
+                     det
+                     ~eval:det_eval
+                     ~controller:search_ctx.controller
+                     ?source
+                     ?affected:search_ctx.affected_seat
+                     ?x:search_ctx.chosen_x
+                     ~trigger_amount:search_ctx.trigger_amount
+                 in
+                 List.iter rest_slots ~f:(fun (id, ts) ->
+                   let obj = obj_exn det id in
+                   if Eval_filter.matches fctx search_filter obj (characteristics det obj)
+                   then (
                      replace_with_oracle
                        ~zone:Library
                        ~visibility:Hidden_from_all
                        ~timestamp:ts
                        id
-                       neutral_hidden_oracle));
-               [], List.map canon_lib_with_ts ~f:fst
-             | _ ->
-               assign_samples
-                 ~zone:Library
-                 ~visibility:Hidden_from_all
-                 canon_lib_with_ts
-                 sampled_lib;
-               [], List.map canon_lib_with_ts ~f:fst)
-        in
-        let canon_hand_hidden = List.map canon_hand_with_ts ~f:fst in
-        p.hand
-        <- List.sort
-             (revealed_hand_ids @ canon_hand_hidden)
-             ~compare:Ids.Card_instance_id.compare;
-        p.library
-        <- known_top
-           @ pinned_top_ids
-           @ canonical_shuffle (revealed_rest_lib_ids @ rest_canon_lib_ids);
+                       fallback_land;
+                     let obj2 = obj_exn det id in
+                     if Eval_filter.matches fctx search_filter obj2 (characteristics det obj2)
+                     then
+                       replace_with_oracle
+                         ~zone:Library
+                         ~visibility:Hidden_from_all
+                         ~timestamp:ts
+                         id
+                         neutral_hidden_oracle));
+                 [], List.map canon_lib_with_ts ~f:fst
+               | _ ->
+                 assign_samples
+                   ~zone:Library
+                   ~visibility:Hidden_from_all
+                   canon_lib_with_ts
+                   sampled_lib;
+                 [], List.map canon_lib_with_ts ~f:fst)
+          in
+          let canon_hand_hidden = List.map canon_hand_with_ts ~f:fst in
+          p.hand
+          <- List.sort
+               (revealed_hand_ids @ canon_hand_hidden)
+               ~compare:Ids.Card_instance_id.compare;
+          p.library
+          <- known_top
+             @ pinned_top_ids
+             @ canonical_shuffle (revealed_rest_lib_ids @ rest_canon_lib_ids));
         (* Synchronize any active opening-hand stage references with the determinized hand
            so [invariant] holds and opponent simultaneous bottom picks cannot leak. *)
         Option.iter det.opening ~f:(fun op ->
@@ -2760,6 +2863,7 @@ let determinize_for_seat
      canonical remapped IDs. Consume each per-(seat, zone) pool incrementally in O(N)
      (Review #11 P1 #4, Review #12 P1 #3, P1 #4, Review #13 P1 #3, P1 #4, P2 #1, P2 #3). *)
   let gy_move_id_map = ref Ids.Card_instance_id.Map.empty in
+  let gy_move_new_ids = ref Ids.Card_instance_id.Set.empty in
   let remap_move_entries (move_entries : (Ids.Card_instance_id.t * Zone.t) list) =
     let public_moves_raw, hidden_moves =
       List.partition_map move_entries ~f:(fun (id, dest) ->
@@ -2838,7 +2942,9 @@ let determinize_for_seat
           | [] -> acc_map, (old_id, dest) :: acc_moves)
     in
     gy_move_id_map := id_map;
-    id_map, public_moves @ List.rev new_hidden_rev
+    let combined = public_moves @ List.rev new_hidden_rev in
+    gy_move_new_ids := List.map combined ~f:fst |> Ids.Card_instance_id.Set.of_list;
+    id_map, combined
   in
   let refresh_gy_move_batch
         ~(round : Zone_frame.graveyards)
@@ -2926,24 +3032,43 @@ let determinize_for_seat
            }
          when not (Map.is_empty orig_gy_move_hidden) ->
          let _id_map, new_cards = remap_move_entries round.moves.cards in
+         (* When the commander choice is unannounced ([hidden = true]) for a non-observer,
+            also clear [round.selected] so private earlier partner-commander answers do
+            not leak into opponent samples (Review #15 P1 #3). *)
+         let clear_selected =
+           hidden
+           &&
+           match det.pending_prompt with
+           | Some (prompt_seat, _) -> not (Seat.equal prompt_seat observer)
+           | None -> true
+         in
          Await_choice
            { origin
            ; decision =
                Zone_choice
                  (Commander
-                    ( { round with moves = { round.moves with cards = new_cards } }
+                    ( { round with
+                        moves = { round.moves with cards = new_cards }
+                      ; selected = (if clear_selected then [] else round.selected)
+                      }
                     , cid
                     , dest_zone
                     , hidden ))
            }
        | other -> other);
-  (* Always rebuild opponent-facing [Zone_choice (Graveyard ...)] prompt labels from the
+  (* Always rebuild opponent-facing [Zone_choice (Graveyard ...)] AND mixed-SBA
+     [Zone_choice (State_choice (_, Order_graveyard ...))] prompt labels from the
      scrubbed/remapped determinized objects, including battlefield-only burial batches
-     containing face-down permanents such as Fumigate on disguised creatures
-     (Review #14 P1 #5). *)
+     containing face-down permanents (Review #14 P1 #5, Review #15 P1 #4). *)
   (match det.pending_prompt, det.pending_continuation with
    | ( Some (prompt_seat, Choose_options { header; _ })
-     , Some (Await_choice { decision = Zone_choice (Graveyard (_, cards)); _ }) )
+     , Some
+         (Await_choice
+            { decision =
+                Zone_choice
+                  (Graveyard (_, cards) | State_choice (_, Order_graveyard cards))
+            ; _
+            }) )
      when not (Seat.equal prompt_seat observer) ->
      let opts =
        List.map (List.rev cards) ~f:(fun id ->
@@ -2956,8 +3081,30 @@ let determinize_for_seat
      update_choose_options prompt_seat ~header ~min:n_cards ~max:n_cards opts
    | _ -> ());
   (* Refresh deferred cast frames, simultaneous hand-discard collections, and paired
-     [Record_cards] steps stored in [det.pending_steps] (#09 / Review #8 P1 #4, P1 #5,
-     Review #9 P1 #2, Review #12 P1 #3, Review #14 P2 #7). *)
+     move/search/bottom steps stored in [det.pending_steps] (#09 / Review #8 P1 #4, P1 #5,
+     Review #9 P1 #2, Review #12 P1 #3, Review #14 P2 #7, Review #15 P1 #2). *)
+  let obs_pending_move_ids =
+    match det.pending_continuation with
+    | Some (Await_choice { decision = Zone_choice (Commander (round, _, _, _)); _ }) ->
+      List.map round.moves.cards ~f:fst |> Ids.Card_instance_id.Set.of_list
+    | Some
+        (Await_choice
+           { decision = Zone_choice (Graveyard ({ action = Move moves; _ }, _)); _ }) ->
+      List.map moves.cards ~f:fst |> Ids.Card_instance_id.Set.of_list
+    | _ -> Ids.Card_instance_id.Set.empty
+  in
+  let remap_step_ids ids =
+    let pub_ids, hid_ids =
+      List.partition_tf ids ~f:(fun id -> not (Map.mem orig_gy_move_hidden id))
+    in
+    let pub_sorted = List.sort pub_ids ~compare:Ids.Card_instance_id.compare in
+    let remapped_hid =
+      List.map hid_ids ~f:(fun id ->
+        Map.find !gy_move_id_map id |> Option.value ~default:id)
+      |> List.sort ~compare:Ids.Card_instance_id.compare
+    in
+    pub_sorted @ remapped_hid
+  in
   det.pending_steps
   <- List.map det.pending_steps ~f:(function
        | Stack_step (Pay_cast c) -> Stack_step (Pay_cast (refresh_cast_frame c))
@@ -2970,16 +3117,44 @@ let determinize_for_seat
        | Effect_step (ctx, Record_cards rec_ids)
          when (not (Map.is_empty !gy_move_id_map))
               || not (Set.is_empty announced_gy_order_ids) ->
-         let pub_ids, hid_ids =
-           List.partition_tf rec_ids ~f:(fun id -> not (Map.mem orig_gy_move_hidden id))
+         Effect_step (ctx, Record_cards (remap_step_ids rec_ids))
+       | Effect_step (ctx, Bottom (left, _)) ->
+         if Seat.equal ctx.controller observer
+         then (
+           let excl = List.fold left ~init:obs_pending_move_ids ~f:Set.add in
+           let new_rest =
+             List.filter (player det observer).library ~f:(fun id -> not (Set.mem excl id))
+           in
+           Effect_step (ctx, Bottom (left, new_rest)))
+         else (
+           let rem_lib =
+             List.filter (player det ctx.controller).library ~f:(fun id ->
+               not (Set.mem !gy_move_new_ids id))
+           in
+           let new_left, new_rest = split_list rem_lib (List.length left) in
+           Effect_step (ctx, Bottom (new_left, new_rest)))
+       | Effect_step (ctx, Iteration rest) when not (Seat.equal ctx.controller observer) ->
+         let rem_lib =
+           List.filter (player det ctx.controller).library ~f:(fun id ->
+             not (Set.mem !gy_move_new_ids id))
          in
-         let pub_sorted = List.sort pub_ids ~compare:Ids.Card_instance_id.compare in
-         let remapped_hid =
-           List.map hid_ids ~f:(fun id ->
-             Map.find !gy_move_id_map id |> Option.value ~default:id)
-           |> List.sort ~compare:Ids.Card_instance_id.compare
+         Effect_step (ctx, Iteration (List.take rem_lib (List.length rest)))
+       | Effect_step (ctx, Shuffle_search (seat, picks, placement))
+         when not (Seat.equal seat observer) ->
+         let new_picks =
+           match placement with
+           | `None -> []
+           | `Top | `Bottom ->
+             if Map.is_empty !gy_move_id_map then picks else remap_step_ids picks
          in
-         Effect_step (ctx, Record_cards (pub_sorted @ remapped_hid))
+         Effect_step (ctx, Shuffle_search (seat, new_picks, placement))
+       | Effect_step (ctx, Bottom_random (seat, ids))
+         when (not (Seat.equal seat observer)) && not (Map.is_empty !gy_move_id_map) ->
+         Effect_step (ctx, Bottom_random (seat, remap_step_ids ids))
+       | Effect_step (ctx, Grant_exile (top, dur, free_cast))
+         when (not (Seat.equal ctx.controller observer))
+              && not (Map.is_empty !gy_move_id_map) ->
+         Effect_step (ctx, Grant_exile (remap_step_ids top, dur, free_cast))
        | other -> other);
   (match det.opening, det.pending_prompt with
    | Some op, _ -> det.pending_prompt <- first_opening_prompt det op

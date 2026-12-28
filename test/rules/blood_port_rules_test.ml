@@ -3844,6 +3844,9 @@ let%test_unit "Review #11: buried reveal position, Onyx count & GY order, dice e
     | s, Priority _ ->
       pass t s;
       resolve_stack t
+    | s, Choose_options { options = "Draw normally" :: _; _ } ->
+      act t s (Choose_option_indices [ 0 ]);
+      resolve_stack t
     | _, other ->
       failwithf
         "Expected Priority while resolving stack, got %s"
@@ -4484,6 +4487,9 @@ let%test_unit "Review #12: Mill Bury/Record_cards determinization, Onyx+Future S
     | s, Priority _ ->
       pass t s;
       resolve_stack t
+    | s, Choose_options { options = "Draw normally" :: _; _ } ->
+      act t s (Choose_option_indices [ 0 ]);
+      resolve_stack t
     | _, other ->
       failwithf
         "Expected Priority while resolving stack, got %s"
@@ -4893,6 +4899,9 @@ let%test_unit "Review #13: legacy turn-up discounts/restrictions, multiplayer ob
     | s, Priority _ ->
       pass t s;
       resolve_stack t
+    | s, Choose_options { options = "Draw normally" :: _; _ } ->
+      act t s (Choose_option_indices [ 0 ]);
+      resolve_stack t
     | _, other ->
       failwithf
         "Expected Priority while resolving stack, got %s"
@@ -5291,6 +5300,9 @@ let%test_unit "Review #14: legacy priority invalidation, observer Onyx/Gifts top
     | s, Priority _ ->
       pass t s;
       resolve_stack t
+    | s, Choose_options { options = "Draw normally" :: _; _ } ->
+      act t s (Choose_option_indices [ 0 ]);
+      resolve_stack t
     | _, other ->
       failwithf
         "Expected Priority while resolving stack, got %s"
@@ -5581,4 +5593,357 @@ let%test_unit "Review #14: legacy priority invalidation, observer Onyx/Gifts top
   [%test_eq: View.Seat_view.t] v_sv1 v_sv2;
   [%test_eq: String.Set.t Seat.Map.t] seen_sv1 seen_sv2;
   [%test_eq: Sexp.t] snap_sv1 snap_sv2
+;;
+
+let%test_unit "Review #15: Stock Up/Tutor deferred steps, partner Commander selected \
+               erasure, mixed SBA face-down redaction, O(N) announced Mill commit, and \
+               hidden commander Hand/Library location erasure"
+  =
+  let card = from_catalog in
+  let rec resolve_until_choose t =
+    match decision t with
+    | _, Choose_options _ -> ()
+    | seat, Priority _ ->
+      act t seat (Pass { standing_yield = None });
+      resolve_until_choose t
+    | _, other -> raise_s [%message "Unexpected prompt" (other : Action.Prompt_kind.t)]
+  in
+  let rec resolve_stack t =
+    match decision t with
+    | _, Priority _ when List.is_empty (I.stack_labels t) -> ()
+    | s, Priority _ ->
+      pass t s;
+      resolve_stack t
+    | s, Choose_options { options = "Draw normally" :: _; _ } ->
+      act t s (Choose_option_indices [ 0 ]);
+      resolve_stack t
+    | _, other ->
+      failwithf
+        "Expected Priority while resolving stack, got %s"
+        (Sexp.to_string (Action.Prompt_kind.sexp_of_t other))
+        ()
+  in
+  let sample_all_plains ~seat:_ ~unknown_hand_count ~unknown_library_count ~rng:_ =
+    ( List.init unknown_hand_count ~f:(fun _ -> card "Plains")
+    , List.init unknown_library_count ~f:(fun _ -> card "Plains") )
+  in
+  let tuck_commander t seat cmd =
+    let proto = I.put_in_hand t ~owner:seat (card "Moonsnare Prototype") in
+    I.add_mana t seat (Color W) 2;
+    I.add_mana t seat (Color U) 2;
+    I.add_mana t seat (Color B) 2;
+    I.add_mana t seat (Color R) 2;
+    I.add_mana t seat (Color G) 2;
+    I.add_mana t seat Colorless 5;
+    I.set_phase t ~active:seat Precombat_main;
+    let cast_idx =
+      List.find_mapi (priority t seat) ~f:(fun i c ->
+        match c with
+        | Action.Legal_choice.Cast_spell { card_name; _ }
+          when String.is_substring card_name ~substring:(Cr_object.physical_name cmd) ->
+          Some i
+        | _ -> None)
+      |> Option.value_exn
+    in
+    act t seat (Choose_legal_index { index = cast_idx; mana_constraint = None });
+    resolve_stack t;
+    I.add_mana t seat (Color U) 1;
+    I.add_mana t seat Colorless 4;
+    I.set_phase t ~active:seat Precombat_main;
+    let ch_idx =
+      List.find_mapi (priority t seat) ~f:(fun i c ->
+        match c with
+        | Action.Legal_choice.Cast_spell { card_name; target; _ }
+          when String.is_substring card_name ~substring:"Channel"
+               && Option.equal Action.Target.equal target (Some (Permanent cmd.id)) ->
+          Some i
+        | _ -> None)
+      |> Option.value_exn
+    in
+    ignore proto;
+    act t seat (Choose_legal_index { index = ch_idx; mana_constraint = None });
+    resolve_until_choose t;
+    act t seat (Choose_option_indices [ 0 ]);
+    act t seat (Choose_option_indices [ 1 ])
+  in
+  (* P1 #2a: Tucked Zedruu + Stock Up -> select 2 cards -> determinize for Seat_1 ->
+     decline Command replacement + submit bottom order [0; 1; 2] -> passes invariants! *)
+  let t_su = engine () in
+  Cr_engine.set_check_invariants t_su true;
+  tuck_commander t_su Seat_0 (List.hd_exn (I.command_zone t_su Seat_0));
+  let su = I.put_in_hand t_su ~owner:Seat_0 (card "Stock Up") in
+  I.add_mana t_su Seat_0 (Color U) 1;
+  I.add_mana t_su Seat_0 Colorless 2;
+  I.set_phase t_su ~active:Seat_0 Precombat_main;
+  A.activate t_su su "Stock Up";
+  resolve_until_choose t_su;
+  act t_su Seat_0 (Choose_option_indices [ 0; 1 ]);
+  let det_su =
+    Cr_engine.determinize_for_seat
+      t_su
+      ~observer:Seat_1
+      ~seed:37
+      ~sample_opponent_cards:sample_all_plains
+  in
+  Cr_engine.invariant det_su;
+  act det_su Seat_0 (Choose_option_indices [ 1 ]);
+  act det_su Seat_0 (Choose_option_indices [ 0; 1; 2 ]);
+  Cr_engine.invariant det_su;
+  (* P1 #2b: Tucked Zedruu + Demonic Tutor -> varying the tutored card produces
+     bit-identical Seat_1 determinized snapshots (erasing Shuffle_search picks). *)
+  let make_tutor_world pick_idx =
+    let t = engine () in
+    Cr_engine.set_check_invariants t true;
+    tuck_commander t Seat_0 (List.hd_exn (I.command_zone t Seat_0));
+    let dt = I.put_in_hand t ~owner:Seat_0 (card "Demonic Tutor") in
+    I.add_mana t Seat_0 (Color B) 1;
+    I.add_mana t Seat_0 Colorless 1;
+    I.set_phase t ~active:Seat_0 Precombat_main;
+    A.activate t dt "Demonic Tutor";
+    resolve_until_choose t;
+    act t Seat_0 (Choose_option_indices [ pick_idx ]);
+    let view = Cr_engine.project_for_seat t Seat_1 in
+    let det =
+      Cr_engine.determinize_for_seat
+        t
+        ~observer:Seat_1
+        ~seed:37
+        ~sample_opponent_cards:sample_all_plains
+    in
+    Cr_engine.invariant det;
+    view, I.gameplay_snapshot det
+  in
+  let v_dt0, snap_dt0 = make_tutor_world 0 in
+  let v_dt1, snap_dt1 = make_tutor_world 1 in
+  [%test_eq: View.Seat_view.t] v_dt0 v_dt1;
+  [%test_eq: Sexp.t] snap_dt0 snap_dt1;
+  (* P1 #3: Partner commanders (Tymna + Thrasios) tucked + Professor Onyx +1: varying
+     Tymna's private replacement answer while suspended at Thrasios's prompt yields
+     bit-identical Seat_1 views and determinized snapshots (selected cleared). *)
+  let make_partner_world accept_first =
+    let base_pod = Sample_decks.default_pod in
+    let partner_decks =
+      List.map base_pod ~f:(fun (s, d) ->
+        if Seat.equal s Seat_0
+        then
+          ( s
+          , { d with
+              Deck.commander = card "Tymna the Weaver"
+            ; partner =
+                Some
+                  { Deck.card = card "Thrasios, Triton Hero"
+                  ; primary_subtypes = []
+                  ; subtypes = []
+                  }
+            } )
+        else s, d)
+    in
+    let t =
+      Cr_engine.create
+        ~game_id:(Ids.Game_id.of_int 9915)
+        ~seed:1
+        ~enable_talk:false
+        ~opening_mulligans:false
+        ~decks:partner_decks
+        ()
+      |> Result.ok_or_failwith
+    in
+    Cr_engine.set_check_invariants t true;
+    List.iter (I.command_zone t Seat_0) ~f:(tuck_commander t Seat_0);
+    let onyx = I.put_in_hand t ~owner:Seat_0 (card "Professor Onyx") in
+    I.add_mana t Seat_0 (Color B) 2;
+    I.add_mana t Seat_0 Colorless 4;
+    I.set_phase t ~active:Seat_0 Precombat_main;
+    A.activate t onyx "Professor Onyx";
+    resolve_stack t;
+    I.set_phase t ~active:Seat_0 Precombat_main;
+    A.activate t onyx "+1";
+    resolve_until_choose t;
+    act t Seat_0 (Choose_option_indices [ 0 ]);
+    (* Answer first partner commander replacement (0=Command vs 1=Hand), suspending at the
+       second partner commander prompt! *)
+    act t Seat_0 (Choose_option_indices [ (if accept_first then 0 else 1) ]);
+    let view = Cr_engine.project_for_seat t Seat_1 in
+    let det =
+      Cr_engine.determinize_for_seat
+        t
+        ~observer:Seat_1
+        ~seed:37
+        ~sample_opponent_cards:sample_all_plains
+    in
+    Cr_engine.invariant det;
+    view, I.gameplay_snapshot det
+  in
+  let v_p1, snap_p1 = make_partner_world true in
+  let v_p2, snap_p2 = make_partner_world false in
+  [%test_eq: View.Seat_view.t] v_p1 v_p2;
+  [%test_eq: Sexp.t] snap_p1 snap_p2;
+  (* P1 #4: Mixed SBA (lethal damage on disguised Coveted Falcon + Grizzly Bears for
+     Seat_0 alongside legend rule for Seat_1): Seat_1's determinized prompt during
+     Seat_0's State_choice (Order_graveyard _) MUST NOT expose "Coveted Falcon" or #id! *)
+  let t_sba = engine () in
+  Cr_engine.set_check_invariants t_sba true;
+  let falcon = I.put_in_hand t_sba ~owner:Seat_0 (find_playgroup "Coveted Falcon") in
+  let bear = I.put_on_battlefield t_sba ~owner:Seat_0 (card "Grizzly Bears") in
+  I.add_mana t_sba Seat_0 Colorless 3;
+  I.set_phase t_sba ~active:Seat_0 Precombat_main;
+  A.activate t_sba falcon "Disguise";
+  resolve_stack t_sba;
+  ignore
+    (I.put_on_battlefield t_sba ~owner:Seat_1 (card "Kambal, Consul of Allocation")
+     : Cr_object.t);
+  ignore
+    (I.put_on_battlefield t_sba ~owner:Seat_1 (card "Kambal, Consul of Allocation")
+     : Cr_object.t);
+  falcon.damage_marked <- 2;
+  bear.damage_marked <- 2;
+  I.set_phase t_sba ~active:Seat_0 Postcombat_main;
+  (match decision t_sba with
+   | Seat_0, Choose_options _ -> ()
+   | _ -> failwith "Expected Seat_0 SBA Order_graveyard prompt");
+  let det_sba =
+    Cr_engine.determinize_for_seat
+      t_sba
+      ~observer:Seat_1
+      ~seed:37
+      ~sample_opponent_cards:sample_all_plains
+  in
+  Cr_engine.invariant det_sba;
+  (match I.pending_prompt det_sba with
+   | Some (Seat_0, Choose_options { options; _ }) ->
+     List.iter options ~f:(fun opt ->
+       assert (not (String.is_substring opt ~substring:"Coveted Falcon"));
+       assert (
+         not
+           (String.is_substring
+              opt
+              ~substring:(sprintf "#%d" (Ids.Card_instance_id.to_int falcon.id)))))
+   | _ -> failwith "Expected Seat_0 SBA Order_graveyard prompt in det_sba");
+  (* P2: Announced Mill determinization + final commit scales linearly O(N), not O(N^2)! *)
+  let measure_det_mill_commit_alloc n =
+    let mill_oracle =
+      Cr_rules_test.mk_card ~types:[ Sorcery ] ~colored:[ U ] "Det Mill Commit Bench"
+    in
+    let mill_def =
+      { (Dsl.Card_def.default ~name:"Det Mill Commit Bench" ~coverage:Full) with
+        spell = Resolve (Core (Mill (Each Any, Const n)))
+      }
+    in
+    let t =
+      Cr_engine.create
+        ~game_id:(Ids.Game_id.of_int (9950 + n))
+        ~seed:1
+        ~enable_talk:false
+        ~opening_mulligans:false
+        ~extra_defs:(String.Map.of_alist_exn [ "Det Mill Commit Bench", mill_def ])
+        ~decks:Sample_decks.default_pod
+        ()
+      |> Result.ok_or_failwith
+    in
+    List.iter [ Seat.Seat_0; Seat_1; Seat_2; Seat_3 ] ~f:(fun s ->
+      for _ = 1 to n do
+        ignore (I.put_on_top_of_library t ~owner:s (card "Island") : Cr_object.t)
+      done);
+    let sp = I.put_in_hand t ~owner:Seat_0 mill_oracle in
+    I.add_mana t Seat_0 (Color U) 1;
+    I.set_phase t ~active:Seat_0 Precombat_main;
+    A.activate t sp "Det Mill Commit Bench";
+    resolve_until_choose t;
+    (* Submit Seat_0, Seat_1, Seat_2 so 3*n cards are announced; Seat_3 orders last! *)
+    List.iter [ Seat.Seat_0; Seat_1; Seat_2 ] ~f:(fun s ->
+      act t s (Choose_option_indices (List.init n ~f:Fn.id)));
+    let b0 = Gc.allocated_bytes () in
+    let det =
+      Cr_engine.determinize_for_seat
+        t
+        ~observer:Seat_3
+        ~seed:37
+        ~sample_opponent_cards:sample_all_plains
+    in
+    act det Seat_3 (Choose_option_indices (List.init n ~f:Fn.id));
+    let b1 = Gc.allocated_bytes () in
+    b1 -. b0
+  in
+  let mc_256 = measure_det_mill_commit_alloc 256 in
+  let mc_512 = measure_det_mill_commit_alloc 512 in
+  assert (Float.(mc_512 /. Float.max 1.0 mc_256 < 2.8));
+  (* Pre-existing P1: Hidden opponent commander location (Hand vs Library after tuck +
+     Night's Whisper) MUST NOT leak into Seat_0's determinized snapshot! *)
+  let make_hidden_cmd_loc_world on_top =
+    let t = engine () in
+    Cr_engine.set_check_invariants t true;
+    let cmd1 = List.hd_exn (I.command_zone t Seat_1) in
+    let proto = I.put_in_hand t ~owner:Seat_1 (card "Moonsnare Prototype") in
+    I.add_mana t Seat_1 (Color W) 2;
+    I.add_mana t Seat_1 (Color U) 2;
+    I.add_mana t Seat_1 (Color B) 2;
+    I.add_mana t Seat_1 (Color R) 2;
+    I.add_mana t Seat_1 (Color G) 2;
+    I.add_mana t Seat_1 Colorless 5;
+    I.set_phase t ~active:Seat_1 Precombat_main;
+    let cast_idx =
+      List.find_mapi (priority t Seat_1) ~f:(fun i c ->
+        match c with
+        | Action.Legal_choice.Cast_spell { card_name; _ }
+          when String.is_substring card_name ~substring:(Cr_object.physical_name cmd1) ->
+          Some i
+        | _ -> None)
+      |> Option.value_exn
+    in
+    act t Seat_1 (Choose_legal_index { index = cast_idx; mana_constraint = None });
+    resolve_stack t;
+    I.add_mana t Seat_1 (Color U) 1;
+    I.add_mana t Seat_1 Colorless 4;
+    I.set_phase t ~active:Seat_1 Precombat_main;
+    let ch_idx =
+      List.find_mapi (priority t Seat_1) ~f:(fun i c ->
+        match c with
+        | Action.Legal_choice.Cast_spell { card_name; target; _ }
+          when String.is_substring card_name ~substring:"Channel"
+               && Option.equal Action.Target.equal target (Some (Permanent cmd1.id)) ->
+          Some i
+        | _ -> None)
+      |> Option.value_exn
+    in
+    ignore proto;
+    act t Seat_1 (Choose_legal_index { index = ch_idx; mana_constraint = None });
+    resolve_until_choose t;
+    (* 0 = top of library, 1 = bottom of library; then 1 = decline Command zone! *)
+    act t Seat_1 (Choose_option_indices [ (if on_top then 0 else 1) ]);
+    act t Seat_1 (Choose_option_indices [ 1 ]);
+    (* Now cast Night's Whisper: draws commander into Hand when on_top=true, leaves it in
+       Library when on_top=false! *)
+    let nw = I.put_in_hand t ~owner:Seat_1 (card "Night's Whisper") in
+    I.add_mana t Seat_1 (Color B) 1;
+    I.add_mana t Seat_1 Colorless 1;
+    I.set_phase t ~active:Seat_1 Precombat_main;
+    let nw_idx =
+      List.find_mapi (priority t Seat_1) ~f:(fun i c ->
+        match c with
+        | Action.Legal_choice.Cast_spell { card_name; _ }
+          when String.is_substring card_name ~substring:"Night's Whisper" -> Some i
+        | _ -> None)
+      |> Option.value_exn
+    in
+    ignore nw;
+    act t Seat_1 (Choose_legal_index { index = nw_idx; mana_constraint = None });
+    resolve_stack t;
+    [%test_eq: Zone.t] (if on_top then Hand else Library) cmd1.zone;
+    let view = Cr_engine.project_for_seat t Seat_0 in
+    let seen = I.public_seen_card_names t ~observer:Seat_0 in
+    let det =
+      Cr_engine.determinize_for_seat
+        t
+        ~observer:Seat_0
+        ~seed:37
+        ~sample_opponent_cards:sample_all_plains
+    in
+    Cr_engine.invariant det;
+    view, seen, I.gameplay_snapshot det
+  in
+  let v_hc1, seen_hc1, snap_hc1 = make_hidden_cmd_loc_world true in
+  let v_hc2, seen_hc2, snap_hc2 = make_hidden_cmd_loc_world false in
+  [%test_eq: View.Seat_view.t] v_hc1 v_hc2;
+  [%test_eq: String.Set.t Seat.Map.t] seen_hc1 seen_hc2;
+  [%test_eq: Sexp.t] snap_hc1 snap_hc2
 ;;
