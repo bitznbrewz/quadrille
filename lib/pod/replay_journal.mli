@@ -88,6 +88,10 @@ type t =
       (** Explicit allocator/encoding version for face-down public IDs across
           journal generations. [None] allows backwards-compatible replay of
           unversioned physical-legacy and shared-allocator journals. *)
+  ; legacy_pre_track_b_until_step : int option
+      (** Step boundary [0 .. cutoff-1] replayed under pre-Track-B card/reservation
+          compatibility when an unversioned legacy save is restored and continued under
+          current rules. [None] for all new journals. *)
   ; extra_defs : (string * Cr_card_dsl.Card_def.t) list
   ; decks : (Seat.t * Deck.t) list
   ; steps : Recorded_step.t list
@@ -118,6 +122,7 @@ module Recorder : sig
 
   val set_extra_defs : t -> (string * Cr_card_dsl.Card_def.t) list -> unit
   val set_face_down_id_encoding : t -> Face_down_id_encoding.t -> unit
+  val set_legacy_pre_track_b_until_step : t -> int option -> unit
 
   val record_advance_talk : t -> trigger:Table_talk.Trigger.t -> unit
   val record_action : t -> seat:Seat.t -> action:Action.t -> expected_ok:bool -> unit

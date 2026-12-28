@@ -161,6 +161,7 @@ module Persisted_state = struct
     ; round_mulligans : bool [@default false] [@sexp_drop_default.equal] [@yojson.default false]
     ; face_down_id_encoding : Quadrille_pod.Replay_journal.Face_down_id_encoding.t option
         [@yojson.default None]
+    ; legacy_pre_track_b_until_step : int option [@yojson.default None]
     ; snapshot_step_count : int option [@yojson.default None]
     ; snapshot_step_digest : string option [@yojson.default None]
     ; snapshot_engine_event_count : int option [@yojson.default None]
@@ -224,6 +225,7 @@ type t =
   ; mutable in_flight_talk : bool
   ; mutable resumed_pending_talk : (P_talk.Trigger.t * P_seat.t list) option
   ; mutable face_down_id_encoding : Quadrille_pod.Replay_journal.Face_down_id_encoding.t
+  ; mutable legacy_pre_track_b_until_step : int option
   ; mutable closed : bool
   }
 
@@ -1300,6 +1302,7 @@ let create
           ; resumed_pending_talk = None
           ; face_down_id_encoding =
               Quadrille_pod.Replay_journal.Face_down_id_encoding.Disjoint_public_ids_v2
+          ; legacy_pre_track_b_until_step = None
           ; closed = false
           }
         in
@@ -2470,6 +2473,7 @@ let export_persisted_state t : Persisted_state.t =
   ; expected_outcome
   ; round_mulligans = true
   ; face_down_id_encoding = Some t.face_down_id_encoding
+  ; legacy_pre_track_b_until_step = t.legacy_pre_track_b_until_step
   ; snapshot_step_count = Some (List.length steps)
   ; snapshot_step_digest = Some (Quadrille_pod.Replay_journal.compute_step_digest steps)
   ; snapshot_engine_event_count
@@ -2484,6 +2488,7 @@ let replay_recorded_steps_into_session
       ~(expected_outcome : P_event.Game_outcome.t option)
       ~round_mulligans
       ~public_face_down_ids
+      ~(legacy_pre_track_b_until_step : int option)
       ~(snapshot_step_count : int option)
       ~(snapshot_step_digest : string option)
       ~(snapshot_engine_event_count : int option)
@@ -2595,6 +2600,10 @@ let replay_recorded_steps_into_session
       let%bind () =
         if idx > 0 && idx mod 100 = 0 then Scheduler.yield () else return ()
       in
+      let legacy_now =
+        Option.exists legacy_pre_track_b_until_step ~f:(fun cutoff -> idx < cutoff)
+      in
+      Cr_engine.Inspect.set_legacy_pre_track_b_rules t.engine legacy_now;
       let pre_opening_info =
         match step with
         | Quadrille_pod.Replay_journal.Recorded_step.Action_step { seat; _ } ->
@@ -2654,6 +2663,10 @@ let replay_recorded_steps_into_session
   match%map replay with
   | Error _ as err -> err
   | Ok () ->
+    let legacy_finalize =
+      Option.exists legacy_pre_track_b_until_step ~f:(fun cutoff -> total_steps <= cutoff)
+    in
+    Cr_engine.Inspect.set_legacy_pre_track_b_rules t.engine legacy_finalize;
     let finalize_res =
       match expected_outcome with
       | Some exp_out ->
@@ -2846,7 +2859,7 @@ let restore
       })
   in
   let restore_with_encoding
-        ?(legacy_pre_track_b = false)
+        ?(legacy_pre_track_b_until_step = persisted.legacy_pre_track_b_until_step)
         (encoding : Quadrille_pod.Replay_journal.Face_down_id_encoding.t)
     =
     match%bind
@@ -2867,9 +2880,13 @@ let restore
     | Error _ as err -> return err
     | Ok session ->
       session.face_down_id_encoding <- encoding;
+      session.legacy_pre_track_b_until_step <- legacy_pre_track_b_until_step;
       Quadrille_pod.Replay_journal.Recorder.set_face_down_id_encoding
         session.recorder
         encoding;
+      Quadrille_pod.Replay_journal.Recorder.set_legacy_pre_track_b_until_step
+        session.recorder
+        legacy_pre_track_b_until_step;
       Cr_engine.Inspect.set_public_id_allocator
         session.engine
         (match encoding with
@@ -2883,7 +2900,6 @@ let restore
            Some `Pre_redacted
          | Disjoint_public_ids -> Some `Ba0d59a
          | Disjoint_public_ids_v2 -> None);
-      Cr_engine.Inspect.set_legacy_pre_track_b_rules session.engine legacy_pre_track_b;
       let public_face_down_ids =
         match encoding with
         | Physical_legacy -> false
@@ -2900,6 +2916,7 @@ let restore
            ~expected_outcome:persisted.expected_outcome
            ~round_mulligans:persisted.round_mulligans
            ~public_face_down_ids
+           ~legacy_pre_track_b_until_step
            ~snapshot_step_count:persisted.snapshot_step_count
            ~snapshot_step_digest:persisted.snapshot_step_digest
            ~snapshot_engine_event_count:persisted.snapshot_engine_event_count
@@ -2910,9 +2927,11 @@ let restore
          err
        | Ok () ->
          (* Replay verification is complete: clear the verification-only legacy summary
-            override buffer. Live [events_rev] and [Rules_log] already contain strictly
-            redacted events from step 0 onward, so continued play re-exports cleanly. *)
+            override buffer AND switch live play to current Track B rules while keeping
+            [legacy_pre_track_b_until_step] recorded for future re-saves/replays
+            (Review #12 P1 #1). *)
          Cr_engine.Inspect.set_record_legacy_summaries session.engine None;
+         Cr_engine.Inspect.set_legacy_pre_track_b_rules session.engine false;
          let floor_version =
            persisted.initial_version
            + List.length persisted.steps
@@ -2968,7 +2987,9 @@ let restore
                | Ok _ as ok -> return ok
                | Error _ ->
                  (match%map
-                    restore_with_encoding ~legacy_pre_track_b:true Physical_legacy
+                    restore_with_encoding
+                      ~legacy_pre_track_b_until_step:(Some (List.length persisted.steps))
+                      Physical_legacy
                   with
                   | Ok _ as ok -> ok
                   | Error _ -> Error first_err)))))

@@ -981,6 +981,7 @@ let%test_unit "Astra Review #3 bot & replay regressions: P1 #5 (Shared_card_allo
     { base with
       public_face_down_ids = unversioned_public_flag
     ; face_down_id_encoding = encoding_opt
+    ; legacy_pre_track_b_until_step = None
     }
   in
   let j_9751750 =
@@ -2022,5 +2023,125 @@ let%test_unit "Astra Review #3 bot & replay regressions: P1 #5 (Shared_card_allo
     }
   in
   assert (Result.is_ok (Replay_journal.verify ~check_invariants:true j_pre_track_b));
-  assert (Result.is_error (Replay_journal.verify ~check_invariants:true j_v2_strict))
+  assert (Result.is_error (Replay_journal.verify ~check_invariants:true j_v2_strict));
+  (* Review #12 P1 #2: Historical pre-Track-B turn-up with impossible [leave_open=[U]]
+     replays cleanly on unversioned legacy journals while live play and versioned v2
+     journals strictly reject it. *)
+  let tu_decks =
+    let d0 : Deck.t =
+      { name = "FalconTurnUp"
+      ; commander = zedruu_cmd
+      ; partner = None
+      ; mainboard = List.init 50 ~f:(fun _ -> island) @ List.init 49 ~f:(fun _ -> falcon)
+      ; attractions = []
+      ; wishboard = []
+      ; primer = ""
+      }
+    in
+    let d1 : Deck.t =
+      { name = "IdleOpp"
+      ; commander = zedruu_cmd
+      ; partner = None
+      ; mainboard = List.init 99 ~f:(fun _ -> island)
+      ; attractions = []
+      ; wishboard = []
+      ; primer = ""
+      }
+    in
+    [ Seat.Seat_0, d0; Seat.Seat_1, d1 ]
+  in
+  let tu_eng =
+    Cr_engine.create
+      ~game_id:(Ids.Game_id.of_int 79156)
+      ~seed:79156
+      ~max_turns:8
+      ~enable_talk:false
+      ~opening_mulligans:false
+      ~decks:tu_decks
+      ()
+    |> Result.ok_or_failwith
+  in
+  Cr_engine.Inspect.set_legacy_pre_track_b_rules tu_eng true;
+  let tu_rec =
+    Replay_journal.Recorder.create
+      ~game_id:(Ids.Game_id.of_int 79156)
+      ~seed:79156
+      ~max_turns:8
+      ~enable_talk:false
+      ~opening_mulligans:false
+      ~decks:tu_decks
+      ()
+  in
+  let did_legacy_turn_up = ref false in
+  let rec run_tu steps =
+    if steps >= 500 || !did_legacy_turn_up
+    then ()
+    else (
+      match Cr_engine.advance tu_eng with
+      | Finished _ | Needs_talk _ -> ()
+      | Needs_decision { seat; prompt; _ } ->
+        let action =
+          match prompt with
+          | Priority legal_choices ->
+            let find_idx pred =
+              List.find_mapi legal_choices ~f:(fun i c -> Option.some_if (pred c) i)
+            in
+            (match
+               find_idx (function
+                 | Action.Legal_choice.Cast_spell { card_name; _ } ->
+                   String.is_substring card_name ~substring:"Turn face up"
+                 | _ -> false)
+             with
+             | Some i ->
+               (* Spend all 2 Islands to turn up
+                  {1}
+                  [{U}] while requesting impossible leave_open=[U] — accepted under
+                  pre-Track-B legacy rules, rejected live. *)
+               did_legacy_turn_up := true;
+               Action.Choose_legal_index
+                 { index = i
+                 ; mana_constraint =
+                     Some { Action.Mana_constraint.leave_open = [ U; U; U ] }
+                 }
+             | None ->
+               (match
+                  find_idx (function
+                    | Action.Legal_choice.Play_land _ -> true
+                    | _ -> false)
+                with
+                | Some i ->
+                  Action.Choose_legal_index { index = i; mana_constraint = None }
+                | None ->
+                  (match
+                     find_idx (function
+                       | Cast_spell { card_name; _ } ->
+                         String.is_substring card_name ~substring:"Disguise"
+                       | _ -> false)
+                   with
+                   | Some i -> Choose_legal_index { index = i; mana_constraint = None }
+                   | None -> Pass { standing_yield = None })))
+          | _ -> Cr_engine.fallback_action tu_eng prompt
+        in
+        let ok = Result.is_ok (Cr_engine.apply_action tu_eng seat action) in
+        Replay_journal.Recorder.record_action tu_rec ~seat ~action ~expected_ok:ok;
+        assert ok;
+        run_tu (steps + 1))
+  in
+  run_tu 0;
+  assert !did_legacy_turn_up;
+  let tu_j_base =
+    Replay_journal.Recorder.finalize ~events:(Cr_engine.events tu_eng) tu_rec
+  in
+  let tu_legacy =
+    { tu_j_base with public_face_down_ids = false; face_down_id_encoding = None }
+  in
+  let tu_v2_strict =
+    { tu_j_base with
+      public_face_down_ids = true
+    ; face_down_id_encoding =
+        Some Replay_journal.Face_down_id_encoding.Disjoint_public_ids_v2
+    }
+  in
+  assert (Result.is_ok (Replay_journal.verify ~check_invariants:true tu_legacy));
+  assert (Result.is_error (Replay_journal.verify ~check_invariants:true tu_v2_strict))
 ;;

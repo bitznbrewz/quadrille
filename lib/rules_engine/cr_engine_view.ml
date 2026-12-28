@@ -1278,31 +1278,32 @@ let determinize_for_seat
       List.filter ids ~f:is_unrevealed_hidden |> Ids.Card_instance_id.Set.of_list
     | _ -> Ids.Card_instance_id.Set.empty
   in
-  (* Record any unrevealed opponent library/hand cards referenced by a suspended
-     [Graveyard (Move moves)] choice (e.g. Professor Onyx +1) BEFORE sampling so their
-     IDs, zones, and prompt labels can be rebuilt canonically from the determinized
-     zones without leaking private cards or moving sampled hand cards (Review #11 P1 #4). *)
+  (* Record EVERY opponent library/hand card referenced by a suspended [Graveyard]
+     choice ([Move moves] such as Professor Onyx +1, or [Bury (_, cards)] such as
+     Mire Triton / Folio of Fancies Mill) BEFORE sampling — including cards whose
+     identity is revealed (e.g. Future Sight / reveal_card_to_seat), since knowing a
+     card's identity does not reveal its privately chosen destination (Review #11 P1 #4,
+     Review #12 P1 #3, P1 #4). *)
   let orig_gy_move_hidden : (Seat.t * Zone.t) Ids.Card_instance_id.Map.t =
-    match det.pending_continuation with
-    | Some
-        (Await_choice
-           { decision = Zone_choice (Graveyard ({ action = Move moves; _ }, _)); _ }) ->
-      List.fold
+    let move_entries =
+      match det.pending_continuation with
+      | Some
+          (Await_choice
+             { decision = Zone_choice (Graveyard ({ action = Move moves; _ }, _)); _ }) ->
         moves.cards
-        ~init:Ids.Card_instance_id.Map.empty
-        ~f:(fun acc (id, _) ->
-          match find_obj det id with
-          | Some o
-            when (not (Seat.equal o.owner observer))
-                 && (Zone.equal o.zone Library || Zone.equal o.zone Hand)
-                 && (not (Card.Visibility.is_visible_to o.visibility observer))
-                 && (not
-                       (Zone.equal o.zone Library
-                        && (is_publicly_revealed_top_with ~eval o.owner id
-                            || is_temporarily_revealed id))) ->
-            Map.set acc ~key:id ~data:(o.owner, o.zone)
-          | _ -> acc)
-    | _ -> Ids.Card_instance_id.Map.empty
+      | Some
+          (Await_choice
+             { decision = Zone_choice (Graveyard ({ action = Bury (_, cards); _ }, _)); _ })
+        -> cards
+      | _ -> []
+    in
+    List.fold move_entries ~init:Ids.Card_instance_id.Map.empty ~f:(fun acc (id, _) ->
+      match find_obj det id with
+      | Some o
+        when (not (Seat.equal o.owner observer))
+             && (Zone.equal o.zone Library || Zone.equal o.zone Hand) ->
+        Map.set acc ~key:id ~data:(o.owner, o.zone)
+      | _ -> acc)
   in
   (* Helper to remap canonicalized unrevealed opponent face-down physical IDs across
      all engine state structures so swapping opening deck slots (e.g. slot 4 vs slot 62)
@@ -2668,21 +2669,99 @@ let determinize_for_seat
       { coll with picks = new_picks; count }
     | _ -> coll
   in
-  (* Refresh deferred cast frames and simultaneous hand-discard collections stored in
-     [det.pending_steps] and [Sacrifice_payment] / [Move] graveyard-order choices so modal
-     Retrace spells, sacrifice-payment suspensions, and hidden library/hand graveyard moves
-     (e.g. Professor Onyx +1) never carry stale pre-determinization IDs (#09 / Review #8
-     P1 #4, P1 #5, Review #9 P1 #2, Review #11 P1 #4). *)
-  det.pending_steps
-  <- List.map det.pending_steps ~f:(function
-       | Stack_step (Pay_cast c) -> Stack_step (Pay_cast (refresh_cast_frame c))
-       | Stack_step (Commit_cast (c, ord)) ->
-         Stack_step (Commit_cast (refresh_cast_frame c, ord))
-       | Stack_step (Announce_cast c) -> Stack_step (Announce_cast (refresh_cast_frame c))
-       | Effect_step (ctx, Collect_players ({ task = Select task; _ } as coll)) ->
-         let coll' = rebuild_select_picks ctx { coll with task } in
-         Effect_step (ctx, Collect_players { coll' with task = Select task })
-       | other -> other);
+  (* Refresh suspended [Graveyard] ordering choices ([Sacrifice_payment], [Move] such as
+     Professor Onyx +1, and [Bury] such as Mill) BEFORE updating [det.pending_steps] so
+     paired [Record_cards] steps receive the exact canonical remapped IDs (Review #11
+     P1 #4, Review #12 P1 #3, P1 #4). *)
+  let gy_move_id_map = ref Ids.Card_instance_id.Map.empty in
+  let refresh_gy_move_batch
+        ~(round : Zone_frame.graveyards)
+        ~cards
+        ~(move_entries : (Ids.Card_instance_id.t * Zone.t) list)
+        ~wrap_action
+    =
+    let public_moves, hidden_moves =
+      List.partition_map move_entries ~f:(fun (id, dest) ->
+        match Map.find orig_gy_move_hidden id with
+        | Some (owner, orig_zone) -> Second (id, dest, owner, orig_zone)
+        | None -> First (id, dest))
+    in
+    let used = ref (List.map public_moves ~f:fst |> Ids.Card_instance_id.Set.of_list) in
+    let sorted_hidden =
+      List.sort hidden_moves ~compare:(fun (_, d1, s1, z1) (_, d2, s2, z2) ->
+        match Seat.compare s1 s2 with
+        | 0 ->
+          (match Zone.compare z1 z2 with
+           | 0 -> Zone.compare d1 d2
+           | c -> c)
+        | c -> c)
+    in
+    let id_map, new_hidden_rev =
+      List.fold
+        sorted_hidden
+        ~init:(Ids.Card_instance_id.Map.empty, [])
+        ~f:(fun (acc_map, acc_moves) (old_id, dest, owner, orig_zone) ->
+          let p_owner = player det owner in
+          let pool =
+            match orig_zone with
+            | Library -> p_owner.library
+            | Hand -> p_owner.hand
+            | Battlefield
+            | Graveyard
+            | Exile
+            | Stack
+            | Command
+            | Outside_game
+            | Attraction_deck
+            | Junkyard
+            | Wishboard -> []
+          in
+          match List.find pool ~f:(fun cid -> not (Set.mem !used cid)) with
+          | Some new_id ->
+            used := Set.add !used new_id;
+            Map.set acc_map ~key:old_id ~data:new_id, (new_id, dest) :: acc_moves
+          | None -> acc_map, (old_id, dest) :: acc_moves)
+    in
+    gy_move_id_map := id_map;
+    let new_entries = public_moves @ List.rev new_hidden_rev in
+    let remap_gy_ids ids =
+      let pub_ids, hid_ids =
+        List.partition_tf ids ~f:(fun id -> not (Map.mem orig_gy_move_hidden id))
+      in
+      let remapped_hid =
+        List.map hid_ids ~f:(fun id -> Map.find id_map id |> Option.value ~default:id)
+        |> List.sort ~compare:Ids.Card_instance_id.compare
+      in
+      pub_ids @ remapped_hid
+    in
+    let new_cards = remap_gy_ids cards in
+    let new_groups = List.map round.groups ~f:(fun (s, ids) -> s, remap_gy_ids ids) in
+    let new_orders = List.map round.orders ~f:(fun (s, ids) -> s, remap_gy_ids ids) in
+    let new_announced = if Map.is_empty id_map then round.announced else [] in
+    (match det.pending_prompt with
+     | Some (prompt_seat, Choose_options _) when not (Seat.equal prompt_seat observer) ->
+       let opts =
+         List.map (List.rev new_cards) ~f:(fun id ->
+           sprintf
+             "%s (#%d)"
+             (Cr_object.physical_name (obj_exn det id))
+             (Ids.Card_instance_id.to_int id))
+       in
+       let n_cards = List.length new_cards in
+       update_choose_options
+         prompt_seat
+         ~header:"Order your cards in the graveyard, top first."
+         ~min:n_cards
+         ~max:n_cards
+         opts
+     | _ -> ());
+    ( { Zone_frame.action = wrap_action new_entries
+      ; announced = new_announced
+      ; orders = new_orders
+      ; groups = new_groups
+      }
+    , new_cards )
+  in
   det.pending_continuation
   <- Option.map det.pending_continuation ~f:(function
        | Await_choice
@@ -2708,104 +2787,55 @@ let determinize_for_seat
                Zone_choice (Graveyard (({ action = Move moves; _ } as round), cards))
            }
          when not (Map.is_empty orig_gy_move_hidden) ->
-         let public_moves, hidden_moves =
-           List.partition_map moves.cards ~f:(fun (id, dest) ->
-             match Map.find orig_gy_move_hidden id with
-             | Some (owner, orig_zone) -> Second (id, dest, owner, orig_zone)
-             | None -> First (id, dest))
+         let new_round, new_cards =
+           refresh_gy_move_batch
+             ~round
+             ~cards
+             ~move_entries:moves.cards
+             ~wrap_action:(fun cards -> Move { moves with cards })
          in
-         let used =
-           ref
-             (List.map public_moves ~f:fst |> Ids.Card_instance_id.Set.of_list)
-         in
-         let sorted_hidden =
-           List.sort
-             hidden_moves
-             ~compare:(fun (_, d1, s1, z1) (_, d2, s2, z2) ->
-               match Seat.compare s1 s2 with
-               | 0 ->
-                 (match Zone.compare z1 z2 with
-                  | 0 -> Zone.compare d1 d2
-                  | c -> c)
-               | c -> c)
-         in
-         let id_map, new_hidden_rev =
-           List.fold
-             sorted_hidden
-             ~init:(Ids.Card_instance_id.Map.empty, [])
-             ~f:(fun (acc_map, acc_moves) (old_id, dest, owner, orig_zone) ->
-               let p_owner = player det owner in
-               let pool =
-                 match orig_zone with
-                 | Library -> p_owner.library
-                 | Hand -> p_owner.hand
-                 | Battlefield
-                 | Graveyard
-                 | Exile
-                 | Stack
-                 | Command
-                 | Outside_game
-                 | Attraction_deck
-                 | Junkyard
-                 | Wishboard -> []
-               in
-               match List.find pool ~f:(fun cid -> not (Set.mem !used cid)) with
-               | Some new_id ->
-                 used := Set.add !used new_id;
-                 Map.set acc_map ~key:old_id ~data:new_id, (new_id, dest) :: acc_moves
-               | None -> acc_map, (old_id, dest) :: acc_moves)
-         in
-         let new_moves =
-           { moves with cards = public_moves @ List.rev new_hidden_rev }
-         in
-         let remap_gy_ids ids =
-           let pub_ids, hid_ids =
-             List.partition_tf ids ~f:(fun id -> not (Map.mem orig_gy_move_hidden id))
-           in
-           let remapped_hid =
-             List.map hid_ids ~f:(fun id -> Map.find id_map id |> Option.value ~default:id)
-             |> List.sort ~compare:Ids.Card_instance_id.compare
-           in
-           pub_ids @ remapped_hid
-         in
-         let new_cards = remap_gy_ids cards in
-         let new_groups =
-           List.map round.groups ~f:(fun (s, ids) -> s, remap_gy_ids ids)
-         in
-         let new_orders =
-           List.map round.orders ~f:(fun (s, ids) -> s, remap_gy_ids ids)
-         in
-         let new_announced = if Map.is_empty id_map then round.announced else [] in
-         (match det.pending_prompt with
-          | Some (prompt_seat, Choose_options _)
-            when not (Seat.equal prompt_seat observer) ->
-            let opts =
-              List.map (List.rev new_cards) ~f:(fun id ->
-                sprintf
-                  "%s (#%d)"
-                  (Cr_object.physical_name (obj_exn det id))
-                  (Ids.Card_instance_id.to_int id))
-            in
-            let n_cards = List.length new_cards in
-            update_choose_options
-              prompt_seat
-              ~header:"Order your cards in the graveyard, top first."
-              ~min:n_cards
-              ~max:n_cards
-              opts
-          | _ -> ());
          Await_choice
+           { origin; decision = Zone_choice (Graveyard (new_round, new_cards)) }
+       | Await_choice
            { origin
            ; decision =
                Zone_choice
-                 (Graveyard
-                    ( { action = Move new_moves
-                      ; announced = new_announced
-                      ; orders = new_orders
-                      ; groups = new_groups
-                      }
-                    , new_cards ))
+                 (Graveyard (({ action = Bury (bury_act, bury_cards); _ } as round), cards))
            }
+         when not (Map.is_empty orig_gy_move_hidden) ->
+         let new_round, new_cards =
+           refresh_gy_move_batch
+             ~round
+             ~cards
+             ~move_entries:bury_cards
+             ~wrap_action:(fun cards -> Bury (bury_act, cards))
+         in
+         Await_choice
+           { origin; decision = Zone_choice (Graveyard (new_round, new_cards)) }
+       | other -> other);
+  (* Refresh deferred cast frames, simultaneous hand-discard collections, and paired
+     [Record_cards] steps stored in [det.pending_steps] (#09 / Review #8 P1 #4, P1 #5,
+     Review #9 P1 #2, Review #12 P1 #3). *)
+  det.pending_steps
+  <- List.map det.pending_steps ~f:(function
+       | Stack_step (Pay_cast c) -> Stack_step (Pay_cast (refresh_cast_frame c))
+       | Stack_step (Commit_cast (c, ord)) ->
+         Stack_step (Commit_cast (refresh_cast_frame c, ord))
+       | Stack_step (Announce_cast c) -> Stack_step (Announce_cast (refresh_cast_frame c))
+       | Effect_step (ctx, Collect_players ({ task = Select task; _ } as coll)) ->
+         let coll' = rebuild_select_picks ctx { coll with task } in
+         Effect_step (ctx, Collect_players { coll' with task = Select task })
+       | Effect_step (ctx, Record_cards rec_ids)
+         when not (Map.is_empty !gy_move_id_map) ->
+         let pub_ids, hid_ids =
+           List.partition_tf rec_ids ~f:(fun id -> not (Map.mem orig_gy_move_hidden id))
+         in
+         let remapped_hid =
+           List.map hid_ids ~f:(fun id ->
+             Map.find !gy_move_id_map id |> Option.value ~default:id)
+           |> List.sort ~compare:Ids.Card_instance_id.compare
+         in
+         Effect_step (ctx, Record_cards (pub_ids @ remapped_hid))
        | other -> other);
   (match det.opening, det.pending_prompt with
    | Some op, _ -> det.pending_prompt <- first_opening_prompt det op
@@ -3343,7 +3373,8 @@ let determinize_for_seat
                <- Option.map det.resolving_stack_context ~f:(fun rctx ->
                     { rctx with
                       previous =
-                        Option.map rctx.previous ~f:(fun prev -> { prev with count = 0 })
+                        Option.map rctx.previous ~f:(fun prev ->
+                          { prev with count = 0; maximum = 0 })
                     });
                det.pending_continuation
                <- Some
@@ -3383,70 +3414,17 @@ let determinize_for_seat
            in
            let face_matches_object (o : Cr_object.t) (face : Dsl.Face_def.selected) =
              let front = Cr_object.For_view.oracle o in
-             match face.kind with
-             | Primary -> Card.Oracle_card.equal front face.oracle
-             | Split_half ->
-               (match (lookup_def det front).faces with
-                | Split { other; _ } ->
-                  Card.Oracle_card.equal
-                    (Dsl.Face_def.alternate front Split_half other).oracle
-                    face.oracle
-                | Single
-                | Transforming _
-                | Modal_spell _
-                | Adventure _
-                | Prepare _
-                | Modal_land _
-                | Disguisable _ -> false)
-             | Adventure_spell ->
-               (match (lookup_def det front).faces with
-                | Adventure other ->
-                  Card.Oracle_card.equal
-                    (Dsl.Face_def.alternate front Adventure_spell other).oracle
-                    face.oracle
-                | Single
-                | Transforming _
-                | Split _
-                | Modal_spell _
-                | Prepare _
-                | Modal_land _
-                | Disguisable _ -> false)
-             | Prepared_spell ->
-               (match (lookup_def det front).faces with
-                | Prepare other ->
-                  Card.Oracle_card.equal
-                    (Dsl.Face_def.alternate front Prepared_spell other).oracle
-                    face.oracle
-                | Single
-                | Transforming _
-                | Split _
-                | Modal_spell _
-                | Adventure _
-                | Modal_land _
-                | Disguisable _ -> false)
-             | Mdfc_back ->
-               (match (lookup_def det front).faces with
-                | Modal_spell other ->
-                  Card.Oracle_card.equal
-                    (Dsl.Face_def.alternate front Mdfc_back other).oracle
-                    face.oracle
-                | Single
-                | Transforming _
-                | Split _
-                | Adventure _
-                | Prepare _
-                | Modal_land _
-                | Disguisable _ -> false)
-             | Face_down_disguise ->
-               (match (lookup_def det front).faces with
-                | Disguisable _ -> true
-                | Single
-                | Transforming _
-                | Split _
-                | Modal_spell _
-                | Adventure _
-                | Prepare _
-                | Modal_land _ -> false)
+             let def = lookup_def det front in
+             List.exists (Dsl.Card_def.cast_faces def front) ~f:(fun (sel, _) ->
+               Poly.equal sel.kind face.kind
+               && Card.Oracle_card.equal sel.oracle face.oracle)
+             ||
+             match def.faces, face.kind with
+             | Prepare other, Prepared_spell ->
+               Card.Oracle_card.equal
+                 (Dsl.Face_def.alternate front Prepared_spell other).oracle
+                 face.oracle
+             | _ -> false
            in
            let plan_is_valid (plan : Dsl.Cast_plan.t) =
              (not (Set.mem orig_hidden_cast_plan_ids plan.obj_id))
@@ -3487,70 +3465,17 @@ let determinize_for_seat
            in
            let face_matches_object (o : Cr_object.t) (face : Dsl.Face_def.selected) =
              let front = Cr_object.For_view.oracle o in
-             match face.kind with
-             | Primary -> Card.Oracle_card.equal front face.oracle
-             | Split_half ->
-               (match (lookup_def det front).faces with
-                | Split { other; _ } ->
-                  Card.Oracle_card.equal
-                    (Dsl.Face_def.alternate front Split_half other).oracle
-                    face.oracle
-                | Single
-                | Transforming _
-                | Modal_spell _
-                | Adventure _
-                | Prepare _
-                | Modal_land _
-                | Disguisable _ -> false)
-             | Adventure_spell ->
-               (match (lookup_def det front).faces with
-                | Adventure other ->
-                  Card.Oracle_card.equal
-                    (Dsl.Face_def.alternate front Adventure_spell other).oracle
-                    face.oracle
-                | Single
-                | Transforming _
-                | Split _
-                | Modal_spell _
-                | Prepare _
-                | Modal_land _
-                | Disguisable _ -> false)
-             | Prepared_spell ->
-               (match (lookup_def det front).faces with
-                | Prepare other ->
-                  Card.Oracle_card.equal
-                    (Dsl.Face_def.alternate front Prepared_spell other).oracle
-                    face.oracle
-                | Single
-                | Transforming _
-                | Split _
-                | Modal_spell _
-                | Adventure _
-                | Modal_land _
-                | Disguisable _ -> false)
-             | Mdfc_back ->
-               (match (lookup_def det front).faces with
-                | Modal_spell other ->
-                  Card.Oracle_card.equal
-                    (Dsl.Face_def.alternate front Mdfc_back other).oracle
-                    face.oracle
-                | Single
-                | Transforming _
-                | Split _
-                | Adventure _
-                | Prepare _
-                | Modal_land _
-                | Disguisable _ -> false)
-             | Face_down_disguise ->
-               (match (lookup_def det front).faces with
-                | Disguisable _ -> true
-                | Single
-                | Transforming _
-                | Split _
-                | Modal_spell _
-                | Adventure _
-                | Prepare _
-                | Modal_land _ -> false)
+             let def = lookup_def det front in
+             List.exists (Dsl.Card_def.cast_faces def front) ~f:(fun (sel, _) ->
+               Poly.equal sel.kind face.kind
+               && Card.Oracle_card.equal sel.oracle face.oracle)
+             ||
+             match def.faces, face.kind with
+             | Prepare other, Prepared_spell ->
+               Card.Oracle_card.equal
+                 (Dsl.Face_def.alternate front Prepared_spell other).oracle
+                 face.oracle
+             | _ -> false
            in
            let plan_is_valid (plan : Dsl.Cast_plan.t) =
              (not (Set.mem orig_hidden_cast_plan_ids plan.obj_id))
@@ -3668,7 +3593,8 @@ let determinize_for_seat
             <- Option.map det.resolving_stack_context ~f:(fun rctx ->
                  { rctx with
                    previous =
-                     Option.map rctx.previous ~f:(fun prev -> { prev with count = 0 })
+                     Option.map rctx.previous ~f:(fun prev ->
+                       { prev with count = 0; maximum = 0 })
                  });
             det.pending_continuation
             <- Some

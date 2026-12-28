@@ -847,7 +847,9 @@ let apply_action_inner t seat (action : Action.t) =
            start_x_action t ~seat (Cast (plan, leave_open))
          | Some (Int_activate_ability ({ kind = Turn_face_up; _ } as plan)) ->
            let leave_open =
-             Option.value_map mana_constraint ~default:[] ~f:(fun m -> m.leave_open)
+             if t.legacy_pre_track_b_rules
+             then []
+             else Option.value_map mana_constraint ~default:[] ~f:(fun m -> m.leave_open)
            in
            start_x_action t ~seat (Activate (plan, leave_open))
          | Some (Int_activate_ability plan) -> start_x_action t ~seat (Activate (plan, [])))
@@ -1041,6 +1043,7 @@ let apply_live_action t seat action =
   let before = checkpoint t in
   let prompt = t.pending_prompt in
   let priority_choices = t.pending_internal_choices in
+  let prev_reveals = t.temporary_reveals in
   clear_temporary_reveals t;
   let result =
     match t.opening with
@@ -1055,6 +1058,23 @@ let apply_live_action t seat action =
         copy so even a cold cache stays identical after a rejected action. *)
      if t.check_invariants then invariant { t with eval_cache = t.eval_cache }
    | Ok () ->
+     (* CR 601.2a: If a temporarily revealed library card (e.g. Jadzi's [Reveal_top])
+        was just accepted for casting and suspended at a nested [Choose_x] or
+        [Sacrifice_for_cost] decision while still in the library, carry its public
+        reveal provenance forward until the spell leaves the library (Review #12 P1 #5). *)
+     (match t.pending_continuation with
+      | Some (Choose_x { action = Cast (plan, _); _ })
+      | Some (Await_choice { decision = Stack_choice (Sacrifice_for_cost (plan, _, _)); _ })
+        ->
+        (match find_obj t plan.obj_id with
+         | Some card
+           when Zone.equal card.zone Library
+                && List.exists prev_reveals ~f:(fun (rid, stamp, _) ->
+                  Ids.Card_instance_id.equal rid plan.obj_id
+                  && Timestamp.equal stamp card.timestamp) ->
+           reveal_for_decision t plan.obj_id
+         | _ -> ())
+      | _ -> ());
      t.prompt_reported <- false;
      (* CR 733.3–4. Voluntary decisions interrupt a mandatory sequence. Both forms of
         passing and rejected inputs preserve its history. *)

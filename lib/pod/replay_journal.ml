@@ -135,6 +135,8 @@ type t =
       [@default false] [@sexp_drop_default.equal] [@yojson.default false]
   ; face_down_id_encoding : Face_down_id_encoding.t option
       [@sexp.default None] [@yojson.default None]
+  ; legacy_pre_track_b_until_step : int option
+      [@sexp.option] [@yojson.default None]
   ; extra_defs : (string * Cr_card_dsl.Card_def.t) list
       [@sexp.default []] [@yojson.default []]
   ; decks : (Seat.t * Deck.t) list
@@ -158,6 +160,7 @@ module Recorder = struct
     ; opening_mulligans : bool
     ; mutable extra_defs : (string * Cr_card_dsl.Card_def.t) list
     ; mutable face_down_id_encoding : Face_down_id_encoding.t
+    ; mutable legacy_pre_track_b_until_step : int option
     ; decks : (Seat.t * Deck.t) list
     ; mutable steps_rev : Recorded_step.t list
     }
@@ -178,6 +181,7 @@ module Recorder = struct
     ; opening_mulligans
     ; extra_defs = []
     ; face_down_id_encoding = Face_down_id_encoding.Disjoint_public_ids_v2
+    ; legacy_pre_track_b_until_step = None
     ; decks
     ; steps_rev = []
     }
@@ -187,6 +191,10 @@ module Recorder = struct
   ;;
 
   let set_face_down_id_encoding t encoding = t.face_down_id_encoding <- encoding
+  ;;
+
+  let set_legacy_pre_track_b_until_step t cutoff =
+    t.legacy_pre_track_b_until_step <- cutoff
   ;;
 
   let push t step = t.steps_rev <- step :: t.steps_rev
@@ -227,6 +235,7 @@ module Recorder = struct
     ; public_face_down_ids =
         not (Face_down_id_encoding.equal t.face_down_id_encoding Physical_legacy)
     ; face_down_id_encoding = Some t.face_down_id_encoding
+    ; legacy_pre_track_b_until_step = t.legacy_pre_track_b_until_step
     ; extra_defs = Option.value extra_defs ~default:t.extra_defs
     ; decks = t.decks
     ; steps
@@ -570,11 +579,16 @@ let apply_recorded_step
 
 let verify_with_encoding
       ?(check_invariants = true)
-      ?(legacy_pre_track_b = false)
+      ?legacy_pre_track_b_until_step
       (encoding : Face_down_id_encoding.t)
       (journal : t)
   : (Verify_report.t, string) Result.t
   =
+  let legacy_cutoff =
+    match legacy_pre_track_b_until_step with
+    | Some _ as explicit -> explicit
+    | None -> journal.legacy_pre_track_b_until_step
+  in
   let extra_defs =
     List.fold journal.extra_defs ~init:String.Map.empty ~f:(fun acc (k, def) ->
       Map.set acc ~key:k ~data:def)
@@ -606,7 +620,7 @@ let verify_with_encoding
       | Disjoint_public_ids_v2 -> None
     in
     Cr_engine.Inspect.set_record_legacy_summaries engine legacy_summary_mode;
-    Cr_engine.Inspect.set_legacy_pre_track_b_rules engine legacy_pre_track_b;
+    let total_steps = List.length journal.steps in
     let public_face_down_ids =
       match encoding with
       | Physical_legacy -> false
@@ -620,6 +634,10 @@ let verify_with_encoding
     let rec run_steps idx = function
       | [] -> Ok ()
       | step :: rest ->
+        let legacy_now =
+          Option.exists legacy_cutoff ~f:(fun cutoff -> idx < cutoff)
+        in
+        Cr_engine.Inspect.set_legacy_pre_track_b_rules engine legacy_now;
         (match
            apply_recorded_step
              ~round_mulligans:journal.round_mulligans
@@ -635,6 +653,10 @@ let verify_with_encoding
     (match run_steps 0 journal.steps with
      | Error _ as err -> err
      | Ok () ->
+       let legacy_finalize =
+         Option.exists legacy_cutoff ~f:(fun cutoff -> total_steps <= cutoff)
+       in
+       Cr_engine.Inspect.set_legacy_pre_track_b_rules engine legacy_finalize;
        let final_step_res =
          try
            match journal.expected_outcome with
@@ -790,7 +812,7 @@ let verify ?(check_invariants = true) (journal : t) : (Verify_report.t, string) 
            (match
               verify_with_encoding
                 ~check_invariants
-                ~legacy_pre_track_b:true
+                ~legacy_pre_track_b_until_step:(List.length journal.steps)
                 Physical_legacy
                 journal
             with

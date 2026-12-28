@@ -4459,3 +4459,412 @@ let%test_unit "Review #11: buried reveal position, Onyx count & GY order, dice e
   let m_256 = measure_mill_alloc 256 in
   assert (Float.(m_256 /. Float.max 1.0 m_128 < 2.8))
 ;;
+
+let%test_unit "Review #12: Mill Bury/Record_cards determinization, Onyx+Future Sight \
+               destination erasure, accepted Jadzi nested X/Sacrifice, split front face, \
+               Previous_max_count decline, and O(N) Mill with Bloodchief Ascension + \
+               Psychosis Crawler"
+  =
+  let card = from_catalog in
+  let rec resolve_until_choose t =
+    match decision t with
+    | _, Choose_options _ -> ()
+    | s, Priority _ ->
+      pass t s;
+      resolve_until_choose t
+    | _, other ->
+      failwithf
+        "Expected Priority or Choose_options, got %s"
+        (Sexp.to_string (Action.Prompt_kind.sexp_of_t other))
+        ()
+  in
+  let rec resolve_stack t =
+    match decision t with
+    | _, Priority _ when List.is_empty (I.stack_labels t) -> ()
+    | s, Priority _ ->
+      pass t s;
+      resolve_stack t
+    | _, other ->
+      failwithf
+        "Expected Priority while resolving stack, got %s"
+        (Sexp.to_string (Action.Prompt_kind.sexp_of_t other))
+        ()
+  in
+  let sample_all_plains ~seat:_ ~unknown_hand_count ~unknown_library_count ~rng:_ =
+    ( List.init unknown_hand_count ~f:(fun _ -> card "Plains")
+    , List.init unknown_library_count ~f:(fun _ -> card "Plains") )
+  in
+  (* P1 #3a: Mire Triton Mill 2 suspends on Bury(To_graveyard, ...); determinization
+     scrubs real library cards from prompt, moves the sampled top-2 library IDs into
+     graveyard (not old pre-sampling IDs), updates Record_cards, and yields bit-identical
+     snapshots across swapped library tops. *)
+  let make_mire_triton_world swap =
+    let t = engine () in
+    Cr_engine.set_check_invariants t true;
+    if swap
+    then (
+      ignore
+        (I.put_on_top_of_library t ~owner:Seat_0 (card "Lightning Bolt") : Cr_object.t);
+      ignore
+        (I.put_on_top_of_library t ~owner:Seat_0 (card "Grizzly Bears") : Cr_object.t))
+    else (
+      ignore
+        (I.put_on_top_of_library t ~owner:Seat_0 (card "Grizzly Bears") : Cr_object.t);
+      ignore
+        (I.put_on_top_of_library t ~owner:Seat_0 (card "Lightning Bolt") : Cr_object.t));
+    let mt = I.put_in_hand t ~owner:Seat_0 (card "Mire Triton") in
+    I.add_mana t Seat_0 (Color B) 1;
+    I.add_mana t Seat_0 Colorless 1;
+    I.set_phase t ~active:Seat_0 Precombat_main;
+    A.activate t mt "Mire Triton";
+    resolve_until_choose t;
+    let view = Cr_engine.project_for_seat t Seat_1 in
+    let det =
+      Cr_engine.determinize_for_seat
+        t
+        ~observer:Seat_1
+        ~seed:37
+        ~sample_opponent_cards:sample_all_plains
+    in
+    Cr_engine.invariant det;
+    let top2_ids = List.take (I.library det Seat_0) 2 |> List.map ~f:(fun o -> o.id) in
+    (match I.pending_prompt det with
+     | Some (Seat_0, Choose_options { options; _ }) ->
+       [%test_eq: int] 2 (List.length options);
+       List.iter options ~f:(fun opt ->
+         assert (not (String.is_substring opt ~substring:"Grizzly Bears"));
+         assert (not (String.is_substring opt ~substring:"Lightning Bolt")))
+     | other ->
+       failwithf
+         "Expected Seat_0 Mire Triton graveyard order prompt, got %s"
+         (Sexp.to_string ([%sexp_of: (Seat.t * Action.Prompt_kind.t) option] other))
+         ());
+    let snap_before = I.gameplay_snapshot det in
+    let h0 = List.length (I.hand det Seat_0) in
+    let l0 = List.length (I.library det Seat_0) in
+    act det Seat_0 (Choose_option_indices [ 0; 1 ]);
+    Cr_engine.invariant det;
+    [%test_eq: int] h0 (List.length (I.hand det Seat_0));
+    [%test_eq: int] (l0 - 2) (List.length (I.library det Seat_0));
+    let gy_ids = List.map (I.graveyard det Seat_0) ~f:(fun o -> o.id) in
+    List.iter top2_ids ~f:(fun tid ->
+      assert (List.mem gy_ids tid ~equal:Ids.Card_instance_id.equal));
+    view, snap_before
+  in
+  let v_mt1, snap_mt1 = make_mire_triton_world false in
+  let v_mt2, snap_mt2 = make_mire_triton_world true in
+  [%test_eq: View.Seat_view.t] v_mt1 v_mt2;
+  [%test_eq: Sexp.t] snap_mt1 snap_mt2;
+  (* P1 #3b: Folio of Fancies milling 7 keeps Seat_1's hand count intact (7 -> 7) and
+     decreases Seat_1's library by exactly 7. *)
+  let t_folio = engine () in
+  Cr_engine.set_check_invariants t_folio true;
+  let folio = I.put_on_battlefield t_folio ~owner:Seat_0 (card "Folio of Fancies") in
+  I.add_mana t_folio Seat_0 (Color U) 1;
+  I.add_mana t_folio Seat_0 Colorless 2;
+  I.set_phase t_folio ~active:Seat_0 Precombat_main;
+  A.activate t_folio folio "mill";
+  resolve_until_choose t_folio;
+  let det_folio =
+    Cr_engine.determinize_for_seat
+      t_folio
+      ~observer:Seat_0
+      ~seed:37
+      ~sample_opponent_cards:sample_all_plains
+  in
+  Cr_engine.invariant det_folio;
+  let s1_hand_before = List.length (I.hand det_folio Seat_1) in
+  let s1_lib_before = List.length (I.library det_folio Seat_1) in
+  let rec finish_folio steps =
+    if steps <= 0
+    then ()
+    else (
+      match I.pending_prompt det_folio with
+      | Some (seat, Choose_options { min_choices; _ }) ->
+        act det_folio seat (Choose_option_indices (List.init min_choices ~f:Fn.id));
+        finish_folio (steps - 1)
+      | _ -> ())
+  in
+  finish_folio 8;
+  Cr_engine.invariant det_folio;
+  [%test_eq: int] s1_hand_before (List.length (I.hand det_folio Seat_1));
+  [%test_eq: int]
+    (s1_lib_before - s1_hand_before)
+    (List.length (I.library det_folio Seat_1));
+  (* P1 #4: Professor Onyx +1 with Future Sight (Sol Ring on top) erases Seat_0's private
+     choice of whether Sol Ring went to hand or graveyard — paired worlds produce
+     bit-identical views, prompts, and snapshots. *)
+  let make_onyx_fs_world pick_idx =
+    let t = engine () in
+    Cr_engine.set_check_invariants t true;
+    ignore (I.put_on_battlefield t ~owner:Seat_0 (card "Future Sight") : Cr_object.t);
+    let onyx = I.put_in_hand t ~owner:Seat_0 (card "Professor Onyx") in
+    I.add_mana t Seat_0 (Color B) 2;
+    I.add_mana t Seat_0 Colorless 4;
+    I.set_phase t ~active:Seat_0 Precombat_main;
+    A.activate t onyx "Professor Onyx";
+    resolve_stack t;
+    ignore
+      (I.put_on_top_of_library t ~owner:Seat_0 (card "Folio of Fancies") : Cr_object.t);
+    ignore (I.put_on_top_of_library t ~owner:Seat_0 (card "Coveted Falcon") : Cr_object.t);
+    ignore
+      (I.put_on_top_of_library t ~owner:Seat_0 (find_playgroup "Sol Ring") : Cr_object.t);
+    A.activate t onyx "+1";
+    resolve_until_choose t;
+    act t Seat_0 (Choose_option_indices [ pick_idx ]);
+    let view = Cr_engine.project_for_seat t Seat_1 in
+    let det =
+      Cr_engine.determinize_for_seat
+        t
+        ~observer:Seat_1
+        ~seed:37
+        ~sample_opponent_cards:sample_all_plains
+    in
+    Cr_engine.invariant det;
+    let prompt_opts =
+      match I.pending_prompt det with
+      | Some (Seat_0, Choose_options { options; _ }) -> options
+      | _ -> failwith "Expected Onyx+Future Sight graveyard order prompt"
+    in
+    view, prompt_opts, I.gameplay_snapshot det
+  in
+  let v_ofs0, opts_ofs0, snap_ofs0 = make_onyx_fs_world 0 in
+  let v_ofs1, opts_ofs1, snap_ofs1 = make_onyx_fs_world 1 in
+  [%test_eq: View.Seat_view.t] v_ofs0 v_ofs1;
+  [%test_eq: string list] opts_ofs0 opts_ofs1;
+  [%test_eq: Sexp.t] snap_ofs0 snap_ofs1;
+  (* P1 #5a: Accepted Jadzi -> Toxic Deluge carries public library-cast provenance into
+     Choose_x for BOTH opponent (preserves Choose_x and casts Toxic Deluge onto stack) and
+     owner (keeps Toxic Deluge on top of library). *)
+  let t_jtd = engine () in
+  Cr_engine.set_check_invariants t_jtd true;
+  ignore
+    (I.put_on_battlefield t_jtd ~owner:Seat_0 (card "Jadzi, Oracle of Arcavios")
+     : Cr_object.t);
+  ignore (I.put_on_top_of_library t_jtd ~owner:Seat_0 (card "Toxic Deluge") : Cr_object.t);
+  let bolt_jtd = I.put_in_hand t_jtd ~owner:Seat_0 (card "Lightning Bolt") in
+  I.add_mana t_jtd Seat_0 (Color R) 1;
+  I.add_mana t_jtd Seat_0 Colorless 1;
+  I.set_phase t_jtd ~active:Seat_0 Precombat_main;
+  A.activate t_jtd ~target:(Action.Target.Player Seat_1) bolt_jtd "Lightning Bolt";
+  resolve_until_choose t_jtd;
+  (* Accept casting Toxic Deluge (index 1) -> suspends at Choose_x. *)
+  act t_jtd Seat_0 (Choose_option_indices [ 1 ]);
+  let live_jtd_opts =
+    match I.pending_prompt t_jtd with
+    | Some (Seat_0, Choose_options { options; _ }) -> options
+    | _ -> failwith "Expected live Jadzi Toxic Deluge Choose_x prompt"
+  in
+  let det_jtd_opp =
+    Cr_engine.determinize_for_seat
+      t_jtd
+      ~observer:Seat_1
+      ~seed:37
+      ~sample_opponent_cards:sample_all_plains
+  in
+  Cr_engine.invariant det_jtd_opp;
+  (match I.pending_prompt det_jtd_opp with
+   | Some (Seat_0, Choose_options { options; _ }) ->
+     [%test_eq: string list] live_jtd_opts options;
+     act det_jtd_opp Seat_0 (Choose_option_indices [ 0 ]);
+     Cr_engine.invariant det_jtd_opp;
+     assert (
+       List.exists (I.stack_labels det_jtd_opp) ~f:(fun lbl ->
+         String.is_substring lbl ~substring:"Toxic Deluge"))
+   | _ -> failwith "Expected opponent det to preserve Jadzi Toxic Deluge Choose_x");
+  let det_jtd_own =
+    Cr_engine.determinize_for_seat
+      t_jtd
+      ~observer:Seat_0
+      ~seed:37
+      ~sample_opponent_cards:sample_all_plains
+  in
+  Cr_engine.invariant det_jtd_own;
+  [%test_eq: string]
+    "Toxic Deluge"
+    (Cr_object.physical_name (List.hd_exn (I.library det_jtd_own Seat_0)));
+  (* P1 #5b: Accepted Jadzi -> Extus MDFC back face (Awaken the Blood Avatar) carries
+     public provenance into Sacrifice_for_cost for opponent determinization. *)
+  let t_jaw = engine () in
+  Cr_engine.set_check_invariants t_jaw true;
+  ignore
+    (I.put_on_battlefield t_jaw ~owner:Seat_0 (card "Jadzi, Oracle of Arcavios")
+     : Cr_object.t);
+  ignore (I.put_on_battlefield t_jaw ~owner:Seat_0 (card "Grizzly Bears") : Cr_object.t);
+  ignore
+    (I.put_on_top_of_library
+       t_jaw
+       ~owner:Seat_0
+       (card "Extus, Oriq Overlord // Awaken the Blood Avatar")
+     : Cr_object.t);
+  let bolt_jaw = I.put_in_hand t_jaw ~owner:Seat_0 (card "Lightning Bolt") in
+  I.add_mana t_jaw Seat_0 (Color R) 1;
+  I.add_mana t_jaw Seat_0 Colorless 1;
+  I.set_phase t_jaw ~active:Seat_0 Precombat_main;
+  A.activate t_jaw ~target:(Action.Target.Player Seat_1) bolt_jaw "Lightning Bolt";
+  resolve_until_choose t_jaw;
+  (match decision t_jaw with
+   | Seat_0, Choose_options { options; _ } ->
+     let aw_idx =
+       List.findi_exn options ~f:(fun _ o ->
+         String.is_substring o ~substring:"Awaken the Blood Avatar")
+       |> fst
+     in
+     act t_jaw Seat_0 (Choose_option_indices [ aw_idx ])
+   | _ -> failwith "Expected Jadzi Awaken the Blood Avatar offer");
+  let live_jaw_opts =
+    match I.pending_prompt t_jaw with
+    | Some (Seat_0, Choose_options { options; _ }) -> options
+    | _ -> failwith "Expected live Awaken Sacrifice_for_cost prompt"
+  in
+  let det_jaw_opp =
+    Cr_engine.determinize_for_seat
+      t_jaw
+      ~observer:Seat_1
+      ~seed:37
+      ~sample_opponent_cards:sample_all_plains
+  in
+  Cr_engine.invariant det_jaw_opp;
+  (match I.pending_prompt det_jaw_opp with
+   | Some (Seat_0, Choose_options { options; _ }) ->
+     [%test_eq: string list] live_jaw_opts options
+   | _ -> failwith "Expected opponent det to preserve Awaken Sacrifice_for_cost");
+  (* P2 #6: Split-card primary face (Revival // Revenge) survives Jadzi determinization at
+     its exact index via canonical [Card_def.cast_faces]. *)
+  let t_rev = engine () in
+  Cr_engine.set_check_invariants t_rev true;
+  ignore
+    (I.put_on_battlefield t_rev ~owner:Seat_0 (card "Jadzi, Oracle of Arcavios")
+     : Cr_object.t);
+  ignore (I.put_in_graveyard t_rev ~owner:Seat_0 (card "Grizzly Bears") : Cr_object.t);
+  ignore
+    (I.put_on_top_of_library t_rev ~owner:Seat_0 (card "Revival // Revenge")
+     : Cr_object.t);
+  let bolt_rev = I.put_in_hand t_rev ~owner:Seat_0 (card "Lightning Bolt") in
+  I.add_mana t_rev Seat_0 (Color R) 1;
+  I.add_mana t_rev Seat_0 Colorless 1;
+  I.set_phase t_rev ~active:Seat_0 Precombat_main;
+  A.activate t_rev ~target:(Action.Target.Player Seat_1) bolt_rev "Lightning Bolt";
+  resolve_until_choose t_rev;
+  let live_rev_opts =
+    match I.pending_prompt t_rev with
+    | Some (Seat_0, Choose_options { options; _ }) -> options
+    | _ -> failwith "Expected live Revival // Revenge Jadzi offer"
+  in
+  let det_rev =
+    Cr_engine.determinize_for_seat
+      t_rev
+      ~observer:Seat_1
+      ~seed:37
+      ~sample_opponent_cards:sample_all_plains
+  in
+  Cr_engine.invariant det_rev;
+  (match I.pending_prompt det_rev with
+   | Some (Seat_0, Choose_options { options; _ }) ->
+     [%test_eq: string list] live_rev_opts options;
+     assert (List.exists options ~f:(fun o -> String.is_substring o ~substring:"Revival"))
+   | _ -> failwith "Expected Revival primary split face preserved in det");
+  (* P2 #7: Nested hidden Choose_x decline resets BOTH count and maximum so
+     [Gain_life (Controller, Previous_max_count)] yields 40 life (matching normal
+     decline). *)
+  let cast_max_oracle =
+    Cr_rules_test.mk_card ~types:[ Sorcery ] ~colored:[ U ] "Cast Or Gain Max"
+  in
+  let cast_max_def =
+    { (Dsl.Card_def.default ~name:"Cast Or Gain Max" ~coverage:Full) with
+      spell =
+        Resolve
+          (Core
+             (Sequence
+                [ Cast_now
+                    { from_zone = `Hand
+                    ; filter = Has_type Sorcery
+                    ; cost = Cr_mana_cost.zero
+                    ; put_lands = false
+                    }
+                ; Gain_life (Controller, Previous_max_count)
+                ]))
+    }
+  in
+  let t_max =
+    Cr_engine.create
+      ~game_id:(Ids.Game_id.of_int 970)
+      ~seed:11
+      ~enable_talk:false
+      ~opening_mulligans:false
+      ~extra_defs:(String.Map.of_alist_exn [ "Cast Or Gain Max", cast_max_def ])
+      ~decks:Sample_decks.default_pod
+      ()
+    |> Result.ok_or_failwith
+  in
+  Cr_engine.set_check_invariants t_max true;
+  ignore (I.put_in_hand t_max ~owner:Seat_0 (card "Toxic Deluge") : Cr_object.t);
+  let cm_sp = I.put_in_hand t_max ~owner:Seat_0 cast_max_oracle in
+  I.add_mana t_max Seat_0 (Color U) 1;
+  I.set_phase t_max ~active:Seat_0 Precombat_main;
+  A.activate t_max cm_sp "Cast Or Gain Max";
+  resolve_until_choose t_max;
+  (match decision t_max with
+   | Seat_0, Choose_options { options; _ } ->
+     let td_idx =
+       List.findi_exn options ~f:(fun _ o ->
+         String.is_substring o ~substring:"Toxic Deluge")
+       |> fst
+     in
+     act t_max Seat_0 (Choose_option_indices [ td_idx ])
+   | _ -> failwith "Expected Cast Or Gain Max offer");
+  let det_max =
+    Cr_engine.determinize_for_seat
+      t_max
+      ~observer:Seat_1
+      ~seed:37
+      ~sample_opponent_cards:sample_all_plains
+  in
+  Cr_engine.invariant det_max;
+  act det_max Seat_0 (Choose_option_indices [ 0 ]);
+  Cr_engine.invariant det_max;
+  [%test_eq: int] 40 (I.life det_max Seat_0);
+  (* P2 #8: Bulk Mill of N Psychosis Crawlers with a zero-counter Bloodchief Ascension on
+     the battlefield scales linearly (N=128 vs N=256 ratio < 2.8, not 3.75x quadratic). *)
+  let measure_watcher_mill_alloc n =
+    let mill_oracle =
+      Cr_rules_test.mk_card ~types:[ Sorcery ] ~colored:[ U ] "Bulk Watcher Mill"
+    in
+    let mill_def =
+      { (Dsl.Card_def.default ~name:"Bulk Watcher Mill" ~coverage:Full) with
+        spell = Resolve (Core (Mill (Controller, Const n)))
+      }
+    in
+    let t =
+      Cr_engine.create
+        ~game_id:(Ids.Game_id.of_int (975 + n))
+        ~seed:1
+        ~enable_talk:false
+        ~opening_mulligans:false
+        ~extra_defs:(String.Map.of_alist_exn [ "Bulk Watcher Mill", mill_def ])
+        ~decks:Sample_decks.default_pod
+        ()
+      |> Result.ok_or_failwith
+    in
+    ignore
+      (I.put_on_battlefield t ~owner:Seat_1 (card "Bloodchief Ascension") : Cr_object.t);
+    for _ = 1 to n do
+      ignore
+        (I.put_on_top_of_library t ~owner:Seat_0 (card "Psychosis Crawler") : Cr_object.t)
+    done;
+    let sp = I.put_in_hand t ~owner:Seat_0 mill_oracle in
+    I.add_mana t Seat_0 (Color U) 1;
+    I.set_phase t ~active:Seat_0 Precombat_main;
+    A.activate t sp "Bulk Watcher Mill";
+    resolve_until_choose t;
+    let b0 = Gc.allocated_bytes () in
+    act t Seat_0 (Choose_option_indices (List.init n ~f:Fn.id));
+    resolve_stack t;
+    let b1 = Gc.allocated_bytes () in
+    assert (List.length (I.graveyard t Seat_0) >= n);
+    b1 -. b0
+  in
+  let w_128 = measure_watcher_mill_alloc 128 in
+  let w_256 = measure_watcher_mill_alloc 256 in
+  assert (Float.(w_256 /. Float.max 1.0 w_128 < 2.8))
+;;

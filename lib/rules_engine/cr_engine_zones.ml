@@ -134,7 +134,10 @@ let unlink_from_zone t (obj : Cr_object.t) =
   let owner_p = player t obj.owner in
   let drop xs = List.filter xs ~f:(fun x -> not (Ids.Card_instance_id.equal x id)) in
   match obj.zone with
-  | Library -> owner_p.library <- drop owner_p.library
+  | Library ->
+    (match owner_p.library with
+     | hd :: tl when Ids.Card_instance_id.equal hd id -> owner_p.library <- tl
+     | xs -> owner_p.library <- drop xs)
   | Attraction_deck -> owner_p.attraction_deck <- drop owner_p.attraction_deck
   | Junkyard -> owner_p.junkyard <- drop owner_p.junkyard
   | Wishboard -> owner_p.wishboard <- drop owner_p.wishboard
@@ -315,6 +318,7 @@ let prune_source_history t =
 
 let fire_matching_triggers
   ~(eval : Evaluated_characteristics.t Ids.Card_instance_id.Map.t)
+  ?world
   t
   ~matches
   ?(trigger_amount = 0)
@@ -341,7 +345,19 @@ let fire_matching_triggers
     | Some obj, Some ev when not obj.phased_out && not ev.abilities_removed ->
       let def = active_rules t ev in
       List.iteri def.triggers ~f:(fun index trig ->
-        let ctx = filter_context ~source:obj ~trigger_amount t ~eval ~controller:ev.controller in
+        let ctx =
+          match world with
+          | Some world ->
+            { Eval_filter.world
+            ; controller = ev.controller
+            ; source = Some obj
+            ; affected = None
+            ; x = 0
+            ; trigger_amount
+            }
+          | None ->
+            filter_context ~source:obj ~trigger_amount t ~eval ~controller:ev.controller
+        in
         let trigger_amount =
           Option.value_map amount_for ~default:trigger_amount ~f:(fun f -> f ctx trig.event)
         in
@@ -1580,14 +1596,46 @@ let destination ~rules (obj : Cr_object.t) to_zone =
   | _ -> to_zone
 ;;
 
-let graveyard_arrival t (card : Cr_object.t) =
-  fire_matching_triggers t ~eval:(evaluate_battlefield t) ~affected_seat:(Some card.owner)
-    ~matches:(fun ctx -> function
-      | Graveyard_move (`Entering, who, filter) ->
-        Eval_filter.player ctx who card.owner
-        && Eval_filter.matches ctx filter card (characteristics t card)
-      | _ -> false) ()
+let graveyard_arrivals t (cards : Cr_object.t list) =
+  if not (List.is_empty cards)
+  then (
+    let eval = evaluate_battlefield t in
+    let has_watcher =
+      List.exists t.battlefield ~f:(fun id ->
+        match find_obj t id, Map.find eval id with
+        | Some obj, Some ev when (not obj.phased_out) && not ev.abilities_removed ->
+          List.exists (active_rules t ev).triggers ~f:(fun trig ->
+            match trig.event with
+            | Graveyard_move (`Entering, _, _) -> true
+            | _ -> false)
+        | _ -> false)
+    in
+    if has_watcher
+    then (
+      let world = filter_world t eval in
+      List.iter cards ~f:(fun card ->
+        let card_ev =
+          if Zone.equal card.zone Graveyard
+          then (
+            match world.graveyard_entry card.owner card.id with
+            | Some (_, resolved_ev) -> resolved_ev
+            | None -> characteristics t card)
+          else characteristics t card
+        in
+        fire_matching_triggers
+          t
+          ~eval
+          ~world
+          ~affected_seat:(Some card.owner)
+          ~matches:(fun ctx -> function
+            | Graveyard_move (`Entering, who, filter) ->
+              Eval_filter.player ctx who card.owner
+              && Eval_filter.matches ctx filter card card_ev
+            | _ -> false)
+          ())))
 ;;
+
+let graveyard_arrival t (card : Cr_object.t) = graveyard_arrivals t [ card ]
 
 let move_one
   t
@@ -1877,8 +1925,10 @@ let move_group t ~before ?on_departures ?(graveyard_orders = []) moves ~f =
     let placed = Ids.Card_instance_id.Set.of_list ids in
     p.graveyard <- ids @ List.filter p.graveyard ~f:(fun id -> not (Set.mem placed id)));
   (* CR 603.6c, 603.10a. "From anywhere" triggers check after the
-     whole move. A dying source cannot see earlier cards in the group. *)
-  List.iter (List.rev !arrivals) ~f:(graveyard_arrival t);
+     whole move. A dying source cannot see earlier cards in the group.
+     Share one battlefield evaluation and filter_world across the entire batch
+     so milling N CDA cards with a graveyard watcher stays O(N) (Review #12 P2 #8). *)
+  graveyard_arrivals t (List.rev !arrivals);
   match on_departures with
   | Some finish -> finish ~before ~departures:!departures
   | None ->

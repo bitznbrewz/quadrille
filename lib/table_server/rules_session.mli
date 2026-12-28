@@ -116,6 +116,7 @@ module Persisted_state : sig
     ; expected_outcome : Quadrille_protocol.Event.Game_outcome.t option
     ; round_mulligans : bool
     ; face_down_id_encoding : Quadrille_pod.Replay_journal.Face_down_id_encoding.t option
+    ; legacy_pre_track_b_until_step : int option
     ; snapshot_step_count : int option
     ; snapshot_step_digest : string option
     ; snapshot_engine_event_count : int option
