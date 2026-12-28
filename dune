@@ -3,5 +3,5 @@
   (flags
    (:standard -w @60)))
  (release
-  (flags
+  (ocamlopt_flags
    (:standard -O3))))
