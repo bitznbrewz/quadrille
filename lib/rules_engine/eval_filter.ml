@@ -24,7 +24,7 @@ type world =
   ; graveyard_size : Seat.t -> int
   ; graveyard : Seat.t -> (Cr_object.t * Evaluated_characteristics.t) list
   ; graveyard_entry : Seat.t -> Ids.Card_instance_id.t -> (Cr_object.t * Evaluated_characteristics.t) option
-  ; count_graveyard_cache : (Seat.t * Object_filter.t, int) Hashtbl.t
+  ; count_graveyard_cache : (Seat.t * Seat.t * Object_filter.t, int) Hashtbl.t
   ; commander_casts : Seat.t -> int
   ; creatures_died : int
   ; noncombat_damage : Seat.t -> int
@@ -370,7 +370,7 @@ and quantity ?previous ?target_player ?recipient ctx ~controller (expr : Quantit
     in
     let filter = fold_quantities filter in
     let count_cached f =
-      let key = controller, f in
+      let key = ctx.controller, controller, f in
       match Hashtbl.find ctx.world.count_graveyard_cache key with
       | Some n -> n
       | None ->
@@ -382,16 +382,24 @@ and quantity ?previous ?target_player ?recipient ctx ~controller (expr : Quantit
         n
     in
     let peel_not_self (f : Object_filter.t) : Object_filter.t option =
-      match f with
-      | Not Self -> Some Any
-      | And fs when List.mem fs (Not Self) ~equal:Object_filter.equal ->
-        let rest = List.filter fs ~f:(fun x -> not (Object_filter.equal x (Not Self))) in
+      let rec flatten_and = function
+        | Object_filter.And fs -> List.concat_map fs ~f:flatten_and
+        | Any -> []
+        | other -> [ other ]
+      in
+      let factors = flatten_and f in
+      if not (List.exists factors ~f:(Object_filter.equal (Object_filter.Not Self)))
+      then None
+      else (
+        let rest =
+          List.filter factors ~f:(fun x ->
+            not (Object_filter.equal x (Object_filter.Not Self)))
+        in
         Some
           (match rest with
            | [] -> Any
            | [ single ] -> single
-           | many -> And many)
-      | _ -> None
+           | many -> And many))
     in
     if filter_is_cacheable filter
     then count_cached filter

@@ -1516,11 +1516,13 @@ let determinize_for_seat
         | Acknowledge_top id -> Acknowledge_top (f id)
         | Take_revealed (s, a, b) -> Take_revealed (s, f_list a, f_list b)
         | Designate_bearer ids -> Designate_bearer (f_list ids)
-        | Discard (a, bs, cs) ->
+        | Discard { filter; candidates; chosen; rest } ->
           Discard
-            ( f_list a
-            , List.map bs ~f:f_list
-            , List.map cs ~f:(fun (s, n, ids) -> s, n, f_list ids) )
+            { filter = f_filter filter
+            ; candidates = f_list candidates
+            ; chosen = List.map chosen ~f:(fun (s, ids) -> s, f_list ids)
+            ; rest = List.map rest ~f:(fun (s, n, ids) -> s, n, f_list ids)
+            }
         | Tuck id -> Tuck (f id)
         | Select_cards (coll, ids) ->
           Select_cards (f_collection coll ~task_f:f_sel, f_list ids)
@@ -2074,11 +2076,262 @@ let determinize_for_seat
       let obj = obj_exn det id in
       Eval_filter.matches fctx filter obj (characteristics det obj)
   in
+  let is_publicly_revealed_top seat id =
+    match library_top det ~eval:(evaluate_battlefield det) ~public_only:true seat with
+    | Some top -> Ids.Card_instance_id.equal top.id id
+    | None -> false
+  in
+  let fallback_land : Card.Oracle_card.t =
+    { name = "Hidden Land"
+    ; mana_cost = Card.Mana_cost.zero
+    ; types = [ Land ]
+    ; is_legendary = false
+    ; color_identity = []
+    ; oracle_text = "{T}: Add {C}."
+    ; power = None
+    ; toughness = None
+    ; keywords = []
+    ; effect_spec = Basic_or_dual_land []
+    }
+  in
+  let fallback_oracle_for_filter (flt : Object_filter.t) : Card.Oracle_card.t option =
+    match flt with
+    | Has_type Land -> Some fallback_land
+    | Has_type Artifact ->
+      Some
+        { name = "Hidden Artifact"
+        ; mana_cost = Card.Mana_cost.zero
+        ; types = [ Artifact ]
+        ; is_legendary = false
+        ; color_identity = []
+        ; oracle_text = ""
+        ; power = None
+        ; toughness = None
+        ; keywords = []
+        ; effect_spec = Card.Effect_spec.Vanilla_creature
+        }
+    | Has_type Creature ->
+      Some
+        { name = "Hidden Creature"
+        ; mana_cost = Card.Mana_cost.zero
+        ; types = [ Creature ]
+        ; is_legendary = false
+        ; color_identity = []
+        ; oracle_text = ""
+        ; power = Some 1
+        ; toughness = Some 1
+        ; keywords = []
+        ; effect_spec = Card.Effect_spec.Vanilla_creature
+        }
+    | Has_type ty ->
+      Some
+        { name = "Hidden Card"
+        ; mana_cost = Card.Mana_cost.zero
+        ; types = [ ty ]
+        ; is_legendary = false
+        ; color_identity = []
+        ; oracle_text = ""
+        ; power = None
+        ; toughness = None
+        ; keywords = []
+        ; effect_spec = Card.Effect_spec.Vanilla_creature
+        }
+    | _ -> None
+  in
+  let ensure_matching_in_hand seat ?exclude_id ?fallback_oracle ~min_needed ~matches () =
+    if Seat.equal seat observer || min_needed <= 0
+    then ()
+    else (
+      let p = player det seat in
+      let not_excluded id =
+        not (Option.exists exclude_id ~f:(Ids.Card_instance_id.equal id))
+      in
+      let rec repair remaining_attempts =
+        if remaining_attempts <= 0
+        then ()
+        else (
+          let matching_count =
+            List.count p.hand ~f:(fun id -> not_excluded id && matches id)
+          in
+          if matching_count < min_needed
+          then (
+            let non_match_in_hand =
+              List.find p.hand ~f:(fun id ->
+                not_excluded id
+                && (not (matches id))
+                && not (Card.Visibility.is_visible_to (obj_exn det id).visibility observer))
+            in
+            let match_in_lib =
+              List.find p.library ~f:(fun id ->
+                matches id
+                && (not (is_publicly_revealed_top seat id))
+                && not (Card.Visibility.is_visible_to (obj_exn det id).visibility observer))
+            in
+            match non_match_in_hand, match_in_lib with
+            | Some hid, Some lid ->
+              let h_obj = obj_exn det hid in
+              let l_obj = obj_exn det lid in
+              h_obj.zone <- Library;
+              h_obj.visibility <- Hidden_from_all;
+              l_obj.zone <- Hand;
+              l_obj.visibility <- Only [ seat ];
+              p.hand
+              <- List.sort
+                   (lid
+                    :: List.filter p.hand ~f:(fun id ->
+                         not (Ids.Card_instance_id.equal id hid)))
+                   ~compare:Ids.Card_instance_id.compare;
+              p.library
+              <- List.map p.library ~f:(fun id ->
+                   if Ids.Card_instance_id.equal id lid then hid else id);
+              det.eval_cache <- None;
+              repair (remaining_attempts - 1)
+            | Some hid, None ->
+              (match fallback_oracle with
+               | Some oracle ->
+                 let h_obj = obj_exn det hid in
+                 Hashtbl.set
+                   det.objects
+                   ~key:hid
+                   ~data:{ h_obj with printed = Printed_characteristics.of_oracle oracle };
+                 det.eval_cache <- None;
+                 repair (remaining_attempts - 1)
+               | None -> ())
+            | None, _ -> ()))
+      in
+      repair min_needed)
+  in
+  let is_land_id id =
+    Evaluated_characteristics.is_land (characteristics det (obj_exn det id))
+  in
+  let refresh_cast_frame (cast : Stack_frame.cast) : Stack_frame.cast =
+    if Seat.equal cast.seat observer
+    then cast
+    else (
+      det.eval_cache <- None;
+      let p = player det cast.seat in
+      let needs_retrace =
+        Option.is_some cast.extra.retrace_lands || Option.is_some cast.retrace_land
+      in
+      if needs_retrace
+      then
+        ensure_matching_in_hand
+          cast.seat
+          ~exclude_id:cast.plan.obj_id
+          ~fallback_oracle:fallback_land
+          ~min_needed:1
+          ~matches:is_land_id
+          ();
+      let in_hand_non_self id = not (Ids.Card_instance_id.equal id cast.plan.obj_id) in
+      let new_lands =
+        Option.map cast.extra.retrace_lands ~f:(fun _ ->
+          List.filter p.hand ~f:(fun id -> in_hand_non_self id && is_land_id id))
+      in
+      let new_retrace_land =
+        match cast.retrace_land with
+        | None -> None
+        | Some old_id ->
+          if List.mem p.hand old_id ~equal:Ids.Card_instance_id.equal
+             && in_hand_non_self old_id
+             && is_land_id old_id
+          then Some old_id
+          else List.find p.hand ~f:(fun id -> in_hand_non_self id && is_land_id id)
+      in
+      let new_discardable =
+        List.filter p.hand ~f:(fun id ->
+          in_hand_non_self id
+          && not (Option.exists new_retrace_land ~f:(Ids.Card_instance_id.equal id)))
+      in
+      let new_discard =
+        match cast.discard with
+        | None -> None
+        | Some old_id ->
+          if List.mem new_discardable old_id ~equal:Ids.Card_instance_id.equal
+          then Some old_id
+          else List.hd new_discardable
+      in
+      { cast with
+        retrace_land = new_retrace_land
+      ; discard = new_discard
+      ; extra =
+          { cast.extra with retrace_lands = new_lands; discardable = new_discardable }
+      })
+  in
+  let rebuild_discard_participants ctx ~filter ~chosen ~rest =
+    let matches_card id = matches_for_ctx ctx filter id in
+    let fallback_oracle = fallback_oracle_for_filter filter in
+    let rebuild_seat_ids seat ~min_needed =
+      ensure_matching_in_hand
+        seat
+        ?fallback_oracle
+        ~min_needed
+        ~matches:matches_card
+        ();
+      let matches_now = matches_for_ctx ctx filter in
+      List.filter (player det seat).hand ~f:matches_now
+    in
+    let new_chosen =
+      List.map chosen ~f:(fun (s, old_picks) ->
+        if Seat.equal s observer
+        then s, old_picks
+        else (
+          let need = List.length old_picks in
+          let elig = rebuild_seat_ids s ~min_needed:need in
+          s, List.take elig need))
+    in
+    let new_rest =
+      List.map rest ~f:(fun (s, n, old_ids) ->
+        if Seat.equal s observer
+        then s, n, old_ids
+        else (
+          let need = Int.min n (List.length old_ids) in
+          let elig = rebuild_seat_ids s ~min_needed:need in
+          s, n, elig))
+    in
+    new_chosen, new_rest
+  in
+  let rebuild_select_picks ctx (coll : Effect_frame.selection Effect_frame.collection) =
+    match coll.task.from_zone, coll.task.destination with
+    | `Hand, `Discard ->
+      let new_picks =
+        List.map coll.picks ~f:(fun (s, old_picks) ->
+          if Seat.equal s observer
+          then s, old_picks
+          else (
+            let need = List.length old_picks in
+            ensure_matching_in_hand
+              s
+              ?fallback_oracle:(fallback_oracle_for_filter coll.task.filter)
+              ~min_needed:need
+              ~matches:(matches_for_ctx ctx coll.task.filter)
+              ();
+            let elig =
+              List.filter (player det s).hand ~f:(matches_for_ctx ctx coll.task.filter)
+            in
+            s, List.take elig need))
+      in
+      { coll with picks = new_picks }
+    | _ -> coll
+  in
+  (* Refresh deferred cast frames and simultaneous hand-discard collections stored in
+     [det.pending_steps] so modal Retrace spells and earlier choice frames never carry
+     stale pre-determinization hand IDs (#09 / Review #8 P1 #4, P1 #5). *)
+  det.pending_steps
+  <- List.map det.pending_steps ~f:(function
+       | Stack_step (Pay_cast c) -> Stack_step (Pay_cast (refresh_cast_frame c))
+       | Stack_step (Commit_cast (c, ord)) ->
+         Stack_step (Commit_cast (refresh_cast_frame c, ord))
+       | Stack_step (Announce_cast c) -> Stack_step (Announce_cast (refresh_cast_frame c))
+       | Effect_step (ctx, Collect_players ({ task = Select task; _ } as coll)) ->
+         let coll' = rebuild_select_picks ctx { coll with task } in
+         Effect_step (ctx, Collect_players { coll' with task = Select task })
+       | other -> other);
   (match det.opening, det.pending_prompt with
    | Some op, _ -> det.pending_prompt <- first_opening_prompt det op
    | None, Some (prompt_seat, _prompt) when Seat.equal prompt_seat observer ->
      (* Observer's own suspended library choices keep their visible top cards intact, but
-        MUST update stored hidden library tails to the newly shuffled [p.library] tail! *)
+        MUST update stored hidden library tails to the newly shuffled [p.library] tail,
+        and multiplayer simultaneous discards MUST update other seats' sampled hands! *)
      let p_obs = player det observer in
      let tail_excluding ids =
        let s = Ids.Card_instance_id.Set.of_list ids in
@@ -2099,6 +2352,16 @@ let determinize_for_seat
           | Top_permutation (orders, _) ->
             let top = List.hd orders |> Option.value ~default:[] in
             Some (Top_permutation (orders, tail_excluding top))
+          | Discard { filter; candidates; chosen; rest } ->
+            let new_chosen, new_rest =
+              rebuild_discard_participants ctx ~filter ~chosen ~rest
+            in
+            Some
+              (Discard
+                 { filter; candidates; chosen = new_chosen; rest = new_rest })
+          | Select_cards (coll, cands) ->
+            let coll' = rebuild_select_picks ctx coll in
+            Some (Select_cards (coll', cands))
           | _ -> None
         in
         Option.iter updated ~f:(fun eff' ->
@@ -2256,35 +2519,149 @@ let determinize_for_seat
              ~min:min_c
              ~max:max_c
              (List.map new_hand ~f:card_option_label)
-         | Effect_choice (ctx, Discard (_cards, chosen, rest)) ->
-           let new_hand = p_prompt.hand in
+         | Effect_choice (_, Acknowledge) ->
+           update_choose_options prompt_seat ~header ~min:1 ~max:1 [ "Done" ]
+         | Effect_choice (ctx, Acknowledge_top id) ->
+           let owner = (obj_exn det id).owner in
+           let new_id = List.hd (player det owner).library |> Option.value ~default:id in
+           det.pending_continuation
+           <- Some (Await_choice { origin; decision = Effect_choice (ctx, Acknowledge_top new_id) });
+           update_choose_options
+             prompt_seat
+             ~header
+             ~min:1
+             ~max:1
+             [ Cr_object.physical_name (obj_exn det new_id) ]
+         | Effect_choice (ctx, Discard { filter; candidates = _; chosen; rest }) ->
+           let new_chosen, new_rest =
+             rebuild_discard_participants ctx ~filter ~chosen ~rest
+           in
+           ensure_matching_in_hand
+             prompt_seat
+             ?fallback_oracle:(fallback_oracle_for_filter filter)
+             ~min_needed:min_c
+             ~matches:(matches_for_ctx ctx filter)
+             ();
+           let new_cands =
+             List.filter p_prompt.hand ~f:(matches_for_ctx ctx filter)
+           in
            det.pending_continuation
            <- Some
                 (Await_choice
-                   { origin; decision = Effect_choice (ctx, Discard (new_hand, chosen, rest)) });
+                   { origin
+                   ; decision =
+                       Effect_choice
+                         ( ctx
+                         , Discard
+                             { filter
+                             ; candidates = new_cands
+                             ; chosen = new_chosen
+                             ; rest = new_rest
+                             } )
+                   });
            update_choose_options
              prompt_seat
              ~header
              ~min:min_c
              ~max:max_c
-             (List.map new_hand ~f:card_option_label)
+             (List.map new_cands ~f:card_option_label)
          | Effect_choice (ctx, Select_cards (coll, cands)) ->
+           let coll = rebuild_select_picks ctx coll in
+           (match coll.task.from_zone, coll.task.decline with
+            | (`Hand | `Hand_or_graveyard), None when coll.task.min > 0 ->
+              let gy_matches =
+                match coll.task.from_zone with
+                | `Hand_or_graveyard ->
+                  List.count p_prompt.graveyard ~f:(matches_for_ctx ctx coll.task.filter)
+                | `Hand | `Battlefield | `Wishboard -> 0
+              in
+              let need_in_hand = Int.max 0 (coll.task.min - gy_matches) in
+              ensure_matching_in_hand
+                prompt_seat
+                ?fallback_oracle:(fallback_oracle_for_filter coll.task.filter)
+                ~min_needed:need_in_hand
+                ~matches:(matches_for_ctx ctx coll.task.filter)
+                ()
+            | _ -> ());
            let matches_card = matches_for_ctx ctx in
            let new_cands =
              match coll.task.from_zone with
              | `Hand -> List.filter p_prompt.hand ~f:(matches_card coll.task.filter)
-             | `Battlefield | `Hand_or_graveyard | `Wishboard -> cands
+             | `Hand_or_graveyard ->
+               List.filter
+                 (p_prompt.hand @ p_prompt.graveyard)
+                 ~f:(matches_card coll.task.filter)
+             | `Battlefield | `Wishboard -> cands
            in
            det.pending_continuation
            <- Some
                 (Await_choice
                    { origin; decision = Effect_choice (ctx, Select_cards (coll, new_cands)) });
-           let opts =
-             List.map new_cands ~f:card_option_label
-             @ Option.to_list coll.task.decline
+           (match coll.task.decline with
+            | Some label ->
+              let opts =
+                List.map new_cands ~f:(fun id ->
+                  let obj = obj_exn det id in
+                  match coll.task.from_zone with
+                  | `Hand | `Wishboard -> Cr_object.physical_name obj
+                  | `Battlefield | `Hand_or_graveyard ->
+                    let shown_id = projected_id det ~viewer:(Some prompt_seat) id in
+                    let name =
+                      if obj.face_down
+                         && not (Card.Visibility.is_visible_to obj.visibility prompt_seat)
+                      then Cr_object.name obj
+                      else Cr_object.physical_name obj
+                    in
+                    sprintf
+                      "%s (#%d, %s)"
+                      name
+                      (Ids.Card_instance_id.to_int shown_id)
+                      (Sexp.to_string (Zone.sexp_of_t obj.zone)))
+                @ [ label ]
+              in
+              update_choose_options prompt_seat ~header ~min:1 ~max:1 opts
+            | None ->
+              let opts = List.map new_cands ~f:card_option_label in
+              let new_max = Option.value coll.task.max ~default:(List.length new_cands) in
+              update_choose_options
+                prompt_seat
+                ~header
+                ~min:coll.task.min
+                ~max:new_max
+                opts)
+         | Effect_choice (ctx, Gifts_pick (opp, chosen, _ids)) ->
+           let new_chosen =
+             let rec take_distinct acc seen = function
+               | _ when List.length acc >= List.length chosen -> List.rev acc
+               | [] -> List.rev acc
+               | id :: rest ->
+                 let nm = Cr_object.physical_name (obj_exn det id) in
+                 if Set.mem seen nm
+                 then take_distinct acc seen rest
+                 else take_distinct (id :: acc) (Set.add seen nm) rest
+             in
+             take_distinct [] String.Set.empty p_prompt.library
            in
-           if not (List.is_empty opts)
-           then update_choose_options prompt_seat ~header ~min:min_c ~max:max_c opts
+           let chosen_names =
+             List.map new_chosen ~f:(fun id -> Cr_object.physical_name (obj_exn det id))
+             |> String.Set.of_list
+           in
+           let new_ids =
+             List.filter p_prompt.library ~f:(fun id ->
+               not (Set.mem chosen_names (Cr_object.physical_name (obj_exn det id))))
+           in
+           det.pending_continuation
+           <- Some
+                (Await_choice
+                   { origin
+                   ; decision = Effect_choice (ctx, Gifts_pick (opp, new_chosen, new_ids))
+                   });
+           update_choose_options
+             prompt_seat
+             ~header
+             ~min:0
+             ~max:1
+             (List.map new_ids ~f:card_option_label)
          | Effect_choice (ctx, Search_cards (seat, coll, _cands)) ->
            let { Effect_frame.filter; count; to_zone; _ } = coll.task in
            let matches_card = matches_for_ctx ctx in
@@ -2326,88 +2703,8 @@ let determinize_for_seat
              in
              update_choose_options prompt_seat ~header ~min:min_s ~max:count opts)
          | Stack_choice (Retrace (cast, _ids)) ->
-           det.eval_cache <- None;
-           let is_land_id id =
-             Evaluated_characteristics.is_land (characteristics det (obj_exn det id))
-           in
-           let ensure_hand_land () =
-             let has_land =
-               List.exists p_prompt.hand ~f:(fun id ->
-                 (not (Ids.Card_instance_id.equal id cast.plan.obj_id)) && is_land_id id)
-             in
-             if not has_land
-             then (
-               let non_land_in_hand =
-                 List.find p_prompt.hand ~f:(fun id ->
-                   (not (Ids.Card_instance_id.equal id cast.plan.obj_id))
-                   && not (Card.Visibility.is_visible_to (obj_exn det id).visibility observer))
-               in
-               let land_in_lib =
-                 List.find p_prompt.library ~f:(fun id ->
-                   is_land_id id
-                   && not (Card.Visibility.is_visible_to (obj_exn det id).visibility observer))
-               in
-               match non_land_in_hand, land_in_lib with
-               | Some hid, Some lid ->
-                 let h_obj = obj_exn det hid in
-                 let l_obj = obj_exn det lid in
-                 h_obj.zone <- Library;
-                 h_obj.visibility <- Hidden_from_all;
-                 l_obj.zone <- Hand;
-                 l_obj.visibility <- Only [ prompt_seat ];
-                 p_prompt.hand
-                 <- List.sort
-                      (lid
-                       :: List.filter p_prompt.hand ~f:(fun id ->
-                            not (Ids.Card_instance_id.equal id hid)))
-                      ~compare:Ids.Card_instance_id.compare;
-                 p_prompt.library
-                 <- List.map p_prompt.library ~f:(fun id ->
-                      if Ids.Card_instance_id.equal id lid then hid else id)
-               | Some hid, None ->
-                 let h_obj = obj_exn det hid in
-                 let fallback_land : Card.Oracle_card.t =
-                   { name = "Hidden Land"
-                   ; mana_cost = Card.Mana_cost.zero
-                   ; types = [ Land ]
-                   ; is_legendary = false
-                   ; color_identity = []
-                   ; oracle_text = "{T}: Add {C}."
-                   ; power = None
-                   ; toughness = None
-                   ; keywords = []
-                   ; effect_spec = Basic_or_dual_land []
-                   }
-                 in
-                 Hashtbl.set
-                   det.objects
-                   ~key:hid
-                   ~data:
-                     { h_obj with
-                       printed = Printed_characteristics.of_oracle fallback_land
-                     }
-               | None, _ -> ())
-           in
-           ensure_hand_land ();
-           let new_lands =
-             List.filter p_prompt.hand ~f:(fun id ->
-               (not (Ids.Card_instance_id.equal id cast.plan.obj_id)) && is_land_id id)
-           in
-           let new_discardable =
-             List.filter p_prompt.hand ~f:(fun id ->
-               not (Ids.Card_instance_id.equal id cast.plan.obj_id))
-           in
-           let cast' =
-             { cast with
-               retrace_land = None
-             ; discard = None
-             ; extra =
-                 { cast.extra with
-                   retrace_lands = Some new_lands
-                 ; discardable = new_discardable
-                 }
-             }
-           in
+           let cast' = refresh_cast_frame { cast with retrace_land = None; discard = None } in
+           let new_lands = Option.value cast'.extra.retrace_lands ~default:[] in
            let opts =
              List.map new_lands ~f:(fun id ->
                sprintf
@@ -2421,97 +2718,8 @@ let determinize_for_seat
                    { origin; decision = Stack_choice (Retrace (cast', new_lands)) });
            update_choose_options prompt_seat ~header ~min:min_c ~max:max_c opts
          | Stack_choice (Life_or_discard (cast, _ids, pay_opt)) ->
-           det.eval_cache <- None;
-           let is_land_id id =
-             Evaluated_characteristics.is_land (characteristics det (obj_exn det id))
-           in
-           let new_retrace_land =
-             match cast.retrace_land with
-             | None -> None
-             | Some _ ->
-               let has_land =
-                 List.exists p_prompt.hand ~f:(fun id ->
-                   (not (Ids.Card_instance_id.equal id cast.plan.obj_id)) && is_land_id id)
-               in
-               if not has_land
-               then (
-                 let non_land_in_hand =
-                   List.find p_prompt.hand ~f:(fun id ->
-                     (not (Ids.Card_instance_id.equal id cast.plan.obj_id))
-                     && not
-                          (Card.Visibility.is_visible_to
-                             (obj_exn det id).visibility
-                             observer))
-                 in
-                 let land_in_lib =
-                   List.find p_prompt.library ~f:(fun id ->
-                     is_land_id id
-                     && not
-                          (Card.Visibility.is_visible_to
-                             (obj_exn det id).visibility
-                             observer))
-                 in
-                 match non_land_in_hand, land_in_lib with
-                 | Some hid, Some lid ->
-                   let h_obj = obj_exn det hid in
-                   let l_obj = obj_exn det lid in
-                   h_obj.zone <- Library;
-                   h_obj.visibility <- Hidden_from_all;
-                   l_obj.zone <- Hand;
-                   l_obj.visibility <- Only [ prompt_seat ];
-                   p_prompt.hand
-                   <- List.sort
-                        (lid
-                         :: List.filter p_prompt.hand ~f:(fun id ->
-                              not (Ids.Card_instance_id.equal id hid)))
-                        ~compare:Ids.Card_instance_id.compare;
-                   p_prompt.library
-                   <- List.map p_prompt.library ~f:(fun id ->
-                        if Ids.Card_instance_id.equal id lid then hid else id)
-                 | Some hid, None ->
-                   let h_obj = obj_exn det hid in
-                   let fallback_land : Card.Oracle_card.t =
-                     { name = "Hidden Land"
-                     ; mana_cost = Card.Mana_cost.zero
-                     ; types = [ Land ]
-                     ; is_legendary = false
-                     ; color_identity = []
-                     ; oracle_text = "{T}: Add {C}."
-                     ; power = None
-                     ; toughness = None
-                     ; keywords = []
-                     ; effect_spec = Basic_or_dual_land []
-                     }
-                   in
-                   Hashtbl.set
-                     det.objects
-                     ~key:hid
-                     ~data:
-                       { h_obj with
-                         printed = Printed_characteristics.of_oracle fallback_land
-                       }
-                 | None, _ -> ());
-               List.find p_prompt.hand ~f:(fun id ->
-                 (not (Ids.Card_instance_id.equal id cast.plan.obj_id)) && is_land_id id)
-           in
-           let new_lands =
-             Option.map cast.extra.retrace_lands ~f:(fun _ ->
-               List.filter p_prompt.hand ~f:(fun id ->
-                 (not (Ids.Card_instance_id.equal id cast.plan.obj_id)) && is_land_id id))
-           in
-           let new_ids =
-             List.filter p_prompt.hand ~f:(fun id ->
-               (not (Ids.Card_instance_id.equal id cast.plan.obj_id))
-               && not (Option.exists new_retrace_land ~f:(Ids.Card_instance_id.equal id)))
-           in
-           let cast' =
-             { cast with
-               retrace_land = new_retrace_land
-             ; discard = None
-             ; extra =
-                 { cast.extra with retrace_lands = new_lands; discardable = new_ids }
-             }
-           in
+           let cast' = refresh_cast_frame { cast with discard = None } in
+           let new_ids = cast'.extra.discardable in
            let discard_opts =
              List.map new_ids ~f:(fun id ->
                sprintf
@@ -2520,7 +2728,7 @@ let determinize_for_seat
                  (Ids.Card_instance_id.to_int id))
            in
            let opts =
-             match cast.extra.life_or_discard, pay_opt with
+             match cast'.extra.life_or_discard, pay_opt with
              | Some life, Some _ -> discard_opts @ [ sprintf "Pay %d life" life ]
              | _ -> discard_opts
            in
@@ -2533,27 +2741,7 @@ let determinize_for_seat
            update_choose_options prompt_seat ~header ~min:min_c ~max:max_c opts
          | Stack_choice
              ((Improvise (cast, _) | Delve (cast, _) | Pay_casualty (cast, _, _)) as sc) ->
-           let is_land_id id =
-             Evaluated_characteristics.is_land (characteristics det (obj_exn det id))
-           in
-           let new_lands =
-             Option.map cast.extra.retrace_lands ~f:(fun _ ->
-               List.filter p_prompt.hand ~f:(fun id ->
-                 (not (Ids.Card_instance_id.equal id cast.plan.obj_id)) && is_land_id id))
-           in
-           let new_discardable =
-             List.filter p_prompt.hand ~f:(fun id ->
-               not (Ids.Card_instance_id.equal id cast.plan.obj_id))
-           in
-           let cast' =
-             { cast with
-               extra =
-                 { cast.extra with
-                   retrace_lands = new_lands
-                 ; discardable = new_discardable
-                 }
-             }
-           in
+           let cast' = refresh_cast_frame cast in
            let sc' =
              match sc with
              | Improvise (_, ids) -> Stack_frame.Improvise (cast', ids)
@@ -2939,7 +3127,6 @@ let create
           ; next_foretell_public_id = 2_000_000
           ; public_id_allocator = `Disjoint_all
           ; record_legacy_summaries = None
-          ; pending_legacy_summary_rewrites = []
           ; legacy_summary_overrides = Ids.Event_seq.Map.empty
           ; extra_turns = []
           ; combats_started = 0
@@ -3163,10 +3350,7 @@ module Inspect = struct
 
   let set_record_legacy_summaries t mode =
     t.record_legacy_summaries <- mode;
-    if Option.is_none mode
-    then (
-      t.pending_legacy_summary_rewrites <- [];
-      t.legacy_summary_overrides <- Ids.Event_seq.Map.empty)
+    if Option.is_none mode then t.legacy_summary_overrides <- Ids.Event_seq.Map.empty
   ;;
 
   let legacy_summary_overrides t = t.legacy_summary_overrides

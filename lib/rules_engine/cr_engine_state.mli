@@ -215,6 +215,8 @@ type resolution_context =
   { resolving : stack_item
   ; deeds_rev : Event.Resolution_deed.t list
   ; final_summary : string option
+  ; final_legacy_summary : string option [@sexp.option]
+  ; returned_legacy_summary : string option [@sexp.option]
   ; previous : Eval_filter.result option
   }
 [@@deriving sexp]
@@ -610,7 +612,12 @@ module Effect_frame : sig
     | Designate_bearer of card_id list
     | Choose_branch of Seat.t list * string * (string * Dsl.Core_effect.t) list
     | Modal of Dsl.Core_effect.t list * int list
-    | Discard of card_id list * card_id list list * (Seat.t * int * card_id list) list
+    | Discard of
+        { filter : Object_filter.t
+        ; candidates : card_id list
+        ; chosen : (Seat.t * card_id list) list
+        ; rest : (Seat.t * int * card_id list) list
+        }
     | Tuck of card_id
     | Select_cards of selection collection * card_id list
     | Sacrifice of sacrifice * card_id list
@@ -1038,7 +1045,6 @@ type t =
   ; mutable public_id_allocator :
       [ `Disjoint_all | `Disjoint_no_foretell | `Shared_card_no_foretell ]
   ; mutable record_legacy_summaries : [ `Pre_redacted | `Ba0d59a ] option
-  ; mutable pending_legacy_summary_rewrites : (string * string) list
   ; mutable legacy_summary_overrides : string Ids.Event_seq.Map.t
   ; mutable extra_turns : Seat.t list
   ; mutable combats_started : int
@@ -1219,6 +1225,7 @@ val choose_order
 
 val defer_if_suspended : t -> step_frame -> bool
 val start_resolution : t -> stack_item -> unit
-val report_resolution : t -> string -> unit
+val report_resolution : ?legacy:string -> t -> string -> unit
+val set_returned_legacy_summary : t -> string option -> unit
+val returned_legacy_summary : t -> string option
 val finish_resolution : t -> string -> unit
-val record_legacy_summary_rewrite : t -> live:string -> legacy:string -> unit

@@ -37,20 +37,20 @@ let add_continuous t ~source_id ~source_controller ~duration ~filter ~modificati
 
 (* CR 101.4a, 404.3, 701.9b. Collect private choices in turn order
    without moving any cards until everyone has decided. *)
-let rec discard_together t ctx chosen requests =
+let rec discard_together ?(filter = Object_filter.Any) t ctx chosen requests =
   match requests with
   | [] ->
     let moves =
-      List.concat_map (List.rev chosen) ~f:(fun ids ->
+      List.concat_map (List.rev chosen) ~f:(fun (_, ids) ->
         List.rev_map ids ~f:(fun id -> obj_exn t id, Zone.Graveyard))
     in
     move_cards t moves
   | (seat, n, ids) :: rest ->
     let count = Int.min (List.length ids) n in
     if count <= 0
-    then discard_together t ctx chosen rest
+    then discard_together ~filter t ctx chosen rest
     else if List.length ids = 1
-    then discard_together t ctx (ids :: chosen) rest
+    then discard_together ~filter t ctx ((seat, ids) :: chosen) rest
     else (
       let header =
         if count = 1
@@ -64,7 +64,7 @@ let rec discard_together t ctx chosen requests =
         ~min:count
         ~max:count
         ids
-        (Effect_choice (ctx, Discard (ids, chosen, rest))))
+        (Effect_choice (ctx, Discard { filter; candidates = ids; chosen; rest })))
 ;;
 
 (* An uncounterable spell is still a legal target. Check protection at resolution and
@@ -115,40 +115,42 @@ let public_permanent t id =
 ;;
 
 (* Preserve exact historical resolution text for face-up permanents while redacting
-   face-down permanents behind their public alias (#09 / Review #4-6 P1 #1-#3). When
-   [t.record_legacy_summaries] is enabled during historical digest verification, also
-   record the historical string in [t.pending_legacy_summary_rewrites] without ever
-   emitting unredacted names into [t.events_rev] or [Rules_log]. *)
-let public_object_label ?(ba0d59a_used_public_permanent = false) t (obj : Cr_object.t) =
+   face-down permanents behind their public alias (#09 / Review #4-8 P1 #1). When
+   [t.record_legacy_summaries] is enabled during historical digest verification, return
+   the exact historical counterpart alongside the live label so the final resolution
+   summary associates directly with its single historical string without substring
+   re-folding. *)
+let summary_object_label ?(ba0d59a_used_public_permanent = false) t (obj : Cr_object.t) =
   let live =
     if obj.face_down then public_permanent t obj.id else Cr_object.physical_name obj
   in
-  (match t.record_legacy_summaries with
-   | None -> ()
-   | Some `Pre_redacted ->
-     if obj.face_down
-     then record_legacy_summary_rewrite t ~live ~legacy:(Cr_object.physical_name obj)
-   | Some `Ba0d59a ->
-     if ba0d59a_used_public_permanent
-     then (
-       if not obj.face_down
-       then record_legacy_summary_rewrite t ~live ~legacy:(public_permanent t obj.id))
-     else if obj.face_down
-     then record_legacy_summary_rewrite t ~live ~legacy:(Cr_object.physical_name obj));
-  live
+  let legacy =
+    match t.record_legacy_summaries with
+    | None -> None
+    | Some `Pre_redacted ->
+      Option.some_if obj.face_down (Cr_object.physical_name obj)
+    | Some `Ba0d59a ->
+      if ba0d59a_used_public_permanent
+      then Option.some_if (not obj.face_down) (public_permanent t obj.id)
+      else Option.some_if obj.face_down (Cr_object.physical_name obj)
+  in
+  live, legacy
 ;;
 
-let public_object_name t (obj : Cr_object.t) =
+let summary_object_name t (obj : Cr_object.t) =
   let live = if obj.face_down then public_permanent t obj.id else Cr_object.name obj in
-  (match t.record_legacy_summaries with
-   | None -> ()
-   | Some `Pre_redacted ->
-     if obj.face_down
-     then record_legacy_summary_rewrite t ~live ~legacy:(Cr_object.name obj)
-   | Some `Ba0d59a ->
-     if not obj.face_down
-     then record_legacy_summary_rewrite t ~live ~legacy:(public_permanent t obj.id));
-  live
+  let legacy =
+    match t.record_legacy_summaries with
+    | None -> None
+    | Some `Pre_redacted -> Option.some_if obj.face_down (Cr_object.name obj)
+    | Some `Ba0d59a -> Option.some_if (not obj.face_down) (public_permanent t obj.id)
+  in
+  live, legacy
+;;
+
+let with_legacy_summary t (live, legacy_opt) ~f =
+  set_returned_legacy_summary t (Option.map legacy_opt ~f);
+  f live
 ;;
 
 let moves t ?(top = true) zone ids =
@@ -869,6 +871,7 @@ let rec resolve t (ctx : F.context) (eff : Dsl.Effect.t) : string =
     | Sequence [] -> "Resolved"
     | Sequence (first :: rest) ->
       let first_summary = run first in
+      let first_legacy = returned_legacy_summary t in
       let first_result = previous_result t in
       next (Resolve_sequence rest);
       (* Resolution text is part of the event digest. Retain the principal action when later instructions
@@ -876,26 +879,43 @@ let rec resolve t (ctx : F.context) (eff : Dsl.Effect.t) : string =
       (match first, rest with
        | ( Move_object (Permanent (_, (Destroy _ | Exile)))
          , [ Create_token { who = Previous_controller; tokens = `Batch [ token ]; count = Const 1 } ] ) ->
-         sprintf "%s and gave %s token" first_summary (token_label token)
+         let suffix = token_label token in
+         set_returned_legacy_summary
+           t
+           (Option.map first_legacy ~f:(fun s -> sprintf "%s and gave %s token" s suffix));
+         sprintf "%s and gave %s token" first_summary suffix
        | Move_object (Permanent (_, Exile)), [ Gain_life (Previous_controller, Previous_power) ] ->
          (match first_result with
           | Some { controller = Some seat; power; _ } ->
-            sprintf "%s (%s gained %d life)" first_summary (Seat.to_string seat) (Int.max 0 power)
-          | _ -> first_summary)
-       | Move_matching _, [ Gain_life (Controller, Previous_count) ] | Counter_spell _, _ -> first_summary
+            let fmt s =
+              sprintf "%s (%s gained %d life)" s (Seat.to_string seat) (Int.max 0 power)
+            in
+            set_returned_legacy_summary t (Option.map first_legacy ~f:fmt);
+            fmt first_summary
+          | _ ->
+            set_returned_legacy_summary t first_legacy;
+            first_summary)
+       | Move_matching _, [ Gain_life (Controller, Previous_count) ] | Counter_spell _, _ ->
+         set_returned_legacy_summary t first_legacy;
+         first_summary
        | Lose_life (Each Opponent, quantity), [ Gain_life (Controller, Previous_count) ] ->
+         set_returned_legacy_summary t None;
          let lost = Option.value_map first_result ~default:0 ~f:(fun r -> r.count) in
          (match quantity, chosen_x with
           | Scale (_, X), Some x -> sprintf "%s (X=%d): drained %d total life" source_name x lost
           | _ -> sprintf "Drained %d total life" lost)
        | Lose_life (Each Affected_player, Const n), [ Gain_life (Controller, Previous_count) ] ->
+         set_returned_legacy_summary t None;
          Option.value_map affected_seat ~default:source_name ~f:(fun seat ->
            sprintf "Drained %s for %d" (Seat.to_string seat) n)
        | Gain_life (Controller, (Count_objects _ as quantity)), [ Draw (Controller, q) ]
          when Quantity.equal quantity q ->
+         set_returned_legacy_summary t None;
          let n = number quantity in
          sprintf "%s: X=%d (gained %d life, drew %d)" source_name n n n
-       | _ -> source_name)
+       | _ ->
+         set_returned_legacy_summary t None;
+         source_name)
     | If { cond; then_; else_ } -> run (if test cond then then_ else else_)
     | May (Reflexive_sacrifice { count = `Fixed n; filter; _ })
       when List.length (matching (And [ Controlled_by You; filter ])) < n -> source_name
@@ -956,7 +976,7 @@ let rec resolve t (ctx : F.context) (eff : Dsl.Effect.t) : string =
       record
         ~maximum:(List.fold counts ~init:0 ~f:Int.max)
         (List.sum (module Int) counts ~f:Fn.id);
-      discard_together t ctx [] requests;
+      discard_together ~filter t ctx [] requests;
       source_name
     | Mill (who, count) ->
       let ids = List.concat_map (amounts who count) ~f:(fun (s, n) -> List.take (player t s).library n) in
@@ -1108,24 +1128,25 @@ let rec resolve t (ctx : F.context) (eff : Dsl.Effect.t) : string =
         | None -> "Target left battlefield"
         | Some (obj : Cr_object.t) ->
           record_object obj;
-          let name = public_object_label t obj in
+          let label = summary_object_label t obj in
           (match (destination : Dsl.Movement.destination) with
            | Destroy _ ->
              if destroy_permanent t obj ~bypass_indestructible:false ()
-             then sprintf "Destroyed %s" name
+             then with_legacy_summary t label ~f:(sprintf "Destroyed %s")
              else (
                set_result t (Option.map (previous_result t) ~f:(fun r -> { r with count = 0 }));
-               sprintf "%s is indestructible" name)
+               with_legacy_summary t label ~f:(sprintf "%s is indestructible"))
            | Exile ->
              move Exile obj.id;
-             sprintf "Exiled %s" name
+             with_legacy_summary t label ~f:(sprintf "Exiled %s")
            | Hand ->
              return_to_hand obj;
-             sprintf "Returned %s to hand" name
+             with_legacy_summary t label ~f:(sprintf "Returned %s to hand")
            | Sacrifice ->
              if Seat.equal (Map.find_exn eval obj.id).controller controller
              then sacrifice_together t [ obj ]
              else record 0;
+             set_returned_legacy_summary t None;
              source_name)
       in
       let graveyard f =
@@ -1298,8 +1319,15 @@ let rec resolve t (ctx : F.context) (eff : Dsl.Effect.t) : string =
             if (not obj.is_token) && Zone.equal obj.zone Exile && still_playing t obj.owner
             then (
               enter_battlefield_object t obj ~controller:obj.owner ();
-              sprintf "Flickered %s" (public_object_label ~ba0d59a_used_public_permanent:true t obj))
-            else sprintf "Exiled %s" (public_object_label ~ba0d59a_used_public_permanent:true t obj)
+              with_legacy_summary
+                t
+                (summary_object_label ~ba0d59a_used_public_permanent:true t obj)
+                ~f:(sprintf "Flickered %s"))
+            else
+              with_legacy_summary
+                t
+                (summary_object_label ~ba0d59a_used_public_permanent:true t obj)
+                ~f:(sprintf "Exiled %s")
           | None -> "Target left battlefield"))
     | Move_matching { from_zone; filter; destination } ->
       let victims =
@@ -1694,7 +1722,11 @@ let rec resolve t (ctx : F.context) (eff : Dsl.Effect.t) : string =
       record (n * List.length objects);
       (match who, objects with
        | Matching Self, _ -> sprintf "Added %d counter(s) to %s" n source_name
-       | Target _, [ obj ] -> sprintf "Added %d counter(s) to %s" n (public_object_label ~ba0d59a_used_public_permanent:true t obj)
+       | Target _, [ obj ] ->
+         with_legacy_summary
+           t
+           (summary_object_label ~ba0d59a_used_public_permanent:true t obj)
+           ~f:(sprintf "Added %d counter(s) to %s" n)
        | _ -> source_name)
     | Counters (On_player (who, kind), count) ->
       let changed =
@@ -2351,7 +2383,10 @@ let rec resolve t (ctx : F.context) (eff : Dsl.Effect.t) : string =
                  && (not suspected.phased_out)
                  && Option.exists (Map.find eval id) ~f:Evaluated_characteristics.is_creature
               then suspected.goaded_by <- Set.add suspected.goaded_by controller);
-            sprintf "Suspected and goaded %s" (public_object_label ~ba0d59a_used_public_permanent:true t o)
+            with_legacy_summary
+              t
+              (summary_object_label ~ba0d59a_used_public_permanent:true t o)
+              ~f:(sprintf "Suspected and goaded %s")
           | None -> "Target gone")
        | _ -> "No target")
     | Torrential_gearhulk_etb -> failwith "Gearhulk casts through the stack"
@@ -2420,16 +2455,15 @@ and effect_step t (ctx : F.context) (step : F.step) =
           (Effect_choice (ctx, Choose_branch (rest, header, choices)))
     | Resolve_sequence [] -> ()
     | Resolve_sequence (body :: rest) ->
+      let saved_legacy = returned_legacy_summary t in
       ignore (resolve t ctx (Core body) : string);
+      set_returned_legacy_summary t saved_legacy;
       if not (List.is_empty rest) then next (Resolve_sequence rest)
     | Report_return id ->
       let obj = obj_exn t id in
-      report_resolution
-        t
-        (sprintf
-           "Returned %s to %s"
-           (public_object_label ~ba0d59a_used_public_permanent:true t obj)
-           (Zone.to_string obj.zone))
+      let live, legacy_opt = summary_object_label ~ba0d59a_used_public_permanent:true t obj in
+      let fmt s = sprintf "Returned %s to %s" s (Zone.to_string obj.zone) in
+      report_resolution t ?legacy:(Option.map legacy_opt ~f:fmt) (fmt live)
     | Record_draws (seats, before) ->
       let total =
         List.sum (module Int) seats ~f:(fun s -> (player t s).cards_drawn_this_turn)
@@ -2491,7 +2525,7 @@ and effect_step t (ctx : F.context) (step : F.step) =
       (* CR 101.4. Don't expose a private discard until every player
          has decided. Sacrifices are simultaneous too. *)
       (match task.destination with
-       | `Discard -> discard_together t ctx (List.map picks ~f:snd) []
+       | `Discard -> discard_together t ctx picks []
        | `Sacrifice -> sacrifice_together t (List.map objects ~f:fst)
        | _ -> ())
     | Collect_players { remaining = seat :: remaining; count; task; picks } ->
@@ -2864,7 +2898,9 @@ let resume_effect_choice t seat (ctx : F.context) (choice : F.choice) indices =
   | Designate_bearer ids ->
     let obj = obj_exn t (List.nth_exn ids (one ())) in
     (player t controller).ring_bearer <- Some (obj.id, obj.timestamp);
-    report_resolution t ("Chose " ^ public_object_name t obj ^ " as Ring-bearer")
+    let live, legacy_opt = summary_object_name t obj in
+    let fmt s = "Chose " ^ s ^ " as Ring-bearer" in
+    report_resolution t ?legacy:(Option.map legacy_opt ~f:fmt) (fmt live)
   | Choose_branch (rest, header, choices) ->
     (* Each option finishes, including nested cast decisions, before the next player
        chooses. Only this branch binds the affected player. *)
@@ -2874,8 +2910,8 @@ let resume_effect_choice t seat (ctx : F.context) (choice : F.choice) indices =
   | Modal (modes, presented) ->
     let positions = List.sort (select presented indices) ~compare:Int.compare in
     next (Resolve_sequence (select modes positions))
-  | Discard (ids, chosen, rest) ->
-    discard_together t ctx (select ids indices :: chosen) rest
+  | Discard { filter; candidates; chosen; rest } ->
+    discard_together ~filter t ctx ((seat, select candidates indices) :: chosen) rest
   | Tuck id -> moves t ~top:(one () = 0) Library [ id ]
   | Select_cards (state, ids) ->
     let picks =

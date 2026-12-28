@@ -215,6 +215,8 @@ type resolution_context =
   { resolving : stack_item
   ; deeds_rev : Event.Resolution_deed.t list
   ; final_summary : string option
+  ; final_legacy_summary : string option [@sexp.option]
+  ; returned_legacy_summary : string option [@sexp.option]
   ; previous : Eval_filter.result option
   }
 [@@deriving sexp]
@@ -610,7 +612,12 @@ module Effect_frame = struct
     | Designate_bearer of card_id list
     | Choose_branch of Seat.t list * string * (string * Dsl.Core_effect.t) list
     | Modal of Dsl.Core_effect.t list * int list
-    | Discard of card_id list * card_id list list * (Seat.t * int * card_id list) list
+    | Discard of
+        { filter : Object_filter.t
+        ; candidates : card_id list
+        ; chosen : (Seat.t * card_id list) list
+        ; rest : (Seat.t * int * card_id list) list
+        }
     | Tuck of card_id
     | Select_cards of selection collection * card_id list
     | Sacrifice of sacrifice * card_id list
@@ -1094,8 +1101,6 @@ type t =
         | `Disjoint_no_foretell | `Shared_card_no_foretell -> false]
   ; mutable record_legacy_summaries : [ `Pre_redacted | `Ba0d59a ] option
       [@sexp_drop_if Option.is_none]
-  ; mutable pending_legacy_summary_rewrites : (string * string) list
-      [@sexp_drop_if List.is_empty]
   ; mutable legacy_summary_overrides : string Ids.Event_seq.Map.t
       [@sexp_drop_if Map.is_empty]
   ; mutable extra_turns : Seat.t list
@@ -1715,23 +1720,39 @@ let defer_if_suspended t frame =
     true)
 ;;
 
-let record_legacy_summary_rewrite t ~live ~legacy =
-  if Option.is_some t.record_legacy_summaries
-  then t.pending_legacy_summary_rewrites <- (live, legacy) :: t.pending_legacy_summary_rewrites
-;;
-
 let start_resolution t resolving =
   assert (Option.is_none t.resolving_stack_context);
-  t.pending_legacy_summary_rewrites <- [];
   t.resolving_stack_context
-  <- Some { resolving; deeds_rev = []; final_summary = None
-          ; previous = (match resolving.kind with Activated { paid; _ } -> paid | _ -> None) }
+  <- Some
+       { resolving
+       ; deeds_rev = []
+       ; final_summary = None
+       ; final_legacy_summary = None
+       ; returned_legacy_summary = None
+       ; previous = (match resolving.kind with Activated { paid; _ } -> paid | _ -> None)
+       }
 ;;
 
-let report_resolution t text =
+let report_resolution ?legacy t text =
+  let final_legacy_summary =
+    if Option.is_some t.record_legacy_summaries then legacy else None
+  in
   t.resolving_stack_context
   <- Option.map t.resolving_stack_context ~f:(fun ctx ->
-       { ctx with final_summary = Some text })
+       { ctx with final_summary = Some text; final_legacy_summary })
+;;
+
+let set_returned_legacy_summary t legacy =
+  let returned_legacy_summary =
+    if Option.is_some t.record_legacy_summaries then legacy else None
+  in
+  t.resolving_stack_context
+  <- Option.map t.resolving_stack_context ~f:(fun ctx ->
+       { ctx with returned_legacy_summary })
+;;
+
+let returned_legacy_summary t =
+  Option.bind t.resolving_stack_context ~f:(fun ctx -> ctx.returned_legacy_summary)
 ;;
 
 let finish_resolution t summary =
@@ -1739,7 +1760,11 @@ let finish_resolution t summary =
     let context = Option.value_exn t.resolving_stack_context in
     t.resolving_stack_context <- None;
     let item = context.resolving in
-    let live_summary = Option.value context.final_summary ~default:summary in
+    let live_summary, legacy_summary_opt =
+      match context.final_summary with
+      | Some s -> s, context.final_legacy_summary
+      | None -> summary, context.returned_legacy_summary
+    in
     let seq =
       emit t
         (Stack_resolved
@@ -1751,16 +1776,8 @@ let finish_resolution t summary =
            })
     in
     if Option.is_some t.record_legacy_summaries
-       && not (List.is_empty t.pending_legacy_summary_rewrites)
-    then (
-      let legacy_summary =
-        List.fold
-          (List.rev t.pending_legacy_summary_rewrites)
-          ~init:live_summary
-          ~f:(fun acc (live_sub, legacy_sub) ->
-            String.substr_replace_all acc ~pattern:live_sub ~with_:legacy_sub)
-      in
-      t.legacy_summary_overrides
-      <- Map.set t.legacy_summary_overrides ~key:seq ~data:legacy_summary);
-    t.pending_legacy_summary_rewrites <- [])
+    then
+      Option.iter legacy_summary_opt ~f:(fun legacy_summary ->
+        t.legacy_summary_overrides
+        <- Map.set t.legacy_summary_overrides ~key:seq ~data:legacy_summary))
 ;;

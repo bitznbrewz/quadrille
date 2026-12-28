@@ -733,9 +733,8 @@ let activation_options t seat (obj : Cr_object.t) (ab : Dsl.Activated_ability_de
       [ Option.map (List.hd sacrifices) ~f:(fun (n, ids) -> "Sacrifice", n, reserve n ids)
       ; Option.some_if c.discard_card ("Discard", 1, p.hand)
       ; Option.some_if (c.exile_gy_cards > 0) ("Exile", c.exile_gy_cards,
-          List.filter p.graveyard ~f:(fun id ->
-            let card = obj_exn t id in
-            Eval_filter.matches ctx c.exile_gy_filter card (characteristics t card)))
+          List.filter_map (ctx.world.graveyard seat) ~f:(fun (card, ev) ->
+            Option.some_if (Eval_filter.matches ctx c.exile_gy_filter card ev) card.id))
       ]
     in
     match groups with

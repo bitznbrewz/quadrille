@@ -377,13 +377,25 @@ let commit_cast t (cast : S.cast) orders =
    | _ ->
      obj.mana_spent_colors <- payment.colors_spent;
      obj.mana_spent_total <- payment.total_mana_spent);
+  let validate_hand_discard ~require_land id =
+    match find_obj t id with
+    | Some card when Zone.equal card.zone Hand && Seat.equal card.owner seat ->
+      if require_land && not (Evaluated_characteristics.is_land (characteristics t card))
+      then failwith "Retrace payment card is not a land";
+      card, Zone.Graveyard
+    | Some _ | None -> failwith "Cast discard payment card is not in caster's hand"
+  in
+  if Option.is_some extra.retrace_lands && Option.is_none retrace_land
+  then failwith "Missing required Retrace land payment";
+  if extra.discard_required
+     && Option.is_none extra.life_or_discard
+     && Option.is_none discard
+  then failwith "Missing required discard casting payment";
   let hand_discards =
-    List.filter_map [ retrace_land; discard ] ~f:(fun id_opt ->
-      Option.bind id_opt ~f:(fun id ->
-        match find_obj t id with
-        | Some obj when Zone.equal obj.zone Hand && Seat.equal obj.owner seat ->
-          Some (obj, Zone.Graveyard)
-        | Some _ | None -> None))
+    List.filter_opt
+      [ Option.map retrace_land ~f:(validate_hand_discard ~require_land:true)
+      ; Option.map discard ~f:(validate_hand_discard ~require_land:false)
+      ]
   in
   move_cards t ~is_cost:true hand_discards;
   if x_life > 0 then lose_life t seat x_life ~reason:additional ~is_payment:true ();
@@ -434,6 +446,8 @@ let pay_life_or_discard t (cast : S.cast) =
       not (Option.exists cast.retrace_land ~f:(Ids.Card_instance_id.equal id)))
   in
   match cast.extra.life_or_discard, candidates with
+  | None, [] when cast.extra.discard_required ->
+    failwith "Additional discard casting cost has no eligible card in hand"
   | None, _ :: _ when cast.extra.discard_required ->
     choose_one t cast.seat "Additional casting cost" (discard_options t candidates)
       (Stack_choice (Life_or_discard (cast, candidates, None)))
@@ -459,6 +473,7 @@ let pay_life_or_discard t (cast : S.cast) =
 let pay_retrace t (cast : S.cast) =
   match cast.extra.retrace_lands with
   | None -> pay_life_or_discard t cast
+  | Some [] -> failwith "Retrace requires a land in hand to discard"
   | Some lands ->
     choose_one
       t
