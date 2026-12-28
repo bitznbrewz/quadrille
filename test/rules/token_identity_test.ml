@@ -181,3 +181,68 @@ let%test_unit "A printed-card overlay stays separate from the token across save 
     |> Result.ok_or_failwith);
   check restored
 ;;
+
+let%test_unit "CR 704.5d / #28: departed-token tracking clears tokens in graveyard, \
+               exile, hand, and library and preserves rollback"
+  =
+  let t = engine ~phase:Draw () in
+  Cr_engine.set_check_invariants t true;
+  ignore (I.put_on_battlefield t ~owner:Seat_0 (card "Black Market Connections") : Cr_object.t);
+  (match until t (fun () -> false) with
+   | Seat_0, Choose_options { options; _ } -> act t Seat_0 (hire options)
+   | _, prompt ->
+     raise_s [%message "Expected Black Market Connections" (prompt : Action.Prompt_kind.t)]);
+  settle t;
+  let token = List.find_exn (I.battlefield t) ~f:(fun obj -> obj.is_token) in
+  (* 1. Rollback via with_saved_state must restore exact gameplay_snapshot even when a
+        token departs and ceases to exist inside the speculative branch. *)
+  I.set_phase t ~active:Seat_0 Precombat_main;
+  let snap_before = I.gameplay_snapshot t in
+  let exiled_in_probe =
+    I.with_saved_state t ~f:(fun t ->
+      ignore (I.put_in_hand t ~owner:Seat_0 (card "Swords to Plowshares") : Cr_object.t);
+      I.add_mana t Seat_0 (Color W) 1;
+      I.set_phase t ~active:Seat_0 Precombat_main;
+      let seat, prompt = decision t in
+      match prompt with
+      | Priority choices ->
+        let idx =
+          Cr_rules_test.find_choice_idx choices ~f:(function
+            | Cast_spell { card_name = "Swords to Plowshares"; target = Some (Permanent id); _ } ->
+              Ids.Card_instance_id.equal id token.id
+            | _ -> false)
+          |> Option.value_exn
+        in
+        act t seat (Choose_legal_index { index = idx; mana_constraint = None });
+        settle t;
+        Zone.equal token.zone Outside_game
+        && not (List.exists (I.exile t Seat_0) ~f:(fun o -> o.is_token))
+      | _ -> false)
+  in
+  assert exiled_in_probe;
+  assert (Zone.equal token.zone Battlefield);
+  assert (Sexp.equal snap_before (I.gameplay_snapshot t));
+  (* 2. Tucking a token into library (Chaos Warp) must remove it on the next SBA check. *)
+  ignore (I.put_in_hand t ~owner:Seat_0 (card "Chaos Warp") : Cr_object.t);
+  I.add_mana t Seat_0 (Color R) 1;
+  I.add_mana t Seat_0 Colorless 2;
+  I.set_phase t ~active:Seat_0 Precombat_main;
+  let seat, prompt = decision t in
+  (match prompt with
+   | Priority choices ->
+     let idx =
+       Cr_rules_test.find_choice_idx choices ~f:(function
+         | Cast_spell { card_name = "Chaos Warp"; target = Some (Permanent id); _ } ->
+           Ids.Card_instance_id.equal id token.id
+         | _ -> false)
+       |> Option.value_exn
+     in
+     act t seat (Choose_legal_index { index = idx; mana_constraint = None });
+     settle t
+   | prompt -> raise_s [%message "Expected priority for Chaos Warp" (prompt : Action.Prompt_kind.t)]);
+  [%test_eq: Zone.t] Outside_game token.zone;
+  assert (not (List.exists (I.library t Seat_0) ~f:(fun o -> o.is_token)));
+  assert (not (List.exists (I.graveyard t Seat_0) ~f:(fun o -> o.is_token)));
+  assert (not (List.exists (I.exile t Seat_0) ~f:(fun o -> o.is_token)));
+  assert (not (List.exists (I.hand t Seat_0) ~f:(fun o -> o.is_token)))
+;;

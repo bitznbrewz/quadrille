@@ -187,14 +187,47 @@ let concrete_mod ~value (modification : Dsl.Static_mod.t) : Cr_layers.Modificati
   | Switch_pt -> Switch_pt
 ;;
 
-let static_effects_for_object
+let static_mod_layer (modification : Dsl.Static_mod.t) : Cr_layers.Layer.t =
+  match modification with
+  | Add_legendary
+  | Remove_legendary
+  | Add_type _
+  | Add_subtype _
+  | Set_types_and_subtypes _
+  | Become_basic_land _
+  | Add_basic_land_type _ -> L4_type
+  | Set_colors _ | Add_color _ -> L5_color
+  | Remove_all_abilities
+  | Add_keyword _
+  | Grant_ability _
+  | Restrict _
+  | Cant_block -> L6_ability
+  | Set_cda_pt _ -> L7a_cda
+  | Set_base_stat _ | Set_base_pt _ -> L7b_set_pt
+  | Modify_pt _ -> L7c_modify_pt
+  | Switch_pt -> L7d_switch_pt
+;;
+
+let static_layer_mask ~(obj : Cr_object.t) ~(def : Dsl.Card_def.t) : int =
+  let mask = ref 0 in
+  List.iter def.statics ~f:(function
+    | Dsl.Static_def.Continuous_grant { mods; _ } ->
+      List.iter mods ~f:(fun m -> mask := !mask lor Cr_layers.Layer.bit (static_mod_layer m))
+    | _ -> ());
+  if Option.is_some obj.attached_to && has_reconfigure def
+  then mask := !mask lor Cr_layers.Layer.bit L4_type;
+  if obj.suspected then mask := !mask lor Cr_layers.Layer.bit L6_ability;
+  !mask
+;;
+
+let static_effects_for_layer
   ~(ctx : Cr_layers.Eval_context.t)
   ~(obj : Cr_object.t)
-  ~(eval_so_far : Evaluated_characteristics.t Ids.Card_instance_id.Map.t)
+  ~(def : Dsl.Card_def.t)
+  ~(source : Evaluated_characteristics.t)
+  ~(layer : Cr_layers.Layer.t)
   : Cr_layers.Continuous_effect.t list
   =
-  let source = Map.find_exn eval_so_far obj.id in
-  let def = Dsl.rules_for_face ~extra_defs:ctx.extra_defs source.face in
   let ctrl = source.controller in
   let selector : Eval_filter.context =
     { world = ctx.world
@@ -218,38 +251,41 @@ let static_effects_for_object
     ; from_static_ability = true
     }
   in
-  let from_statics =
-    List.concat_mapi def.statics ~f:(fun idx -> function
-      | Continuous_grant { cond; filter; mods } when static_condition selector ~value cond ->
-        List.mapi mods ~f:(fun i m -> mk (40 + (idx * 20) + i) filter (concrete_mod ~value m))
-      | _ -> [])
-  in
-  (* CR 702.151b. Attaching Equipment with reconfigure stops it being a creature for as long as it remains
-     attached. *)
-  let reconfigured =
-    if Option.is_some obj.attached_to && has_reconfigure def
-    then (
-      let types =
-        List.filter source.types ~f:(function
-          | Creature -> false
-          | _ -> true)
-      in
-      let subtypes =
-        List.filter source.subtypes ~f:(function
-          | Creature_type _ | Artifact_creature_type _ -> false
-          | _ -> true)
-      in
-      [ mk 31 (Specific obj.id) (Set_types_and_subtypes { types; subtypes }) ])
-    else []
-  in
+  let acc = ref [] in
+  List.iteri def.statics ~f:(fun idx -> function
+    | Dsl.Static_def.Continuous_grant { cond; filter; mods }
+      when List.exists mods ~f:(fun m -> Cr_layers.Layer.equal (static_mod_layer m) layer)
+           && static_condition selector ~value cond ->
+      List.iteri mods ~f:(fun i m ->
+        if Cr_layers.Layer.equal (static_mod_layer m) layer
+        then acc := mk (40 + (idx * 20) + i) filter (concrete_mod ~value m) :: !acc)
+    | _ -> ());
   (* CR 701.60c. The designation persists through ability loss, but both abilities it grants can be
      removed in layer six. *)
-  let from_suspect =
-    if obj.suspected
-    then [ mk 32 (Specific obj.id) (Add_keyword Menace); mk 33 (Specific obj.id) Cant_block ]
-    else []
-  in
-  reconfigured @ from_suspect @ from_statics
+  if Cr_layers.Layer.equal layer L6_ability && obj.suspected
+  then
+    acc
+    := mk 32 (Specific obj.id) (Add_keyword Menace)
+       :: mk 33 (Specific obj.id) Cant_block
+       :: !acc;
+  (* CR 702.151b. Attaching Equipment with reconfigure stops it being a creature for as long as it remains
+     attached. *)
+  if Cr_layers.Layer.equal layer L4_type
+     && Option.is_some obj.attached_to
+     && has_reconfigure def
+  then (
+    let types =
+      List.filter source.types ~f:(function
+        | Creature -> false
+        | _ -> true)
+    in
+    let subtypes =
+      List.filter source.subtypes ~f:(function
+        | Creature_type _ | Artifact_creature_type _ -> false
+        | _ -> true)
+    in
+    acc := mk 31 (Specific obj.id) (Set_types_and_subtypes { types; subtypes }) :: !acc);
+  !acc
 ;;
 
 let is_effect_currently_active t (eff : Cr_layers.Continuous_effect.t) =
@@ -350,7 +386,8 @@ let evaluate_objects t objects =
     ~ctx:(eval_context t Ids.Card_instance_id.Map.empty)
     ~objects
     ~active_effects
-    ~static_effects_for:static_effects_for_object
+    ~static_layer_mask
+    ~static_effects_for_layer
 ;;
 
 let equal_bearer a b =
@@ -418,23 +455,23 @@ let total_commander_casts (p : player_state) =
 ;;
 
 let eval_cache_matches t (entry : eval_cache_entry) =
-  if not (Seat.equal t.active_seat entry.key.active_seat)
+  if not (Seat.equal t.active_seat entry.active_seat)
   then false
-  else if t.creatures_died_this_turn <> entry.key.creatures_died
+  else if t.creatures_died_this_turn <> entry.creatures_died
   then false
   else if not (phys_equal t.battlefield entry.battlefield_ref)
   then false
   else if not
-            (phys_equal t.permanent_levels entry.key.levels
-             || Int.Map.equal Int.equal t.permanent_levels entry.key.levels)
+            (phys_equal t.permanent_levels entry.levels
+             || Int.Map.equal Int.equal t.permanent_levels entry.levels)
   then false
   else if not
-            (phys_equal t.phased_pairs entry.key.phase_history
-             || Int.Map.equal Int.Set.equal t.phased_pairs entry.key.phase_history)
+            (phys_equal t.phased_pairs entry.phase_history
+             || Int.Map.equal Int.Set.equal t.phased_pairs entry.phase_history)
   then false
   else if not
-            (phys_equal t.damage_pairs_this_turn entry.key.damage_history
-             || Int.Map.equal Int.Set.equal t.damage_pairs_this_turn entry.key.damage_history)
+            (phys_equal t.damage_pairs_this_turn entry.damage_history
+             || Int.Map.equal Int.Set.equal t.damage_pairs_this_turn entry.damage_history)
   then false
   else (
     (* Check players in-place with zero allocations *)
@@ -531,8 +568,8 @@ let eval_cache_matches t (entry : eval_cache_entry) =
 let build_eval_cache_entry t objects map : eval_cache_entry =
   let in_combat = is_combat_attack_phase t.phase in
   let has_attacks = in_combat && not (List.is_empty t.combat.attacks) in
-  let effect_states_list =
-    List.map t.active_effects ~f:(fun e ->
+  let effect_states =
+    Array.of_list_map t.active_effects ~f:(fun e ->
       e.id, e.timestamp, is_effect_currently_active t e)
   in
   let obj_refs = Array.of_list objects in
@@ -568,17 +605,21 @@ let build_eval_cache_entry t objects map : eval_cache_entry =
       player_hands.(i) <- p.hand;
       player_libs.(i) <- p.library;
       player_gys.(i) <- p.graveyard;
-      let gy_pairs =
-        List.filter_map p.graveyard ~f:(fun id ->
-          Option.map (find_obj t id) ~f:(fun o -> o, eval_gy_card_key_of_obj o))
+      let gy_arr =
+        if List.is_empty p.graveyard
+        then [||]
+        else
+          Array.of_list
+            (List.filter_map p.graveyard ~f:(fun id ->
+               Option.map (find_obj t id) ~f:(fun o -> o, eval_gy_card_key_of_obj o)))
       in
-      player_gy_objs.(i) <- Array.of_list gy_pairs;
+      player_gy_objs.(i) <- gy_arr;
       player_cmd_casts.(i) <- p.commander_casts;
       { alive = p.alive
       ; life = p.life
       ; hand_size = List.length p.hand
       ; library_size = List.length p.library
-      ; graveyard_cards = List.map gy_pairs ~f:snd
+      ; graveyard_cards = []
       ; commander_cast_total = total_commander_casts p
       ; dealt_damage = p.dealt_damage_this_turn
       ; noncombat_damage = p.noncombat_damage_dealt_to_opps_this_turn
@@ -593,18 +634,11 @@ let build_eval_cache_entry t objects map : eval_cache_entry =
       ; rad = p.rad_counters
       })
   in
-  let key : eval_cache_key =
-    { active_seat = t.active_seat
-    ; creatures_died = t.creatures_died_this_turn
-    ; player_filter_state = Array.to_list player_keys
-    ; levels = t.permanent_levels
-    ; phase_history = t.phased_pairs
-    ; damage_history = t.damage_pairs_this_turn
-    ; effect_states = effect_states_list
-    ; objects = Array.to_list obj_keys
-    }
-  in
-  { key
+  { active_seat = t.active_seat
+  ; creatures_died = t.creatures_died_this_turn
+  ; levels = t.permanent_levels
+  ; phase_history = t.phased_pairs
+  ; damage_history = t.damage_pairs_this_turn
   ; map
   ; battlefield_ref = t.battlefield
   ; active_effects_ref = t.active_effects
@@ -619,7 +653,7 @@ let build_eval_cache_entry t objects map : eval_cache_entry =
   ; player_keys
   ; obj_refs
   ; obj_keys
-  ; effect_states = Array.of_list effect_states_list
+  ; effect_states
   }
 ;;
 

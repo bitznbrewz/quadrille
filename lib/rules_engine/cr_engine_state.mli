@@ -985,7 +985,11 @@ type eval_cache_key =
 [@@deriving sexp_of, equal]
 
 type eval_cache_entry =
-  { key : eval_cache_key
+  { active_seat : Seat.t
+  ; creatures_died : int
+  ; levels : int Int.Map.t
+  ; phase_history : Int.Set.t Int.Map.t
+  ; damage_history : Int.Set.t Int.Map.t
   ; map : Evaluated_characteristics.t Ids.Card_instance_id.Map.t
   ; battlefield_ref : Ids.Card_instance_id.t list
   ; active_effects_ref : Cr_layers.Continuous_effect.t list
@@ -1024,6 +1028,7 @@ type t =
   ; mutable phased_static_grants : Int.Set.t Ids.Card_instance_id.Map.t
   ; mutable effect_provenance : (Seat.t * string * Ids.Stack_item_id.t option) Int.Map.t
   ; mutable commanders_pending_cz_sba : Ids.Card_instance_id.t list
+  ; mutable departed_tokens : Ids.Card_instance_id.t list
   ; mutable extra_turns : Seat.t list
   ; mutable combats_started : int
   ; mutable extra_combats : pending_trigger option list

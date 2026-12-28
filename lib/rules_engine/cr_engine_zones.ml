@@ -1648,17 +1648,26 @@ let move_one
   (match final_to_zone with
    | Library ->
      owner_p.library
-     <- (if to_top then obj.id :: owner_p.library else owner_p.library @ [ obj.id ])
+     <- (if to_top then obj.id :: owner_p.library else owner_p.library @ [ obj.id ]);
+     if obj.is_token then t.departed_tokens <- obj.id :: t.departed_tokens
    | Attraction_deck -> owner_p.attraction_deck <- obj.id :: owner_p.attraction_deck
    | Junkyard -> owner_p.junkyard <- obj.id :: owner_p.junkyard
    | Wishboard -> owner_p.wishboard <- obj.id :: owner_p.wishboard
-   | Hand -> owner_p.hand <- obj.id :: owner_p.hand
+   | Hand ->
+     owner_p.hand <- obj.id :: owner_p.hand;
+     if obj.is_token then t.departed_tokens <- obj.id :: t.departed_tokens
    | Battlefield -> t.battlefield <- obj.id :: t.battlefield
    | Graveyard ->
      owner_p.graveyard <- obj.id :: owner_p.graveyard;
-     if not obj.is_token then on_graveyard obj
-   | Exile -> owner_p.exile <- obj.id :: owner_p.exile
-   | Command -> owner_p.command_zone <- obj.id :: owner_p.command_zone
+     if obj.is_token
+     then t.departed_tokens <- obj.id :: t.departed_tokens
+     else on_graveyard obj
+   | Exile ->
+     owner_p.exile <- obj.id :: owner_p.exile;
+     if obj.is_token then t.departed_tokens <- obj.id :: t.departed_tokens
+   | Command ->
+     owner_p.command_zone <- obj.id :: owner_p.command_zone;
+     if obj.is_token then t.departed_tokens <- obj.id :: t.departed_tokens
    | Stack | Outside_game -> ());
   (* CR 610.3. The link was established at resolution. It survives a
      subsequent name change or loss of the ability that created it. *)
@@ -3501,15 +3510,17 @@ let run_sbas t =
           Evaluated_characteristics.is_creature a && Evaluated_characteristics.is_creature b &&
           Option.equal Ids.Card_instance_id.equal (obj_exn t partner).paired_with (Some id) -> ()
         | _ -> obj.paired_with <- None));
-    let snap = sba_state_snapshot t in
-    if List.exists !seen_states ~f:(equal_sba_snapshot snap)
-    then
-      failwithf
-        "CR 704 SBA fixed-point loop repeated an identical state after %d iterations \
-         (true cycle)"
-        !iters
-        ();
-    seen_states := snap :: !seen_states;
+    if !iters >= 2
+    then (
+      let snap = sba_state_snapshot t in
+      if List.exists !seen_states ~f:(equal_sba_snapshot snap)
+      then
+        failwithf
+          "CR 704 SBA fixed-point loop repeated an identical state after %d iterations \
+           (true cycle)"
+          !iters
+          ();
+      seen_states := snap :: !seen_states);
     changed := false;
     let losses = losing_players t in
     (* CR 104.2a. Do not schedule decisions after a terminal loss. *)
@@ -3519,27 +3530,47 @@ let run_sbas t =
       changed := true;
       ignore (check_game_over t : Event.Game_outcome.t option));
     (* 2. CR 704.5d / CR 111.8: Tokens in non-battlefield zones cease to exist and reset
-       to Outside_game so they can never be returned by LTB exile triggers. *)
-    List.iter (all_seats t) ~f:(fun s ->
-      let p = player t s in
-      let drop_tokens xs =
-        List.filter xs ~f:(fun id ->
-          let obj = obj_exn t id in
-          if obj.is_token
-          then (
-            Cr_object.reset_for_zone_change
-              obj
-              ~new_zone:Outside_game
-              ~new_timestamp:(next_ts t);
-            changed := true;
-            false)
-          else true)
+       to Outside_game so they can never be returned by LTB exile triggers.
+       Only scan player zones when tokens actually departed since the last SBA pass,
+       preserving physical list identity for the battlefield evaluation cache. *)
+    if not (List.is_empty t.departed_tokens)
+    then (
+      let candidates = t.departed_tokens in
+      t.departed_tokens <- [];
+      let has_candidate_in seat zone =
+        List.exists candidates ~f:(fun id ->
+          match find_obj t id with
+          | Some o ->
+            o.is_token && Seat.equal o.owner seat && Zone.equal o.zone zone
+          | None -> false)
       in
-      p.graveyard <- drop_tokens p.graveyard;
-      p.exile <- drop_tokens p.exile;
-      p.hand <- drop_tokens p.hand;
-      p.library <- drop_tokens p.library;
-      p.command_zone <- drop_tokens p.command_zone);
+      let drop_tokens xs =
+        let rec any_token = function
+          | [] -> false
+          | id :: rest -> (obj_exn t id).is_token || any_token rest
+        in
+        if not (any_token xs)
+        then xs
+        else
+          List.filter xs ~f:(fun id ->
+            let obj = obj_exn t id in
+            if obj.is_token
+            then (
+              Cr_object.reset_for_zone_change
+                obj
+                ~new_zone:Outside_game
+                ~new_timestamp:(next_ts t);
+              changed := true;
+              false)
+            else true)
+      in
+      List.iter (all_seats t) ~f:(fun s ->
+        let p = player t s in
+        if has_candidate_in s Graveyard then p.graveyard <- drop_tokens p.graveyard;
+        if has_candidate_in s Exile then p.exile <- drop_tokens p.exile;
+        if has_candidate_in s Hand then p.hand <- drop_tokens p.hand;
+        if has_candidate_in s Library then p.library <- drop_tokens p.library;
+        if has_candidate_in s Command then p.command_zone <- drop_tokens p.command_zone));
     if Option.is_none t.outcome && permanent_sbas t losses
     then changed := true;
     if !changed then any_changed := true

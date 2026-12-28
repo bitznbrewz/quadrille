@@ -15,6 +15,21 @@ module Layer = struct
     | L7c_modify_pt
     | L7d_switch_pt
   [@@deriving sexp, compare, equal, enumerate]
+
+  let to_int = function
+    | L1_copy -> 0
+    | L2_control -> 1
+    | L3_text -> 2
+    | L4_type -> 3
+    | L5_color -> 4
+    | L6_ability -> 5
+    | L7a_cda -> 6
+    | L7b_set_pt -> 7
+    | L7c_modify_pt -> 8
+    | L7d_switch_pt -> 9
+  ;;
+
+  let bit l = 1 lsl to_int l
 end
 
 module Modification = struct
@@ -95,11 +110,14 @@ module Eval_context = struct
     }
 end
 
-let base_characteristics ~extra_defs (obj : Cr_object.t) : Evaluated_characteristics.t =
+let base_characteristics_with_def
+  ~(def : Cr_card_dsl.Card_def.t)
+  ~face
+  (obj : Cr_object.t)
+  : Evaluated_characteristics.t
+  =
   let module Printed = Printed_characteristics.For_layers_and_view in
-  let face = Cr_object.current_face obj in
   let oracle = Printed.to_oracle face in
-  let def = Cr_card_dsl.rules_for_face ~extra_defs face in
   let is_planeswalker = def.is_planeswalker in
   let mana_cost =
     Option.value_or_thunk def.mana_cost_override
@@ -114,7 +132,15 @@ let base_characteristics ~extra_defs (obj : Cr_object.t) : Evaluated_characteris
     else List.filter Card.Color.all ~f:(Cr_mana_cost.has_color mana_cost)
   in
   let keywords =
-    def.extra_keywords @ List.map oracle.keywords ~f:Cr_keyword.of_protocol_keyword
+    match def.extra_keywords, oracle.keywords with
+    | [], [] -> []
+    | extra, [] -> List.dedup_and_sort extra ~compare:Cr_keyword.compare
+    | [], proto ->
+      List.map proto ~f:Cr_keyword.of_protocol_keyword
+      |> List.dedup_and_sort ~compare:Cr_keyword.compare
+    | extra, proto ->
+      extra @ List.map proto ~f:Cr_keyword.of_protocol_keyword
+      |> List.dedup_and_sort ~compare:Cr_keyword.compare
   in
   { name = oracle.name
   ; face
@@ -125,9 +151,11 @@ let base_characteristics ~extra_defs (obj : Cr_object.t) : Evaluated_characteris
   ; subtypes = Option.value (Printed.subtypes face) ~default:def.subtypes
   (* CR 702.73a, 613.3: changeling applies before other layer-4 effects.
      A later type-setting effect can supersede it, but layer 6 cannot undo it. *)
-  ; all_creature_types = List.mem keywords Changeling ~equal:Cr_keyword.equal
+  ; all_creature_types =
+      (not (List.is_empty keywords))
+      && List.mem keywords Changeling ~equal:Cr_keyword.equal
   ; colors
-  ; keywords = List.dedup_and_sort keywords ~compare:Cr_keyword.compare
+  ; keywords
   ; base_power = oracle.power
   ; base_toughness = oracle.toughness
   ; power = oracle.power
@@ -143,6 +171,12 @@ let base_characteristics ~extra_defs (obj : Cr_object.t) : Evaluated_characteris
   ; restrictions = []
   ; cant_block = false
   }
+;;
+
+let base_characteristics ~extra_defs (obj : Cr_object.t) : Evaluated_characteristics.t =
+  let face = Cr_object.current_face obj in
+  let def = Cr_card_dsl.rules_for_face ~extra_defs face in
+  base_characteristics_with_def ~def ~face obj
 ;;
 
 let outside_battlefield ~extra_defs (obj : Cr_object.t) =
@@ -378,57 +412,160 @@ let evaluate_battlefield
   ~(ctx : Eval_context.t)
   ~(objects : Cr_object.t list)
   ~(active_effects : Continuous_effect.t list)
-  ~static_effects_for
+  ~static_layer_mask
+  ~static_effects_for_layer
   =
   let apply_modification = apply_modification ~extra_defs:ctx.extra_defs in
   let bf_objects =
     List.filter objects ~f:(fun o ->
       Zone.equal o.zone Battlefield && not o.phased_out)
   in
-  let obj_map =
-    List.map bf_objects ~f:(fun o -> o.id, o) |> Ids.Card_instance_id.Map.of_alist_exn
-  in
-  let world eval_map =
-    { ctx.world with battlefield = lazy (
-        Map.to_alist eval_map |> List.map ~f:(fun (id, ev) -> Map.find_exn obj_map id, ev)) }
-  in
+  let num_layers = 10 in
+  let floating_by_layer = Array.create ~len:num_layers [] in
+  let any_floating = ref false in
+  List.iter active_effects ~f:(fun e ->
+    let li = Layer.to_int (Modification.layer e.modification) in
+    floating_by_layer.(li) <- e :: floating_by_layer.(li);
+    any_floating := true);
+  for li = 0 to num_layers - 1 do
+    match floating_by_layer.(li) with
+    | [] | [ _ ] -> ()
+    | xs -> floating_by_layer.(li) <- List.rev xs
+  done;
+  let static_sources_by_layer = Array.create ~len:num_layers [] in
+  let any_static = ref false in
   let init_eval =
-    List.map bf_objects ~f:(fun o -> o.id, base_characteristics ~extra_defs:ctx.extra_defs o)
-    |> Ids.Card_instance_id.Map.of_alist_exn
+    List.fold bf_objects ~init:Ids.Card_instance_id.Map.empty ~f:(fun acc obj ->
+      let face = Cr_object.current_face obj in
+      let def = Cr_card_dsl.rules_for_face ~extra_defs:ctx.extra_defs face in
+      let mask = static_layer_mask ~obj ~def in
+      if mask <> 0
+      then (
+        any_static := true;
+        let rec add_bits m li =
+          if m <> 0
+          then (
+            if m land 1 <> 0
+            then static_sources_by_layer.(li) <- (obj, def) :: static_sources_by_layer.(li);
+            add_bits (m lsr 1) (li + 1))
+        in
+        add_bits mask 0);
+      let base = base_characteristics_with_def ~def ~face obj in
+      Map.set acc ~key:obj.id ~data:base)
   in
-  let apply_layer (eval_map : Evaluated_characteristics.t Ids.Card_instance_id.Map.t) (layer : Layer.t) =
-    (* Gather static effects from battlefield objects whose abilities haven't been removed yet *)
-    let ctx = { ctx with world = world eval_map } in
-    let static_effs =
-      List.concat_map bf_objects ~f:(fun obj ->
-        let source_eval = Map.find_exn eval_map obj.id in
-        if source_eval.abilities_removed
-        then []
-        else
-          static_effects_for ~ctx ~obj ~eval_so_far:eval_map
-          |> List.filter ~f:(fun (e : Continuous_effect.t) ->
-            Layer.equal (Modification.layer e.modification) layer))
-    in
-    let floating_effs =
-      List.filter active_effects ~f:(fun e ->
-        Layer.equal (Modification.layer e.modification) layer)
-    in
-    let after_effs =
-      apply_in_dependency_order ~obj_map ~world ~apply_modification eval_map
-        (static_effs @ floating_effs)
-    in
-    (* In Layer 7c, also apply +1/+1 and -1/-1 counters on each creature! *)
-    if Layer.equal layer L7c_modify_pt
-    then
-      Map.mapi after_effs ~f:(fun ~key:id ~data:cur_eval ->
-        let obj = Map.find_exn obj_map id in
+  let apply_pt_counters eval_map =
+    List.fold bf_objects ~init:eval_map ~f:(fun acc obj ->
+      if Map.is_empty obj.counters
+      then acc
+      else (
         let plus = Cr_object.counter_count obj Plus_one in
         let minus = Cr_object.counter_count obj Minus_one in
         let net = plus - minus in
         if net = 0
-        then cur_eval
-        else apply_modification ~obj cur_eval (Modify_pt (net, net)))
-    else after_effs
+        then acc
+        else
+          Map.change acc obj.id ~f:(function
+            | None -> None
+            | Some cur_eval ->
+              Some (apply_modification ~obj cur_eval (Modify_pt (net, net))))))
   in
-  List.fold Layer.all ~init:init_eval ~f:apply_layer
+  if (not !any_floating) && not !any_static
+  then apply_pt_counters init_eval
+  else (
+    for li = 0 to num_layers - 1 do
+      match static_sources_by_layer.(li) with
+      | [] | [ _ ] -> ()
+      | xs -> static_sources_by_layer.(li) <- List.rev xs
+    done;
+    let obj_map =
+      List.fold bf_objects ~init:Ids.Card_instance_id.Map.empty ~f:(fun acc o ->
+        Map.set acc ~key:o.id ~data:o)
+    in
+    let world eval_map =
+      { ctx.world with
+        battlefield =
+          lazy
+            (Map.to_alist eval_map
+             |> List.map ~f:(fun (id, ev) -> Map.find_exn obj_map id, ev))
+      }
+    in
+    let rebuild_static_sources_after_copy eval_map =
+      for li = 1 to num_layers - 1 do
+        static_sources_by_layer.(li) <- []
+      done;
+      List.iter bf_objects ~f:(fun obj ->
+        let (ev : Evaluated_characteristics.t) = Map.find_exn eval_map obj.id in
+        let def = Cr_card_dsl.rules_for_face ~extra_defs:ctx.extra_defs ev.face in
+        let mask = static_layer_mask ~obj ~def lsr 1 in
+        if mask <> 0
+        then (
+          let rec add_bits m li =
+            if m <> 0
+            then (
+              if m land 1 <> 0
+              then
+                static_sources_by_layer.(li) <- (obj, def) :: static_sources_by_layer.(li);
+              add_bits (m lsr 1) (li + 1))
+          in
+          add_bits mask 1));
+      for li = 1 to num_layers - 1 do
+        match static_sources_by_layer.(li) with
+        | [] | [ _ ] -> ()
+        | xs -> static_sources_by_layer.(li) <- List.rev xs
+      done
+    in
+    let apply_layer
+      (eval_map : Evaluated_characteristics.t Ids.Card_instance_id.Map.t)
+      (layer : Layer.t)
+      =
+      let li = Layer.to_int layer in
+      let floating_effs = floating_by_layer.(li) in
+      let static_sources = static_sources_by_layer.(li) in
+      let after_effs =
+        if List.is_empty floating_effs && List.is_empty static_sources
+        then eval_map
+        else (
+          let layer_ctx = { ctx with world = world eval_map } in
+          let static_effs =
+            match static_sources with
+            | [] -> []
+            | _ ->
+              List.concat_map static_sources ~f:(fun (obj, def) ->
+                let source = Map.find_exn eval_map obj.id in
+                if source.abilities_removed
+                then []
+                else
+                  static_effects_for_layer
+                    ~ctx:layer_ctx
+                    ~obj
+                    ~def
+                    ~source
+                    ~layer)
+          in
+          let combined =
+            match static_effs, floating_effs with
+            | [], xs | xs, [] -> xs
+            | xs, ys -> xs @ ys
+          in
+          if List.is_empty combined
+          then eval_map
+          else
+            apply_in_dependency_order
+              ~obj_map
+              ~world
+              ~apply_modification
+              eval_map
+              combined)
+      in
+      if Layer.equal layer L1_copy
+         && (not (phys_equal after_effs eval_map))
+         && List.exists bf_objects ~f:(fun obj ->
+              let (before_ev : Evaluated_characteristics.t) = Map.find_exn eval_map obj.id in
+              let (after_ev : Evaluated_characteristics.t) = Map.find_exn after_effs obj.id in
+              not (phys_equal before_ev.face after_ev.face))
+      then rebuild_static_sources_after_copy after_effs;
+      (* In Layer 7c, also apply +1/+1 and -1/-1 counters on each creature! *)
+      if Layer.equal layer L7c_modify_pt then apply_pt_counters after_effs else after_effs
+    in
+    List.fold Layer.all ~init:init_eval ~f:apply_layer)
 ;;

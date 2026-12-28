@@ -990,7 +990,11 @@ type eval_cache_key =
 [@@deriving sexp_of, equal]
 
 type eval_cache_entry =
-  { key : eval_cache_key
+  { active_seat : Seat.t
+  ; creatures_died : int
+  ; levels : int Int.Map.t
+  ; phase_history : Int.Set.t Int.Map.t
+  ; damage_history : Int.Set.t Int.Map.t
   ; map : Evaluated_characteristics.t Ids.Card_instance_id.Map.t
   ; battlefield_ref : Ids.Card_instance_id.t list
   ; active_effects_ref : Cr_layers.Continuous_effect.t list
@@ -1009,8 +1013,27 @@ type eval_cache_entry =
   }
 
 let sexp_of_eval_cache_entry e =
+  let player_filter_state =
+    Array.to_list
+      (Array.mapi e.player_keys ~f:(fun i pk ->
+         let graveyard_cards =
+           Array.to_list (Array.map e.player_gy_objs.(i) ~f:snd)
+         in
+         { pk with graveyard_cards }))
+  in
+  let key : eval_cache_key =
+    { active_seat = e.active_seat
+    ; creatures_died = e.creatures_died
+    ; player_filter_state
+    ; levels = e.levels
+    ; phase_history = e.phase_history
+    ; damage_history = e.damage_history
+    ; effect_states = Array.to_list e.effect_states
+    ; objects = Array.to_list e.obj_keys
+    }
+  in
   [%sexp_of: eval_cache_key * Evaluated_characteristics.t Ids.Card_instance_id.Map.t]
-    (e.key, e.map)
+    (key, e.map)
 ;;
 
 type object_table = Cr_object.t Ids.Card_instance_id.Table.t
@@ -1053,6 +1076,7 @@ type t =
   ; mutable phased_static_grants : Int.Set.t Ids.Card_instance_id.Map.t
   ; mutable effect_provenance : (Seat.t * string * Ids.Stack_item_id.t option) Int.Map.t
   ; mutable commanders_pending_cz_sba : Ids.Card_instance_id.t list
+  ; mutable departed_tokens : Ids.Card_instance_id.t list
   ; mutable extra_turns : Seat.t list
   ; mutable combats_started : int
   ; mutable extra_combats : pending_trigger option list

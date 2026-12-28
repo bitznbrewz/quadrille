@@ -99,6 +99,14 @@ let invariant (t : t) : unit =
           in
           assert (Seat.equal o.owner seat);
           assert (Zone.equal o.zone zone);
+          if o.is_token
+             &&
+             match zone with
+             | Library | Hand | Graveyard | Exile | Command -> true
+             | Battlefield | Stack | Outside_game | Attraction_deck | Junkyard | Wishboard ->
+               false
+          then
+            assert (List.mem t.departed_tokens id ~equal:Ids.Card_instance_id.equal);
           if require_commander then assert o.is_commander;
           record_active ~where:(sprintf "%s.%s" (Seat.to_string seat) zone_name) id)
       in
@@ -1720,6 +1728,7 @@ let create
           ; phased_static_grants = Ids.Card_instance_id.Map.empty
           ; effect_provenance = Int.Map.empty
           ; commanders_pending_cz_sba = []
+          ; departed_tokens = []
           ; extra_turns = []
           ; combats_started = 0
           ; extra_combats = []
@@ -2180,6 +2189,7 @@ module Inspect = struct
     let removed = obj_exn t remove in
     removed.zone <- Exile;
     p.exile <- remove :: p.exile;
+    if removed.is_token then t.departed_tokens <- remove :: t.departed_tokens;
     let obj = alloc_fresh t ~owner ~zone:Graveyard ~visibility:Public oracle in
     p.graveyard <-
       List.map p.graveyard ~f:(fun id ->

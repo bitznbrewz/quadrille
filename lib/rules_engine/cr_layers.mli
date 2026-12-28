@@ -18,6 +18,9 @@ module Layer : sig
     | L7c_modify_pt
     | L7d_switch_pt
   [@@deriving sexp, compare, equal, enumerate]
+
+  val to_int : t -> int
+  val bit : t -> int
 end
 
 module Modification : sig
@@ -121,9 +124,12 @@ val evaluate_battlefield
   :  ctx:Eval_context.t
   -> objects:Cr_object.t list
   -> active_effects:Continuous_effect.t list
-  -> static_effects_for:(
+  -> static_layer_mask:(obj:Cr_object.t -> def:Cr_card_dsl.Card_def.t -> int)
+  -> static_effects_for_layer:(
        ctx:Eval_context.t
        -> obj:Cr_object.t
-       -> eval_so_far:Evaluated_characteristics.t Ids.Card_instance_id.Map.t
+       -> def:Cr_card_dsl.Card_def.t
+       -> source:Evaluated_characteristics.t
+       -> layer:Layer.t
        -> Continuous_effect.t list)
   -> Evaluated_characteristics.t Ids.Card_instance_id.Map.t
