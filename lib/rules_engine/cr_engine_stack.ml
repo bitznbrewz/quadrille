@@ -1537,7 +1537,11 @@ let resolve_top_of_stack t =
                ~affected_seat:None
                eff
            in
-           Option.value resolution_text ~default:summary)
+           (match resolution_text with
+            | Some text ->
+              set_returned_legacy_summary t None;
+              text
+            | None -> summary))
     in
     let deferred_trigger_payment =
       match t.pending_continuation with
@@ -1712,8 +1716,11 @@ let resume_stack_choice t seat (choice : S.choice) indices =
       match item.kind with
       | Triggered tr ->
         if paid then lose_life t seat amount ~reason:tr.label ~is_payment:true ();
-        if Bool.equal paid (Poly.equal if_paid `Resolve) then
+        if Bool.equal paid (Poly.equal if_paid `Resolve)
+        then (
+          let saved_legacy = returned_legacy_summary t in
           ignore (resolve_trigger t item (trigger_argument t tr.subject) : string);
+          set_returned_legacy_summary t saved_legacy);
         Ok ()
       | Spell _ | Activated _ -> assert false)
 ;;

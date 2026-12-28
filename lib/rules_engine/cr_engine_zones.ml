@@ -1416,7 +1416,7 @@ and land_entry t batch (entry : Z.entry) (cond : Dsl.Land_etb_condition.t) name 
         ~min:0
         ~max:1
         eligible
-        (Zone_choice (Entry_reveal (batch, entry, eligible)))
+        (Zone_choice (Entry_reveal (batch, entry, types, eligible)))
   | _ -> finish_entry t batch entry
 ;;
 
@@ -3907,7 +3907,7 @@ let resume_zone_choice t seat (choice : Z.choice) indices =
     let paid = index () = 1 in
     if paid then lose_life t seat amount ~reason:name ~is_payment:true ();
     finish_entry t batch { entry with tapped = entry.tapped || not paid }
-  | Entry_reveal (batch, entry, eligible) ->
+  | Entry_reveal (batch, entry, _types, eligible) ->
     List.iter (select eligible indices) ~f:(reveal_for_decision t);
     finish_entry t batch { entry with tapped = entry.tapped || List.is_empty indices }
   | Order_entries (order, seat, group) ->

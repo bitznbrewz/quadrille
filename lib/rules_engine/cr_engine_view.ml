@@ -382,7 +382,7 @@ let invariant (t : t) : unit =
              assert_no_tokens p.exile;
              assert_no_tokens p.command_zone)
          | Replacement Damage, Choose_options { min_choices = 1; max_choices = 1; _ }
-         | Replacement (Entry _), Choose_options { max_choices = 1; _ }
+         | Replacement (Entry _), Choose_options { max_choices = 0 | 1; _ }
          | (Rule_action | During_resolution), Choose_options _ ->
            List.iter t.pending_triggers ~f:(fun tr ->
              assert (player t tr.controller).alive;
@@ -1075,10 +1075,10 @@ let determinize_for_seat
                  { ev with face = neutral_printed })
            }
          else snap);
-  (* Collect any library cards that [observer] is actively inspecting in a suspended
-     continuation so those exact cards stay at the top of [observer]'s library while the
-     remaining hidden tail is canonically shuffled. *)
-  let observer_pinned_lib_ids =
+  (* Collect any library/hand cards that [observer] is actively inspecting in a suspended
+     continuation so those exact cards stay intact in [det] while remaining hidden cards
+     are canonically shuffled/sampled (#09 / Review #9 P1 #7). *)
+  let observer_pinned_lib_ids, observer_pinned_opp_top, observer_pinned_opp_ids =
     match det.pending_prompt, det.pending_continuation with
     | Some (prompt_seat, _), Some (Await_choice { decision; _ })
       when Seat.equal prompt_seat observer ->
@@ -1088,12 +1088,58 @@ let determinize_for_seat
        | Effect_choice (_, Order_top (top, _, _))
        | Effect_choice (_, Order_bottom (top, _))
        | Effect_choice (_, Iteration_hand top)
-       | Effect_choice (_, Iteration_bottom top) -> top
-       | Effect_choice (_, Order_kept (_, picks, keep, _)) -> picks @ keep
+       | Effect_choice (_, Iteration_bottom top) ->
+         top, None, Ids.Card_instance_id.Set.empty
+       | Effect_choice (_, Order_kept (_, picks, keep, _)) ->
+         picks @ keep, None, Ids.Card_instance_id.Set.empty
        | Effect_choice (_, Top_permutation (orders, _)) ->
-         List.hd orders |> Option.value ~default:[]
-       | _ -> [])
-    | _ -> []
+         List.hd orders |> Option.value ~default:[], None, Ids.Card_instance_id.Set.empty
+       | Effect_choice (_, Acknowledge_top id) ->
+         let owner = (obj_exn det id).owner in
+         if Seat.equal owner observer
+         then [ id ], None, Ids.Card_instance_id.Set.empty
+         else [], Some (owner, id), Ids.Card_instance_id.Set.singleton id
+       | Effect_choice (ctx, Acknowledge) ->
+         let opp_hand =
+           match ctx.target with
+           | Some (Player target_seat) when not (Seat.equal target_seat observer) ->
+             Ids.Card_instance_id.Set.of_list (player det target_seat).hand
+           | _ -> Ids.Card_instance_id.Set.empty
+         in
+         [], None, opp_hand
+       | Effect_choice (_, Search_cards (searched_seat, _, cands))
+         when not (Seat.equal searched_seat observer) ->
+         [], None, Ids.Card_instance_id.Set.of_list cands
+       | _ -> [], None, Ids.Card_instance_id.Set.empty)
+    | _ -> [], None, Ids.Card_instance_id.Set.empty
+  in
+  (* Record any suspended cast/activation plan IDs pointing to an unrevealed opponent
+     hand/library card BEFORE sampling so stale hidden plans can be cleanly scrubbed
+     (Review #9 P1 #5). *)
+  let orig_hidden_cast_plan_ids =
+    let is_unrevealed_hidden id =
+      match find_obj det id with
+      | Some o ->
+        (Zone.equal o.zone Hand || Zone.equal o.zone Library)
+        && not (Card.Visibility.is_visible_to o.visibility observer)
+      | None -> false
+    in
+    match det.pending_prompt, det.pending_continuation with
+    | Some (prompt_seat, _), Some cont when not (Seat.equal prompt_seat observer) ->
+      let ids =
+        match cont with
+        | Choose_x { action = Cast (plan, _); _ } -> [ plan.obj_id ]
+        | Choose_x { action = Activate (plan, _); _ } -> [ plan.obj_id ]
+        | Await_choice { decision = Stack_choice (Sacrifice_for_cost (plan, _, _)); _ } ->
+          [ plan.obj_id ]
+        | Await_choice { decision = Stack_choice (Cast_during_resolution plans); _ } ->
+          List.map plans ~f:(fun (p : Dsl.Cast_plan.t) -> p.obj_id)
+        | Await_choice { decision = Stack_choice (Choose_copy_to_cast (plans, _)); _ } ->
+          List.map plans ~f:(fun (p : Dsl.Cast_plan.t) -> p.obj_id)
+        | _ -> []
+      in
+      List.filter ids ~f:is_unrevealed_hidden |> Ids.Card_instance_id.Set.of_list
+    | _ -> Ids.Card_instance_id.Set.empty
   in
   (* Helper to remap canonicalized unrevealed opponent face-down physical IDs across
      all engine state structures so swapping opening deck slots (e.g. slot 4 vs slot 62)
@@ -1459,7 +1505,8 @@ let determinize_for_seat
         | Entry_controller (b, e, ss) -> Entry_controller (f_batch b, f_entrant e, ss)
         | Entry_mode (b, e, c, s) -> Entry_mode (f_batch b, f_entry e, c, s)
         | Entry_life (b, e, s, n) -> Entry_life (f_batch b, f_entry e, s, n)
-        | Entry_reveal (b, e, ids) -> Entry_reveal (f_batch b, f_entry e, f_list ids)
+        | Entry_reveal (b, e, types, ids) ->
+          Entry_reveal (f_batch b, f_entry e, types, f_list ids)
         | Order_entries (eo, s, es) ->
           Order_entries (f_entry_order eo, s, List.map es ~f:f_entry)
         | Aura_attachment (ar, id, ids) ->
@@ -1516,11 +1563,12 @@ let determinize_for_seat
         | Acknowledge_top id -> Acknowledge_top (f id)
         | Take_revealed (s, a, b) -> Take_revealed (s, f_list a, f_list b)
         | Designate_bearer ids -> Designate_bearer (f_list ids)
-        | Discard { filter; candidates; chosen; rest } ->
+        | Discard { filter; requested; candidates; chosen; rest } ->
           Discard
             { filter = f_filter filter
+            ; requested
             ; candidates = f_list candidates
-            ; chosen = List.map chosen ~f:(fun (s, ids) -> s, f_list ids)
+            ; chosen = List.map chosen ~f:(fun (s, n, ids) -> s, n, f_list ids)
             ; rest = List.map rest ~f:(fun (s, n, ids) -> s, n, f_list ids)
             }
         | Tuck id -> Tuck (f id)
@@ -1872,7 +1920,12 @@ let determinize_for_seat
            normalize hidden-zone timestamps before partitioning into hand and library.
            This erases private mulligan bottom choices and guarantees bit-identical IDs
            and snapshots whenever [Seat_view] matches. *)
-        let top_opt = library_top det ~eval ~public_only:true s in
+        let top_opt =
+          match observer_pinned_opp_top with
+          | Some (pinned_seat, pinned_id) when Seat.equal pinned_seat s ->
+            find_obj det pinned_id
+          | _ -> library_top det ~eval ~public_only:true s
+        in
         let known_top, rest_lib_ids =
           match p.library, top_opt with
           | hd :: tl, Some top when Ids.Card_instance_id.equal hd top.id -> [ hd ], tl
@@ -1880,7 +1933,9 @@ let determinize_for_seat
         in
         let is_known id =
           let o = obj_exn det id in
-          o.is_commander || Card.Visibility.is_visible_to o.visibility observer
+          o.is_commander
+          || Card.Visibility.is_visible_to o.visibility observer
+          || Set.mem observer_pinned_opp_ids id
         in
         let revealed_hand_ids, hidden_hand_ids = List.partition_tf p.hand ~f:is_known in
         let revealed_rest_lib_ids, hidden_lib_ids =
@@ -2065,16 +2120,32 @@ let determinize_for_seat
   in
   let matches_for_ctx (ctx : Effect_frame.context) =
     let det_eval = evaluate_battlefield det in
+    let source =
+      match Option.bind ctx.item ~f:ability_source with
+      | Some ability -> Some (filter_source det ability)
+      | None -> find_obj det ctx.source_id
+    in
     let fctx =
       filter_context
         det
         ~eval:det_eval
         ~controller:ctx.controller
-        ?source:(find_obj det ctx.source_id)
+        ?source
+        ?affected:ctx.affected_seat
+        ?x:ctx.chosen_x
+        ~trigger_amount:ctx.trigger_amount
     in
     fun filter id ->
       let obj = obj_exn det id in
-      Eval_filter.matches fctx filter obj (characteristics det obj)
+      let ev =
+        if Zone.equal obj.zone Graveyard
+        then (
+          match fctx.world.graveyard_entry obj.owner id with
+          | Some (_, gy_ev) -> gy_ev
+          | None -> characteristics det obj)
+        else characteristics det obj
+      in
+      Eval_filter.matches fctx filter obj ev
   in
   let is_publicly_revealed_top seat id =
     match library_top det ~eval:(evaluate_battlefield det) ~public_only:true seat with
@@ -2228,28 +2299,15 @@ let determinize_for_seat
           List.filter p.hand ~f:(fun id -> in_hand_non_self id && is_land_id id))
       in
       let new_retrace_land =
-        match cast.retrace_land with
-        | None -> None
-        | Some old_id ->
-          if List.mem p.hand old_id ~equal:Ids.Card_instance_id.equal
-             && in_hand_non_self old_id
-             && is_land_id old_id
-          then Some old_id
-          else List.find p.hand ~f:(fun id -> in_hand_non_self id && is_land_id id)
+        Option.bind cast.retrace_land ~f:(fun _ ->
+          List.find p.hand ~f:(fun id -> in_hand_non_self id && is_land_id id))
       in
       let new_discardable =
         List.filter p.hand ~f:(fun id ->
           in_hand_non_self id
           && not (Option.exists new_retrace_land ~f:(Ids.Card_instance_id.equal id)))
       in
-      let new_discard =
-        match cast.discard with
-        | None -> None
-        | Some old_id ->
-          if List.mem new_discardable old_id ~equal:Ids.Card_instance_id.equal
-          then Some old_id
-          else List.hd new_discardable
-      in
+      let new_discard = Option.bind cast.discard ~f:(fun _ -> List.hd new_discardable) in
       { cast with
         retrace_land = new_retrace_land
       ; discard = new_discard
@@ -2258,37 +2316,39 @@ let determinize_for_seat
       })
   in
   let rebuild_discard_participants ctx ~filter ~chosen ~rest =
-    let matches_card id = matches_for_ctx ctx filter id in
-    let fallback_oracle = fallback_oracle_for_filter filter in
-    let rebuild_seat_ids seat ~min_needed =
-      ensure_matching_in_hand
-        seat
-        ?fallback_oracle
-        ~min_needed
-        ~matches:matches_card
-        ();
-      let matches_now = matches_for_ctx ctx filter in
-      List.filter (player det seat).hand ~f:matches_now
-    in
+    let matches_now = matches_for_ctx ctx filter in
     let new_chosen =
-      List.map chosen ~f:(fun (s, old_picks) ->
+      List.map chosen ~f:(fun (s, n, old_picks) ->
         if Seat.equal s observer
-        then s, old_picks
+        then s, n, old_picks
         else (
-          let need = List.length old_picks in
-          let elig = rebuild_seat_ids s ~min_needed:need in
-          s, List.take elig need))
+          let elig = List.filter (player det s).hand ~f:matches_now in
+          s, n, List.take elig (Int.min n (List.length elig))))
     in
     let new_rest =
       List.map rest ~f:(fun (s, n, old_ids) ->
         if Seat.equal s observer
         then s, n, old_ids
         else (
-          let need = Int.min n (List.length old_ids) in
-          let elig = rebuild_seat_ids s ~min_needed:need in
+          let elig = List.filter (player det s).hand ~f:matches_now in
           s, n, elig))
     in
     new_chosen, new_rest
+  in
+  let update_discard_previous ~chosen ~prompt_count ~rest =
+    let counts =
+      List.map chosen ~f:(fun (_, _, ids) -> List.length ids)
+      @ Option.to_list prompt_count
+      @ List.map rest ~f:(fun (_, n, ids) -> Int.min n (List.length ids))
+    in
+    let total = List.sum (module Int) counts ~f:Fn.id in
+    let maximum = List.fold counts ~init:0 ~f:Int.max in
+    det.resolving_stack_context
+    <- Option.map det.resolving_stack_context ~f:(fun rc ->
+         { rc with
+           previous =
+             Option.map rc.previous ~f:(fun prev -> { prev with count = total; maximum })
+         })
   in
   let rebuild_select_picks ctx (coll : Effect_frame.selection Effect_frame.collection) =
     match coll.task.from_zone, coll.task.destination with
@@ -2314,8 +2374,9 @@ let determinize_for_seat
     | _ -> coll
   in
   (* Refresh deferred cast frames and simultaneous hand-discard collections stored in
-     [det.pending_steps] so modal Retrace spells and earlier choice frames never carry
-     stale pre-determinization hand IDs (#09 / Review #8 P1 #4, P1 #5). *)
+     [det.pending_steps] and [Sacrifice_payment] graveyard-order choices so modal Retrace
+     spells and sacrifice-payment suspensions never carry stale pre-determinization hand
+     IDs (#09 / Review #8 P1 #4, P1 #5, Review #9 P1 #2). *)
   det.pending_steps
   <- List.map det.pending_steps ~f:(function
        | Stack_step (Pay_cast c) -> Stack_step (Pay_cast (refresh_cast_frame c))
@@ -2325,6 +2386,26 @@ let determinize_for_seat
        | Effect_step (ctx, Collect_players ({ task = Select task; _ } as coll)) ->
          let coll' = rebuild_select_picks ctx { coll with task } in
          Effect_step (ctx, Collect_players { coll' with task = Select task })
+       | other -> other);
+  det.pending_continuation
+  <- Option.map det.pending_continuation ~f:(function
+       | Await_choice
+           { origin
+           ; decision =
+               Zone_choice
+                 (Graveyard
+                    (({ action = Sacrifice_payment (Spell cast); _ } as round), cards))
+           } ->
+         Await_choice
+           { origin
+           ; decision =
+               Zone_choice
+                 (Graveyard
+                    ( { round with
+                        action = Sacrifice_payment (Spell (refresh_cast_frame cast))
+                      }
+                    , cards ))
+           }
        | other -> other);
   (match det.opening, det.pending_prompt with
    | Some op, _ -> det.pending_prompt <- first_opening_prompt det op
@@ -2352,13 +2433,22 @@ let determinize_for_seat
           | Top_permutation (orders, _) ->
             let top = List.hd orders |> Option.value ~default:[] in
             Some (Top_permutation (orders, tail_excluding top))
-          | Discard { filter; candidates; chosen; rest } ->
+          | Discard { filter; requested; candidates; chosen; rest } ->
             let new_chosen, new_rest =
               rebuild_discard_participants ctx ~filter ~chosen ~rest
             in
+            update_discard_previous
+              ~chosen:new_chosen
+              ~prompt_count:(Some (Int.min requested (List.length candidates)))
+              ~rest:new_rest;
             Some
               (Discard
-                 { filter; candidates; chosen = new_chosen; rest = new_rest })
+                 { filter
+                 ; requested
+                 ; candidates
+                 ; chosen = new_chosen
+                 ; rest = new_rest
+                 })
           | Select_cards (coll, cands) ->
             let coll' = rebuild_select_picks ctx coll in
             Some (Select_cards (coll', cands))
@@ -2532,19 +2622,33 @@ let determinize_for_seat
              ~min:1
              ~max:1
              [ Cr_object.physical_name (obj_exn det new_id) ]
-         | Effect_choice (ctx, Discard { filter; candidates = _; chosen; rest }) ->
+         | Effect_choice (ctx, Discard { filter; requested; candidates = _; chosen; rest }) ->
+           let matches_initial = matches_for_ctx ctx filter in
+           let initial_cands = List.filter p_prompt.hand ~f:matches_initial in
+           if List.is_empty initial_cands && requested > 0
+           then
+             ensure_matching_in_hand
+               prompt_seat
+               ?fallback_oracle:(fallback_oracle_for_filter filter)
+               ~min_needed:1
+               ~matches:matches_initial
+               ();
            let new_chosen, new_rest =
              rebuild_discard_participants ctx ~filter ~chosen ~rest
            in
-           ensure_matching_in_hand
-             prompt_seat
-             ?fallback_oracle:(fallback_oracle_for_filter filter)
-             ~min_needed:min_c
-             ~matches:(matches_for_ctx ctx filter)
-             ();
            let new_cands =
              List.filter p_prompt.hand ~f:(matches_for_ctx ctx filter)
            in
+           let new_count = Int.min requested (List.length new_cands) in
+           let new_header =
+             if new_count = 1
+             then "Choose a card to discard"
+             else sprintf "Discard %d cards in graveyard order, top first" new_count
+           in
+           update_discard_previous
+             ~chosen:new_chosen
+             ~prompt_count:(Some new_count)
+             ~rest:new_rest;
            det.pending_continuation
            <- Some
                 (Await_choice
@@ -2554,6 +2658,7 @@ let determinize_for_seat
                          ( ctx
                          , Discard
                              { filter
+                             ; requested
                              ; candidates = new_cands
                              ; chosen = new_chosen
                              ; rest = new_rest
@@ -2561,9 +2666,9 @@ let determinize_for_seat
                    });
            update_choose_options
              prompt_seat
-             ~header
-             ~min:min_c
-             ~max:max_c
+             ~header:new_header
+             ~min:new_count
+             ~max:new_count
              (List.map new_cands ~f:card_option_label)
          | Effect_choice (ctx, Select_cards (coll, cands)) ->
            let coll = rebuild_select_picks ctx coll in
@@ -2591,7 +2696,9 @@ let determinize_for_seat
                List.filter
                  (p_prompt.hand @ p_prompt.graveyard)
                  ~f:(matches_card coll.task.filter)
-             | `Battlefield | `Wishboard -> cands
+             | `Wishboard ->
+               List.filter p_prompt.wishboard ~f:(matches_card coll.task.filter)
+             | `Battlefield -> cands
            in
            det.pending_continuation
            <- Some
@@ -2751,6 +2858,146 @@ let determinize_for_seat
            in
            det.pending_continuation
            <- Some (Await_choice { origin; decision = Stack_choice sc' })
+         | Stack_choice (Sacrifice_for_cost (plan, _, _)) ->
+           if Set.mem orig_hidden_cast_plan_ids plan.obj_id
+           then (
+             det.pending_prompt <- None;
+             det.pending_continuation <- None;
+             det.pending_internal_choices <- [];
+             det.prompt_reported <- false)
+           else if Zone.equal (obj_exn det plan.obj_id).zone Graveyard
+                   && List.mem
+                        (lookup_def det plan.face.oracle).extra_keywords
+                        Retrace
+                        ~equal:Cr_keyword.equal
+           then
+             ensure_matching_in_hand
+               prompt_seat
+               ~exclude_id:plan.obj_id
+               ~fallback_oracle:fallback_land
+               ~min_needed:1
+               ~matches:is_land_id
+               ()
+         | Stack_choice (Cast_during_resolution plans) ->
+           let orig_opts =
+             match prompt with
+             | Choose_options { options; _ } -> options
+             | _ -> [ "Decline" ]
+           in
+           let decline_label, plan_opts =
+             match orig_opts with
+             | hd :: tl -> hd, tl
+             | [] -> "Decline", []
+           in
+           let plan_is_valid (plan : Dsl.Cast_plan.t) =
+             (not (Set.mem orig_hidden_cast_plan_ids plan.obj_id))
+             &&
+             match find_obj det plan.obj_id with
+             | Some o ->
+               (not (Zone.equal o.zone Library))
+               && (Zone.equal o.zone Graveyard
+                   || Zone.equal o.zone Exile
+                   || Zone.equal o.zone Command
+                   || Card.Oracle_card.equal (Cr_object.For_view.oracle o) plan.face.oracle)
+             | None -> false
+           in
+           let paired =
+             List.zip_with_remainder plans plan_opts |> fst
+             |> List.filter ~f:(fun (plan, _) -> plan_is_valid plan)
+           in
+           let new_plans = List.map paired ~f:fst in
+           let new_opts = decline_label :: List.map paired ~f:snd in
+           det.pending_continuation
+           <- Some
+                (Await_choice
+                   { origin; decision = Stack_choice (Cast_during_resolution new_plans) });
+           update_choose_options prompt_seat ~header ~min:1 ~max:1 new_opts
+         | Stack_choice (Choose_copy_to_cast (plans, links)) ->
+           let orig_opts =
+             match prompt with
+             | Choose_options { options; _ } -> options
+             | _ -> [ "Decline" ]
+           in
+           let decline_label, plan_opts =
+             match orig_opts with
+             | hd :: tl -> hd, tl
+             | [] -> "Decline", []
+           in
+           let plan_is_valid (plan : Dsl.Cast_plan.t) =
+             (not (Set.mem orig_hidden_cast_plan_ids plan.obj_id))
+             &&
+             match find_obj det plan.obj_id with
+             | Some o ->
+               (not (Zone.equal o.zone Library))
+               && (Zone.equal o.zone Graveyard
+                   || Zone.equal o.zone Exile
+                   || Zone.equal o.zone Command
+                   || Card.Oracle_card.equal (Cr_object.For_view.oracle o) plan.face.oracle)
+             | None -> false
+           in
+           let paired =
+             List.zip_with_remainder plans plan_opts |> fst
+             |> List.filter ~f:(fun (plan, _) -> plan_is_valid plan)
+           in
+           let new_plans = List.map paired ~f:fst in
+           let new_opts = decline_label :: List.map paired ~f:snd in
+           det.pending_continuation
+           <- Some
+                (Await_choice
+                   { origin
+                   ; decision = Stack_choice (Choose_copy_to_cast (new_plans, links))
+                   });
+           update_choose_options prompt_seat ~header ~min:1 ~max:1 new_opts
+         | Zone_choice (Opening_permanent _cards) ->
+           let new_cards =
+             List.filter p_prompt.hand ~f:(fun id ->
+               let def = lookup_def det (off_battlefield_face (obj_exn det id)) in
+               List.mem def.statics Opening_hand_battlefield ~equal:Dsl.Static_def.equal)
+           in
+           det.pending_continuation
+           <- Some
+                (Await_choice
+                   { origin; decision = Zone_choice (Opening_permanent new_cards) });
+           update_choose_options
+             prompt_seat
+             ~header
+             ~min:0
+             ~max:(List.length new_cards)
+             (List.map new_cards ~f:card_option_label)
+         | Zone_choice (Entry_reveal (batch, entry, types, _eligible)) ->
+           let det_eval = evaluate_battlefield det in
+           let fctx =
+             filter_context
+               det
+               ~eval:det_eval
+               ~controller:prompt_seat
+               ?source:(find_obj det entry.request.card)
+           in
+           let reveal_filter =
+             Object_filter.And
+               [ Has_type Land
+               ; Or (List.map types ~f:(fun ty -> Object_filter.Has_basic_land_type ty))
+               ]
+           in
+           let new_eligible =
+             List.filter p_prompt.hand ~f:(fun id ->
+               (not (Ids.Card_instance_id.equal id entry.request.card))
+               &&
+               let card = obj_exn det id in
+               Eval_filter.matches fctx reveal_filter card (characteristics det card))
+           in
+           det.pending_continuation
+           <- Some
+                (Await_choice
+                   { origin
+                   ; decision = Zone_choice (Entry_reveal (batch, entry, types, new_eligible))
+                   });
+           update_choose_options
+             prompt_seat
+             ~header
+             ~min:0
+             ~max:(Int.min 1 (List.length new_eligible))
+             (List.map new_eligible ~f:card_option_label)
          | _ -> ())
       | Some (Choose_activation_payment { plan; candidates = _ }) ->
         let header =
@@ -2775,6 +3022,18 @@ let determinize_for_seat
                 (List.map options ~f:fst)
             | None -> ())
          | None -> ())
+      | Some (Choose_x { action = Cast (plan, _); _ })
+        when Set.mem orig_hidden_cast_plan_ids plan.obj_id ->
+        det.pending_prompt <- None;
+        det.pending_continuation <- None;
+        det.pending_internal_choices <- [];
+        det.prompt_reported <- false
+      | Some (Choose_x { action = Activate (plan, _); _ })
+        when Set.mem orig_hidden_cast_plan_ids plan.obj_id ->
+        det.pending_prompt <- None;
+        det.pending_continuation <- None;
+        det.pending_internal_choices <- [];
+        det.prompt_reported <- false
       | Some
           ( Trigger_payment_prompt _
           | Choose_x _

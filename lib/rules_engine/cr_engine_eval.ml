@@ -135,94 +135,111 @@ let rec filter_world_for_bf t ~bf_lazy : Eval_filter.world =
            let obj = obj_exn t id in
            obj, Cr_layers.outside_battlefield ~extra_defs:t.extra_defs obj)))
   in
-  let resolved_gy_by_seat =
-    Array.init n_players ~f:(fun idx ->
-      lazy
-        (let raw_entries = Lazy.force raw_gy_by_seat.(idx) in
-         let distinct_cda_names =
-           List.fold raw_entries ~init:String.Set.empty ~f:(fun acc (_, (ev : Evaluated_characteristics.t)) ->
-             let def = Dsl.rules_for_face ~extra_defs:t.extra_defs ev.face in
-             match Dsl.Static_def.self_cda_pt def.statics with
-             | Some _ -> Set.add acc ev.name
-             | None -> acc)
-         in
-         let num_distinct = Set.length distinct_cda_names in
-         if num_distinct = 0
-         then raw_entries
-         else (
-           let max_iters = num_distinct + 1 in
-           let cur = ref raw_entries in
-           let iter = ref 0 in
-           let changed = ref true in
-           while !changed && !iter < max_iters do
-             changed := false;
-             let prev_entries = !cur in
-             let prev_world =
-               make_world ~graveyard:(fun s ->
-                 let s_idx = Seat.to_int s in
-                 if s_idx = idx then prev_entries else Lazy.force raw_gy_by_seat.(s_idx))
+  let resolving_seat = Array.create ~len:n_players false in
+  let resolved_gy_by_seat = Array.create ~len:n_players (Lazy.from_val []) in
+  for idx = 0 to n_players - 1 do
+    resolved_gy_by_seat.(idx)
+    <- lazy
+        (resolving_seat.(idx) <- true;
+         Exn.protect
+           ~finally:(fun () -> resolving_seat.(idx) <- false)
+           ~f:(fun () ->
+             let raw_entries = Lazy.force raw_gy_by_seat.(idx) in
+             let distinct_cda_names =
+               List.fold
+                 raw_entries
+                 ~init:String.Set.empty
+                 ~f:(fun acc (_, (ev : Evaluated_characteristics.t)) ->
+                   let def = Dsl.rules_for_face ~extra_defs:t.extra_defs ev.face in
+                   match Dsl.Static_def.self_cda_pt def.statics with
+                   | Some _ -> Set.add acc ev.name
+                   | None -> acc)
              in
-             let next_entries =
-               List.map prev_entries ~f:(fun ((obj : Cr_object.t), (ev : Evaluated_characteristics.t)) ->
-                 let def = Dsl.rules_for_face ~extra_defs:t.extra_defs ev.face in
-                 let updated =
-                   List.fold def.statics ~init:ev ~f:(fun acc static_def ->
-                     match continuous_grant_of_static static_def with
-                     | Some { cond; filter = Self; mods } ->
-                       let cda_ctx : Eval_filter.context =
-                         { world = prev_world
-                         ; controller = obj.owner
-                         ; source = Some obj
-                         ; affected = None
-                         ; x = 0
-                         ; trigger_amount = 0
-                         }
-                       in
-                       let value q = Eval_filter.quantity cda_ctx ~controller:obj.owner q in
-                       if not (static_condition cda_ctx ~value cond)
-                       then acc
-                       else
-                         List.fold mods ~init:acc ~f:(fun acc2 -> function
-                           | Set_cda_pt (pq, tq) ->
-                             let p = Some (value pq)
-                             and tg = Some (value tq) in
-                             { acc2 with
-                               base_power = p
-                             ; base_toughness = tg
-                             ; power = p
-                             ; toughness = tg
-                             }
-                           | Add_legendary
-                           | Remove_legendary
-                           | Add_type _
-                           | Add_subtype _
-                           | Set_types_and_subtypes _
-                           | Become_basic_land _
-                           | Add_basic_land_type _
-                           | Set_colors _
-                           | Add_color _
-                           | Remove_all_abilities
-                           | Add_keyword _
-                           | Grant_ability _
-                           | Restrict _
-                           | Cant_block
-                           | Set_base_stat _
-                           | Set_base_pt _
-                           | Modify_pt _
-                           | Switch_pt -> acc2)
-                     | Some _ | None -> acc)
+             let num_distinct = Set.length distinct_cda_names in
+             if num_distinct = 0
+             then raw_entries
+             else (
+               let max_iters = num_distinct + 1 in
+               let cur = ref raw_entries in
+               let iter = ref 0 in
+               let changed = ref true in
+               while !changed && !iter < max_iters do
+                 changed := false;
+                 let prev_entries = !cur in
+                 let prev_world =
+                   make_world ~graveyard:(fun s ->
+                     let s_idx = Seat.to_int s in
+                     if s_idx = idx
+                     then prev_entries
+                     else if resolving_seat.(s_idx)
+                     then Lazy.force raw_gy_by_seat.(s_idx)
+                     else Lazy.force resolved_gy_by_seat.(s_idx))
                  in
-                 if not
-                      (Option.equal Int.equal ev.power updated.power
-                       && Option.equal Int.equal ev.toughness updated.toughness)
-                 then changed := true;
-                 obj, updated)
-             in
-             cur := next_entries;
-             incr iter
-           done;
-           !cur)))
-  in
+                 let next_entries =
+                   List.map
+                     prev_entries
+                     ~f:(fun ((obj : Cr_object.t), (ev : Evaluated_characteristics.t)) ->
+                       let def = Dsl.rules_for_face ~extra_defs:t.extra_defs ev.face in
+                       let updated =
+                         List.fold def.statics ~init:ev ~f:(fun acc static_def ->
+                           match continuous_grant_of_static static_def with
+                           | Some { cond; filter = Self; mods } ->
+                             let cda_ctx : Eval_filter.context =
+                               { world = prev_world
+                               ; controller = obj.owner
+                               ; source = Some obj
+                               ; affected = None
+                               ; x = 0
+                               ; trigger_amount = 0
+                               }
+                             in
+                             let value q =
+                               Eval_filter.quantity cda_ctx ~controller:obj.owner q
+                             in
+                             if not (static_condition cda_ctx ~value cond)
+                             then acc
+                             else
+                               List.fold mods ~init:acc ~f:(fun acc2 -> function
+                                 | Set_cda_pt (pq, tq) ->
+                                   let p = Some (value pq)
+                                   and tg = Some (value tq) in
+                                   { acc2 with
+                                     base_power = p
+                                   ; base_toughness = tg
+                                   ; power = p
+                                   ; toughness = tg
+                                   }
+                                 | Add_legendary
+                                 | Remove_legendary
+                                 | Add_type _
+                                 | Add_subtype _
+                                 | Set_types_and_subtypes _
+                                 | Become_basic_land _
+                                 | Add_basic_land_type _
+                                 | Set_colors _
+                                 | Add_color _
+                                 | Remove_all_abilities
+                                 | Add_keyword _
+                                 | Grant_ability _
+                                 | Restrict _
+                                 | Cant_block
+                                 | Set_base_stat _
+                                 | Set_base_pt _
+                                 | Modify_pt _
+                                 | Switch_pt -> acc2)
+                           | Some _ | None -> acc)
+                       in
+                       if not
+                            (Option.equal Int.equal ev.power updated.power
+                             && Option.equal Int.equal ev.toughness updated.toughness)
+                       then changed := true;
+                       obj, updated)
+                 in
+                 cur := next_entries;
+                 incr iter
+               done;
+               !cur)))
+  done;
   make_world ~graveyard:(fun s -> Lazy.force resolved_gy_by_seat.(Seat.to_int s))
 ;;
 

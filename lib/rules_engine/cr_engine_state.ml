@@ -465,7 +465,7 @@ module Zone_frame = struct
     | Entry_controller of batch * entrant * Seat.t list
     | Entry_mode of batch * entry * Dsl.Land_etb_condition.t * string
     | Entry_life of batch * entry * string * int
-    | Entry_reveal of batch * entry * card_id list
+    | Entry_reveal of batch * entry * Basic_land_type.t list * card_id list
     | Order_entries of entry_order * Seat.t * entry list
     | Aura_attachment of aura_returns * card_id * card_id list
     | Commander of commanders * card_id * Zone.t * bool
@@ -614,8 +614,9 @@ module Effect_frame = struct
     | Modal of Dsl.Core_effect.t list * int list
     | Discard of
         { filter : Object_filter.t
+        ; requested : int
         ; candidates : card_id list
-        ; chosen : (Seat.t * card_id list) list
+        ; chosen : (Seat.t * int * card_id list) list
         ; rest : (Seat.t * int * card_id list) list
         }
     | Tuck of card_id

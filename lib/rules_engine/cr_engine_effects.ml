@@ -41,7 +41,7 @@ let rec discard_together ?(filter = Object_filter.Any) t ctx chosen requests =
   match requests with
   | [] ->
     let moves =
-      List.concat_map (List.rev chosen) ~f:(fun (_, ids) ->
+      List.concat_map (List.rev chosen) ~f:(fun (_, _, ids) ->
         List.rev_map ids ~f:(fun id -> obj_exn t id, Zone.Graveyard))
     in
     move_cards t moves
@@ -50,7 +50,7 @@ let rec discard_together ?(filter = Object_filter.Any) t ctx chosen requests =
     if count <= 0
     then discard_together ~filter t ctx chosen rest
     else if List.length ids = 1
-    then discard_together ~filter t ctx ((seat, ids) :: chosen) rest
+    then discard_together ~filter t ctx ((seat, n, ids) :: chosen) rest
     else (
       let header =
         if count = 1
@@ -64,7 +64,8 @@ let rec discard_together ?(filter = Object_filter.Any) t ctx chosen requests =
         ~min:count
         ~max:count
         ids
-        (Effect_choice (ctx, Discard { filter; candidates = ids; chosen; rest })))
+        (Effect_choice
+           (ctx, Discard { filter; requested = n; candidates = ids; chosen; rest })))
 ;;
 
 (* An uncounterable spell is still a legal target. Check protection at resolution and
@@ -350,7 +351,15 @@ let selector_for t (ctx : F.context) eval =
 
 let matches_in t selector filter id =
   let obj = obj_exn t id in
-  Eval_filter.matches selector filter obj (characteristics t obj)
+  let ev =
+    if Zone.equal obj.zone Graveyard
+    then (
+      match selector.Eval_filter.world.graveyard_entry obj.owner id with
+      | Some (_, gy_ev) -> gy_ev
+      | None -> characteristics t obj)
+    else characteristics t obj
+  in
+  Eval_filter.matches selector filter obj ev
 ;;
 
 let matching_in t eval selector filter =
@@ -2525,7 +2534,12 @@ and effect_step t (ctx : F.context) (step : F.step) =
       (* CR 101.4. Don't expose a private discard until every player
          has decided. Sacrifices are simultaneous too. *)
       (match task.destination with
-       | `Discard -> discard_together t ctx picks []
+       | `Discard ->
+         discard_together
+           t
+           ctx
+           (List.map picks ~f:(fun (s, ids) -> s, List.length ids, ids))
+           []
        | `Sacrifice -> sacrifice_together t (List.map objects ~f:fst)
        | _ -> ())
     | Collect_players { remaining = seat :: remaining; count; task; picks } ->
@@ -2894,7 +2908,12 @@ let resume_effect_choice t seat (ctx : F.context) (choice : F.choice) indices =
     let selected = select candidates indices in
     sacrifice_together t (List.map selected ~f:(obj_exn t));
     next (Queue_reflexive (List.length selected, label, body))
-  | May body -> if one () = 0 then ignore (resolve t ctx (Core body) : string)
+  | May body ->
+    if one () = 0
+    then (
+      let saved_legacy = returned_legacy_summary t in
+      ignore (resolve t ctx (Core body) : string);
+      set_returned_legacy_summary t saved_legacy)
   | Designate_bearer ids ->
     let obj = obj_exn t (List.nth_exn ids (one ())) in
     (player t controller).ring_bearer <- Some (obj.id, obj.timestamp);
@@ -2905,13 +2924,20 @@ let resume_effect_choice t seat (ctx : F.context) (choice : F.choice) indices =
     (* Each option finishes, including nested cast decisions, before the next player
        chooses. Only this branch binds the affected player. *)
     let _, body = List.nth_exn choices (one ()) in
+    let saved_legacy = returned_legacy_summary t in
     ignore (resolve t { ctx with affected_seat = Some seat } (Core body) : string);
+    set_returned_legacy_summary t saved_legacy;
     next (Next_chooser (rest, header, choices))
   | Modal (modes, presented) ->
     let positions = List.sort (select presented indices) ~compare:Int.compare in
     next (Resolve_sequence (select modes positions))
-  | Discard { filter; candidates; chosen; rest } ->
-    discard_together ~filter t ctx ((seat, select candidates indices) :: chosen) rest
+  | Discard { filter; requested; candidates; chosen; rest } ->
+    discard_together
+      ~filter
+      t
+      ctx
+      ((seat, requested, select candidates indices) :: chosen)
+      rest
   | Tuck id -> moves t ~top:(one () = 0) Library [ id ]
   | Select_cards (state, ids) ->
     let picks =
@@ -3136,7 +3162,10 @@ let resolve_effect
     let first, second = Option.value_exn (Dsl.Cast_plan.independent_modes plan) in
     (* Each slot is checked once, before either effect. Preserve the second target even if
        the first effect opens a player decision. *)
-    Option.iter target ~f:(fun _ -> ignore (resolve t ctx (Core first) : string));
+    Option.iter target ~f:(fun _ ->
+      let saved_legacy = returned_legacy_summary t in
+      ignore (resolve t ctx (Core first) : string);
+      set_returned_legacy_summary t saved_legacy);
     Option.iter
       (List.hd (additional_targets choice))
       ~f:(fun target ->
