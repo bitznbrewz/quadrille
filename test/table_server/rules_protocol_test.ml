@@ -2984,141 +2984,153 @@ let%test_unit "Review #16 P1 #1: migrated legacy room rejects post-cutoff physic
     in
     let on_update ~new_logs:_ = ()
     and on_bots_changed () = () in
-    let%bind session1 =
-      Rules_session.restore
-        ~room_code:"vtt-legacy-combat-r16"
-        ~bot_think_delay:Time_ns.Span.zero
-        ~persisted:persisted_legacy
-        ~on_update
-        ~on_bots_changed
-        ()
-      >>| Result.ok_or_failwith
-    in
-    let%bind () = Rules_session.advance_until_human_or_done session1 in
-    let state_of seat =
-      Rules_session.project_rules_state
-        ~viewer:(Viewer.Seat seat)
-        ~seats_readiness:[]
-        session1
-    in
-    (* Play lands + cast disguised Coveted Falcon, then advance to Declare_blockers where
-       Seat_1 tries to block Falcon using its physical ID (rejected!) and then its public
-       ID (accepted!). *)
-    let tested_reject = ref false in
-    let last_attacker_phys_id = ref None in
-    let rec play fuel =
-      if fuel <= 0 || !tested_reject
-      then return ()
-      else (
-        let st0 = state_of 0 in
-        let st1 = state_of 1 in
-        let acting =
-          if Option.is_some st0.pending_prompt
-          then Some (0, st0)
-          else if Option.is_some st1.pending_prompt
-          then Some (1, st1)
-          else None
-        in
-        match acting with
-        | None -> return ()
-        | Some (seat, st) ->
-          let did = Option.value_exn st.decision_id in
-          (match st.pending_prompt with
-           | Some (Declare_attackers { eligible_attackers; _ }) ->
-             let assigns =
-               match seat, eligible_attackers with
-               | 0, aid :: _ ->
-                 last_attacker_phys_id := Some aid;
-                 [ { Protocol.Rules_attack_assignment.attacker = aid; defender = 1 } ]
-               | _ -> []
-             in
-             Rules_session.apply_human_action
-               session1
-               ~seat
-               ~decision_id:did
-               (Declare_attackers { assignments = assigns })
-             |> Result.ok_or_failwith
-           | Some (Declare_blockers { incoming_attackers; eligible_blockers })
-             when seat = 1 ->
-             (match incoming_attackers, eligible_blockers, !last_attacker_phys_id with
-              | atk_id :: _, blk_id :: _, Some phys_id when atk_id >= 1_000_000 ->
-                assert (phys_id <> atk_id);
-                (* 1. Submit physical ID -> MUST be rejected in live play! *)
-                let bad_res =
-                  Rules_session.apply_human_action
-                    session1
-                    ~seat:1
-                    ~decision_id:did
-                    (Declare_blockers
-                       { assignments = [ { blocker = blk_id; attacker = phys_id } ] })
-                in
-                assert (Result.is_error bad_res);
-                (* 2. Submit legal public ID -> MUST succeed! *)
-                Rules_session.apply_human_action
-                  session1
-                  ~seat:1
-                  ~decision_id:did
-                  (Declare_blockers
-                     { assignments = [ { blocker = blk_id; attacker = atk_id } ] })
-                |> Result.ok_or_failwith;
-                tested_reject := true
-              | _ ->
-                Rules_session.apply_human_action
-                  session1
-                  ~seat
-                  ~decision_id:did
-                  (Declare_blockers { assignments = [] })
-                |> Result.ok_or_failwith)
-           | Some (Priority { choices }) ->
-             let find_choice pred =
-               List.find_map choices ~f:(fun c -> Option.some_if (pred c.kind) c.index)
-             in
-             let act_choice =
-               match
-                 find_choice (function
-                   | Protocol.Rules_legal_choice.Play_land _ -> true
-                   | _ -> false)
-               with
-               | Some idx -> Protocol.Rules_action.Choose_legal_index { index = idx }
-               | None ->
-                 (match
-                    find_choice (function
-                      | Cast_spell { card_name; _ } ->
-                        String.is_substring card_name ~substring:"Disguise"
-                        || (seat = 1
-                            && String.is_substring card_name ~substring:"Memnite")
-                      | _ -> false)
-                  with
-                  | Some idx -> Choose_legal_index { index = idx }
-                  | None -> Pass { standing_yield = None })
-             in
-             Rules_session.apply_human_action session1 ~seat ~decision_id:did act_choice
-             |> Result.ok_or_failwith
-           | _ ->
-             Rules_session.apply_human_action
-               session1
-               ~seat
-               ~decision_id:did
-               (Pass { standing_yield = None })
-             |> Result.ok_or_failwith);
+    (* Review #17 P1 #1: Also test the 7ee197f format ([face_down_id_encoding = Some
+       Physical_legacy] with [legacy_pre_track_b_until_step = None]): restoring stamps
+       the cutoff at [total_steps] so post-cutoff rejected physical combat IDs verify
+       and restore cleanly too! *)
+    let%bind () =
+      Deferred.List.iter
+        ~how:`Sequential
+        [ None; Some Quadrille_pod.Replay_journal.Face_down_id_encoding.Physical_legacy ]
+        ~f:(fun enc ->
+          let persisted_start = { persisted_legacy with face_down_id_encoding = enc } in
+          let%bind session1 =
+            Rules_session.restore
+              ~room_code:"vtt-legacy-combat-r16"
+              ~bot_think_delay:Time_ns.Span.zero
+              ~persisted:persisted_start
+              ~on_update
+              ~on_bots_changed
+              ()
+            >>| Result.ok_or_failwith
+          in
           let%bind () = Rules_session.advance_until_human_or_done session1 in
-          play (fuel - 1))
+          let state_of seat =
+            Rules_session.project_rules_state
+              ~viewer:(Viewer.Seat seat)
+              ~seats_readiness:[]
+              session1
+          in
+          let tested_reject = ref false in
+          let last_attacker_phys_id = ref None in
+          let rec play fuel =
+            if fuel <= 0 || !tested_reject
+            then return ()
+            else (
+              let st0 = state_of 0 in
+              let st1 = state_of 1 in
+              let acting =
+                if Option.is_some st0.pending_prompt
+                then Some (0, st0)
+                else if Option.is_some st1.pending_prompt
+                then Some (1, st1)
+                else None
+              in
+              match acting with
+              | None -> return ()
+              | Some (seat, st) ->
+                let did = Option.value_exn st.decision_id in
+                (match st.pending_prompt with
+                 | Some (Declare_attackers { eligible_attackers; _ }) ->
+                   let assigns =
+                     match seat, eligible_attackers with
+                     | 0, aid :: _ ->
+                       last_attacker_phys_id := Some aid;
+                       [ { Protocol.Rules_attack_assignment.attacker = aid
+                         ; defender = 1
+                         }
+                       ]
+                     | _ -> []
+                   in
+                   Rules_session.apply_human_action
+                     session1
+                     ~seat
+                     ~decision_id:did
+                     (Declare_attackers { assignments = assigns })
+                   |> Result.ok_or_failwith
+                 | Some (Declare_blockers { incoming_attackers; eligible_blockers })
+                   when seat = 1 ->
+                   (match incoming_attackers, eligible_blockers, !last_attacker_phys_id with
+                    | atk_id :: _, blk_id :: _, Some phys_id when atk_id >= 1_000_000 ->
+                      assert (phys_id <> atk_id);
+                      let bad_res =
+                        Rules_session.apply_human_action
+                          session1
+                          ~seat:1
+                          ~decision_id:did
+                          (Declare_blockers
+                             { assignments = [ { blocker = blk_id; attacker = phys_id } ]
+                             })
+                      in
+                      assert (Result.is_error bad_res);
+                      Rules_session.apply_human_action
+                        session1
+                        ~seat:1
+                        ~decision_id:did
+                        (Declare_blockers
+                           { assignments = [ { blocker = blk_id; attacker = atk_id } ] })
+                      |> Result.ok_or_failwith;
+                      tested_reject := true
+                    | _ ->
+                      Rules_session.apply_human_action
+                        session1
+                        ~seat
+                        ~decision_id:did
+                        (Declare_blockers { assignments = [] })
+                      |> Result.ok_or_failwith)
+                 | Some (Priority { choices }) ->
+                   let find_choice pred =
+                     List.find_map choices ~f:(fun c -> Option.some_if (pred c.kind) c.index)
+                   in
+                   let act_choice =
+                     match
+                       find_choice (function
+                         | Protocol.Rules_legal_choice.Play_land _ -> true
+                         | _ -> false)
+                     with
+                     | Some idx -> Protocol.Rules_action.Choose_legal_index { index = idx }
+                     | None ->
+                       (match
+                          find_choice (function
+                            | Cast_spell { card_name; _ } ->
+                              String.is_substring card_name ~substring:"Disguise"
+                              || (seat = 1
+                                  && String.is_substring card_name ~substring:"Memnite")
+                            | _ -> false)
+                        with
+                        | Some idx -> Choose_legal_index { index = idx }
+                        | None -> Pass { standing_yield = None })
+                   in
+                   Rules_session.apply_human_action session1 ~seat ~decision_id:did act_choice
+                   |> Result.ok_or_failwith
+                 | _ ->
+                   Rules_session.apply_human_action
+                     session1
+                     ~seat
+                     ~decision_id:did
+                     (Pass { standing_yield = None })
+                   |> Result.ok_or_failwith);
+                let%bind () = Rules_session.advance_until_human_or_done session1 in
+                play (fuel - 1))
+          in
+          let%bind () = play 400 in
+          assert !tested_reject;
+          let j = Rules_session.export_replay_journal session1 in
+          assert (
+            Result.is_ok (Rules_session.verify_replay_journal ~check_invariants:true j));
+          let exp = Rules_session.export_persisted_state session1 in
+          let%map session2 =
+            Rules_session.restore
+              ~room_code:"vtt-legacy-combat-r16"
+              ~bot_think_delay:Time_ns.Span.zero
+              ~persisted:exp
+              ~on_update
+              ~on_bots_changed
+              ()
+            >>| Result.ok_or_failwith
+          in
+          Rules_session.close session2;
+          Rules_session.close session1)
     in
-    let%bind () = play 400 in
-    assert !tested_reject;
-    let j = Rules_session.export_replay_journal session1 in
-    assert (Result.is_ok (Rules_session.verify_replay_journal ~check_invariants:true j));
-    let exp = Rules_session.export_persisted_state session1 in
-    let%map session2 =
-      Rules_session.restore
-        ~room_code:"vtt-legacy-combat-r16"
-        ~bot_think_delay:Time_ns.Span.zero
-        ~persisted:exp
-        ~on_update
-        ~on_bots_changed
-        ()
-      >>| Result.ok_or_failwith
-    in
-    Rules_session.close session2;
-    Rules_session.close session1)
+    return ())
 ;;

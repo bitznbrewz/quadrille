@@ -3018,6 +3018,28 @@ let restore
           (match%map restore_with_encoding Disjoint_public_ids_v1 with
            | Ok _ as ok -> ok
            | Error _ -> Error first_err))
+     | Some Physical_legacy ->
+       (* Saves emitted by intermediate commits (e.g. 7ee197f) may carry
+          [Some Physical_legacy] with [legacy_pre_track_b_until_step = None]; infer a
+          cutoff at [total_steps] first so restored sessions migrate their physical-ID
+          boundary cleanly before any post-migration live steps are appended
+          (Review #17 P1 #1). *)
+       let legacy_cutoff =
+         match persisted.legacy_pre_track_b_until_step with
+         | Some _ as explicit -> explicit
+         | None -> Some total_steps
+       in
+       (match%bind
+          restore_with_encoding ~legacy_pre_track_b_until_step:legacy_cutoff Physical_legacy
+        with
+        | Ok _ as ok -> return ok
+        | Error first_err ->
+          if Option.is_some persisted.legacy_pre_track_b_until_step
+          then return (Error first_err)
+          else (
+            match%map restore_with_encoding Physical_legacy with
+            | Ok _ as ok -> ok
+            | Error _ -> Error first_err))
      | Some encoding -> restore_with_encoding encoding
      | None ->
        (* Unversioned saves (no [face_down_id_encoding]) predate Track B; prefer

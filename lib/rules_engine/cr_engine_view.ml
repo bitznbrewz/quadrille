@@ -909,6 +909,17 @@ let clone_detached t ~seed =
   ; recent_log_rev = []
   ; eval_cache = None
   ; check_invariants = false
+  (* Zero diagnostic telemetry counters on determinized clones so private multi-step
+     prompts such as Gifts Ungiven cannot leak decision counts through snapshots
+     (Review #17 P2 #7). *)
+  ; raw_priority_checks = 0
+  ; auto_passes_compressed = 0
+  ; decisions_requested = 0
+  ; tier_1_decisions = 0
+  ; tier_2_decisions = 0
+  ; talk_windows_opened = 0
+  ; utterances_spoken = 0
+  ; illegal_actions_rejected = 0
   }
 ;;
 
@@ -1228,8 +1239,8 @@ let determinize_for_seat
          let o = obj_exn det id in
          if Seat.equal o.owner observer
          then [ id ], None, None, None, None
-         else if o.is_commander
-         then [], Some (o.owner, `Commander id), None, None, None
+         else if o.is_commander || Card.Visibility.is_visible_to o.visibility observer
+         then [], Some (o.owner, `Known_id id), None, None, None
          else [], Some (o.owner, `Oracle (Cr_object.For_view.oracle o)), None, None, None
        | Effect_choice (ctx, Acknowledge) ->
          let opp_hand =
@@ -1288,11 +1299,54 @@ let determinize_for_seat
     ; effect_spec = Basic_or_dual_land []
     }
   in
+  let sanitize_search_fillers : Card.Oracle_card.t list =
+    let mk_filler ?(generic = 0) ?(colored = []) name types : Card.Oracle_card.t =
+      { neutral_hidden_oracle with
+        name
+      ; mana_cost = Card.Mana_cost.make ~generic colored
+      ; color_identity = colored
+      ; types
+      ; power = None
+      ; toughness = None
+      }
+    in
+    [ mk_filler "Hidden Sorcery" [ Sorcery ]
+    ; mk_filler ~generic:9 ~colored:[ U ] "Hidden Blue Sorcery" [ Sorcery ]
+    ; mk_filler "Hidden Instant" [ Instant ]
+    ; mk_filler ~generic:9 ~colored:[ R ] "Hidden Red Instant" [ Instant ]
+    ; mk_filler "Hidden Enchantment" [ Enchantment ]
+    ; mk_filler ~generic:9 ~colored:[ W ] "Hidden White Enchantment" [ Enchantment ]
+    ; mk_filler ~generic:9 "Hidden Artifact" [ Artifact ]
+    ; fallback_land
+    ; neutral_hidden_oracle
+    ]
+  in
+  let sanitize_search_slot ~fctx ~search_filter ~id ~ts =
+    let obj = obj_exn det id in
+    if (not obj.is_commander)
+       && Eval_filter.matches fctx search_filter obj (characteristics det obj)
+    then (
+      let rec try_fillers = function
+        | [] -> ()
+        | filler :: rest ->
+          replace_with_oracle
+            ~zone:Library
+            ~visibility:Hidden_from_all
+            ~timestamp:ts
+            id
+            filler;
+          let obj2 = obj_exn det id in
+          if Eval_filter.matches fctx search_filter obj2 (characteristics det obj2)
+          then try_fillers rest
+      in
+      try_fillers sanitize_search_fillers)
+  in
   (* Record any suspended cast/activation plan IDs pointing to an unrevealed opponent
-     hand/library card BEFORE sampling. For library cards, require authorized top-position
-     provenance (static public top or active temporary reveal), never mere identity
-     visibility (e.g. [reveal_card_to_seat] + Bolas's Citadel) (Review #9 P1 #5,
-     Review #11 P1 #7, Review #13 P1 #6). *)
+     hand/library/face-down-exile card BEFORE sampling. For library cards, require
+     authorized top-position provenance (static public top or active temporary reveal),
+     never mere identity visibility (e.g. [reveal_card_to_seat] + Bolas's Citadel).
+     For exile cards, treat face-down unrevealed cards (e.g. Foretell) as hidden
+     (Review #9 P1 #5, Review #11 P1 #7, Review #13 P1 #6, Review #17 P1 #4). *)
   let orig_hidden_cast_plan_ids =
     let is_unrevealed_hidden id =
       match find_obj det id with
@@ -1304,25 +1358,28 @@ let determinize_for_seat
           not
             (is_publicly_revealed_top_with ~eval o.owner id
              || is_temporarily_revealed id)
+        else if Zone.equal o.zone Exile
+        then o.face_down && not (Card.Visibility.is_visible_to o.visibility observer)
         else false
       | None -> false
     in
-    match det.pending_prompt, det.pending_continuation with
-    | Some (prompt_seat, _), Some cont when not (Seat.equal prompt_seat observer) ->
-      let ids =
-        match cont with
-        | Choose_x { action = Cast (plan, _); _ } -> [ plan.obj_id ]
-        | Choose_x { action = Activate (plan, _); _ } -> [ plan.obj_id ]
-        | Await_choice { decision = Stack_choice (Sacrifice_for_cost (plan, _, _)); _ } ->
-          [ plan.obj_id ]
-        | Await_choice { decision = Stack_choice (Cast_during_resolution plans); _ } ->
-          List.map plans ~f:(fun (p : Dsl.Cast_plan.t) -> p.obj_id)
-        | Await_choice { decision = Stack_choice (Choose_copy_to_cast (plans, _)); _ } ->
-          List.map plans ~f:(fun (p : Dsl.Cast_plan.t) -> p.obj_id)
-        | _ -> []
-      in
-      List.filter ids ~f:is_unrevealed_hidden |> Ids.Card_instance_id.Set.of_list
-    | _ -> Ids.Card_instance_id.Set.empty
+    ref
+      (match det.pending_prompt, det.pending_continuation with
+       | Some (prompt_seat, _), Some cont when not (Seat.equal prompt_seat observer) ->
+         let ids =
+           match cont with
+           | Choose_x { action = Cast (plan, _); _ } -> [ plan.obj_id ]
+           | Choose_x { action = Activate (plan, _); _ } -> [ plan.obj_id ]
+           | Await_choice { decision = Stack_choice (Sacrifice_for_cost (plan, _, _)); _ }
+             -> [ plan.obj_id ]
+           | Await_choice { decision = Stack_choice (Cast_during_resolution plans); _ } ->
+             List.map plans ~f:(fun (p : Dsl.Cast_plan.t) -> p.obj_id)
+           | Await_choice { decision = Stack_choice (Choose_copy_to_cast (plans, _)); _ } ->
+             List.map plans ~f:(fun (p : Dsl.Cast_plan.t) -> p.obj_id)
+           | _ -> []
+         in
+         List.filter ids ~f:is_unrevealed_hidden |> Ids.Card_instance_id.Set.of_list
+       | _ -> Ids.Card_instance_id.Set.empty)
   in
   (* Cards in already-announced graveyard orders ([round.orders]) are publicly known to
      all players and must stay intact during opponent sampling (Review #13 P2 #1). *)
@@ -2113,7 +2170,8 @@ let determinize_for_seat
       Hashtbl.iter det.objects ~f:(fun o ->
         o.attached_to <- f_opt o.attached_to;
         o.paired_with <- f_opt o.paired_with;
-        o.exiled_by <- f_opt o.exiled_by))
+        o.exiled_by <- f_opt o.exiled_by);
+      orig_hidden_cast_plan_ids := f_set !orig_hidden_cast_plan_ids)
   in
   let sorted_seats = List.sort det.seats ~compare:Seat.compare in
   List.iter sorted_seats ~f:(fun s ->
@@ -2201,7 +2259,7 @@ let determinize_for_seat
         let known_top, rest_lib_ids =
           match p.library, top_opt, observer_pinned_opp_top_oracle with
           | hd :: tl, Some top, _ when Ids.Card_instance_id.equal hd top.id -> [ hd ], tl
-          | hd :: tl, _, Some (ps, `Commander cid)
+          | hd :: tl, _, Some (ps, `Known_id cid)
             when Seat.equal ps s && Ids.Card_instance_id.equal hd cid -> [ hd ], tl
           | hd :: tl, _, _ when is_temporarily_revealed hd -> [ hd ], tl
           | xs, _, _ -> [], xs
@@ -2213,9 +2271,11 @@ let determinize_for_seat
         in
         (* During an observer-active filtered opponent search (e.g. Inevitable Betrayal),
            a hidden commander's Hand-vs-Library location is observable ONLY if the
-           commander matches the search filter (so its presence/absence in the search
-           prompt reveals its zone). Ineligible commanders (e.g. Shorikai) stay hidden
-           and are shuffled across Hand ∪ Library (Review #16 P1 #4). *)
+           commander would match [search_filter] in the hypothetical searched zone
+           ([Zone.Library]), so its presence/absence in the search prompt reveals its
+           zone. Evaluate with [{ o with zone = Zone.Library }] so zone-sensitive filters
+           ([In_zone Hand] / [In_zone Library]) never leak real hidden zones
+           (Review #16 P1 #4, Review #17 P1 #3). *)
         let search_cmd_location_known (o : Cr_object.t) =
           match observer_pinned_opp_search with
           | Some (ps, search_ctx, search_filter, _) when Seat.equal ps s ->
@@ -2234,7 +2294,12 @@ let determinize_for_seat
                 ?x:search_ctx.chosen_x
                 ~trigger_amount:search_ctx.trigger_amount
             in
-            Eval_filter.matches fctx search_filter o (characteristics det o)
+            let in_lib_obj = { o with zone = Zone.Library } in
+            Eval_filter.matches
+              fctx
+              search_filter
+              in_lib_obj
+              (characteristics det in_lib_obj)
           | _ -> false
         in
         let is_location_known id =
@@ -2454,26 +2519,11 @@ let determinize_for_seat
                  ~trigger_amount:search_ctx.trigger_amount
              in
              List.iter new_rest_lib_ids ~f:(fun id ->
-               let obj = obj_exn det id in
-               if (not obj.is_commander)
-                  && Eval_filter.matches fctx search_filter obj (characteristics det obj)
-               then (
-                 let ts = Ids.Card_instance_id.to_int id in
-                 replace_with_oracle
-                   ~zone:Library
-                   ~visibility:Hidden_from_all
-                   ~timestamp:ts
-                   id
-                   fallback_land;
-                 let obj2 = obj_exn det id in
-                 if Eval_filter.matches fctx search_filter obj2 (characteristics det obj2)
-                 then
-                   replace_with_oracle
-                     ~zone:Library
-                     ~visibility:Hidden_from_all
-                     ~timestamp:ts
-                     id
-                     neutral_hidden_oracle))
+               sanitize_search_slot
+                 ~fctx
+                 ~search_filter
+                 ~id
+                 ~ts:(Ids.Card_instance_id.to_int id))
            | _ -> ());
           let new_lib_ids = pinned_search_ids @ new_rest_lib_ids in
           p.hand
@@ -2565,24 +2615,7 @@ let determinize_for_seat
                      ~trigger_amount:search_ctx.trigger_amount
                  in
                  List.iter rest_slots ~f:(fun (id, ts) ->
-                   let obj = obj_exn det id in
-                   if Eval_filter.matches fctx search_filter obj (characteristics det obj)
-                   then (
-                     replace_with_oracle
-                       ~zone:Library
-                       ~visibility:Hidden_from_all
-                       ~timestamp:ts
-                       id
-                       fallback_land;
-                     let obj2 = obj_exn det id in
-                     if Eval_filter.matches fctx search_filter obj2 (characteristics det obj2)
-                     then
-                       replace_with_oracle
-                         ~zone:Library
-                         ~visibility:Hidden_from_all
-                         ~timestamp:ts
-                         id
-                         neutral_hidden_oracle));
+                   sanitize_search_slot ~fctx ~search_filter ~id ~ts);
                  [], List.map canon_lib_with_ts ~f:fst
                | _ ->
                  assign_samples
@@ -2795,9 +2828,13 @@ let determinize_for_seat
                    if Ids.Card_instance_id.equal id lid then hid else id);
               det.eval_cache <- None;
               repair (remaining_attempts - 1)
-            | Some _, None ->
+            | Some cmd_hid, None ->
               (* Never overwrite a commander's printed characteristics with a synthetic
-                 fallback oracle (Review #16 P1 #2). *)
+                 fallback oracle (Review #16 P1 #2). If the hand only holds a commander
+                 and no matching card exists in the library (e.g. Flame Jab Retrace with
+                 1-card hand + tucked commander), swap the commander into the library for
+                 a hidden non-commander card and stamp [fallback_oracle] onto that
+                 non-commander card (Review #17 P1 #2). *)
               (match non_cmd_non_match_in_hand, fallback_oracle with
                | Some hid, Some oracle ->
                  let h_obj = obj_exn det hid in
@@ -2807,6 +2844,41 @@ let determinize_for_seat
                    ~data:{ h_obj with printed = Printed_characteristics.of_oracle oracle };
                  det.eval_cache <- None;
                  repair (remaining_attempts - 1)
+               | None, Some oracle ->
+                 let lib_non_cmd =
+                   List.find p.library ~f:(fun id ->
+                     let o = obj_exn det id in
+                     (not o.is_commander)
+                     && (not (is_publicly_revealed_top seat id))
+                     && not (Card.Visibility.is_visible_to o.visibility observer))
+                 in
+                 (match lib_non_cmd with
+                  | Some lid ->
+                    let h_obj = obj_exn det cmd_hid in
+                    let l_obj = obj_exn det lid in
+                    h_obj.zone <- Library;
+                    h_obj.visibility <- Hidden_from_all;
+                    l_obj.zone <- Hand;
+                    l_obj.visibility <- Only [ seat ];
+                    p.hand
+                    <- List.sort
+                         (lid
+                          :: List.filter p.hand ~f:(fun id ->
+                               not (Ids.Card_instance_id.equal id cmd_hid)))
+                         ~compare:Ids.Card_instance_id.compare;
+                    p.library
+                    <- List.map p.library ~f:(fun id ->
+                         if Ids.Card_instance_id.equal id lid then cmd_hid else id);
+                    Hashtbl.set
+                      det.objects
+                      ~key:lid
+                      ~data:
+                        { l_obj with
+                          printed = Printed_characteristics.of_oracle oracle
+                        };
+                    det.eval_cache <- None;
+                    repair (remaining_attempts - 1)
+                  | None -> ())
                | _ -> ())
             | None, _ -> ()))
       in
@@ -3801,7 +3873,7 @@ let determinize_for_seat
            det.pending_continuation
            <- Some (Await_choice { origin; decision = Stack_choice sc' })
          | Stack_choice (Sacrifice_for_cost (plan, _, _)) ->
-           if Set.mem orig_hidden_cast_plan_ids plan.obj_id
+           if Set.mem !orig_hidden_cast_plan_ids plan.obj_id
            then (
              if List.is_empty det.pending_steps && Option.is_none det.resolving_stack_context
              then (
@@ -3872,7 +3944,7 @@ let determinize_for_seat
              | _ -> false
            in
            let plan_is_valid (plan : Dsl.Cast_plan.t) =
-             (not (Set.mem orig_hidden_cast_plan_ids plan.obj_id))
+             (not (Set.mem !orig_hidden_cast_plan_ids plan.obj_id))
              &&
              match find_obj det plan.obj_id with
              | Some o ->
@@ -3880,7 +3952,9 @@ let determinize_for_seat
                 || is_publicly_revealed_top o.owner o.id
                 || is_temporarily_revealed o.id)
                && (Zone.equal o.zone Graveyard
-                   || Zone.equal o.zone Exile
+                   || (Zone.equal o.zone Exile
+                       && ((not o.face_down)
+                           || Card.Visibility.is_visible_to o.visibility observer))
                    || Zone.equal o.zone Command
                    || face_matches_object o plan.face)
              | None -> false
@@ -3922,7 +3996,7 @@ let determinize_for_seat
              | _ -> false
            in
            let plan_is_valid (plan : Dsl.Cast_plan.t) =
-             (not (Set.mem orig_hidden_cast_plan_ids plan.obj_id))
+             (not (Set.mem !orig_hidden_cast_plan_ids plan.obj_id))
              &&
              match find_obj det plan.obj_id with
              | Some o ->
@@ -3930,7 +4004,9 @@ let determinize_for_seat
                 || is_publicly_revealed_top o.owner o.id
                 || is_temporarily_revealed o.id)
                && (Zone.equal o.zone Graveyard
-                   || Zone.equal o.zone Exile
+                   || (Zone.equal o.zone Exile
+                       && ((not o.face_down)
+                           || Card.Visibility.is_visible_to o.visibility observer))
                    || Zone.equal o.zone Command
                    || face_matches_object o plan.face)
              | None -> false
@@ -4023,7 +4099,7 @@ let determinize_for_seat
             | None -> ())
          | None -> ())
       | Some (Choose_x { action = Cast (plan, _); _ }) ->
-        if Set.mem orig_hidden_cast_plan_ids plan.obj_id
+        if Set.mem !orig_hidden_cast_plan_ids plan.obj_id
         then (
           if List.is_empty det.pending_steps && Option.is_none det.resolving_stack_context
           then (
@@ -4065,7 +4141,7 @@ let determinize_for_seat
             ~matches:is_land_id
             ()
       | Some (Choose_x { action = Activate (plan, _); _ })
-        when Set.mem orig_hidden_cast_plan_ids plan.obj_id ->
+        when Set.mem !orig_hidden_cast_plan_ids plan.obj_id ->
         if List.is_empty det.pending_steps && Option.is_none det.resolving_stack_context
         then (
           det.pending_prompt <- None;

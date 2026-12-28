@@ -6298,17 +6298,406 @@ let%test_unit "Review #16: commander preserved under fallback discard repair, \
         ~sample_opponent_cards:sample_all_plains
     in
     Cr_engine.invariant det;
+    let snap_det = I.gameplay_snapshot det in
     let prompt_det = I.pending_prompt det in
     (* With all-Plains sampler, picking 1 card immediately exhausts distinct names and
        moves to Seat_1's split prompt identically in BOTH worlds! *)
     act det Seat_0 (Choose_option_indices [ 0 ]);
     Cr_engine.invariant det;
     let split_prompt = I.pending_prompt det in
-    view, prompt_det, split_prompt
+    view, snap_det, prompt_det, split_prompt
   in
-  let v_gp1, pr_gp1, sp_gp1 = make_gifts_prog_world 1 in
-  let v_gp3, pr_gp3, sp_gp3 = make_gifts_prog_world 3 in
+  let v_gp1, snap_gp1, pr_gp1, sp_gp1 = make_gifts_prog_world 1 in
+  let v_gp3, snap_gp3, pr_gp3, sp_gp3 = make_gifts_prog_world 3 in
   [%test_eq: View.Seat_view.t] v_gp1 v_gp3;
+  [%test_eq: Sexp.t] snap_gp1 snap_gp3;
   [%test_eq: (Seat.t * Action.Prompt_kind.t) option] pr_gp1 pr_gp3;
   [%test_eq: (Seat.t * Action.Prompt_kind.t) option] sp_gp1 sp_gp3
+;;
+
+let%test_unit "Review #17: Retrace 1-card commander swap repair, zone-sensitive search \
+               commander location, Foretell X spell scrubbing, search sanitization \
+               fillers, and Bauble revealed non-commander dedup"
+  =
+  let card = from_catalog in
+  let rec resolve_until_choose t =
+    match decision t with
+    | _, Choose_options _ -> ()
+    | seat, Priority _ ->
+      act t seat (Pass { standing_yield = None });
+      resolve_until_choose t
+    | _, other -> raise_s [%message "Unexpected prompt" (other : Action.Prompt_kind.t)]
+  in
+  let rec resolve_stack t =
+    match decision t with
+    | _, Priority _ when List.is_empty (I.stack_labels t) -> ()
+    | s, Priority _ ->
+      pass t s;
+      resolve_stack t
+    | s, Choose_options { options = "Draw normally" :: _; _ } ->
+      act t s (Choose_option_indices [ 0 ]);
+      resolve_stack t
+    | _, other ->
+      failwithf
+        "Expected Priority while resolving stack, got %s"
+        (Sexp.to_string (Action.Prompt_kind.sexp_of_t other))
+        ()
+  in
+  let sample_all_plains ~seat:_ ~unknown_hand_count ~unknown_library_count ~rng:_ =
+    ( List.init unknown_hand_count ~f:(fun _ -> card "Plains")
+    , List.init unknown_library_count ~f:(fun _ -> card "Plains") )
+  in
+  let sample_all_brainstorm ~seat:_ ~unknown_hand_count ~unknown_library_count ~rng:_ =
+    ( List.init unknown_hand_count ~f:(fun _ -> card "Brainstorm")
+    , List.init unknown_library_count ~f:(fun _ -> card "Brainstorm") )
+  in
+  let tuck_commander t ~on_top seat cmd =
+    let proto = I.put_in_hand t ~owner:seat (card "Moonsnare Prototype") in
+    I.add_mana t seat (Color W) 2;
+    I.add_mana t seat (Color U) 2;
+    I.add_mana t seat (Color B) 2;
+    I.add_mana t seat (Color R) 2;
+    I.add_mana t seat (Color G) 2;
+    I.add_mana t seat Colorless 5;
+    I.set_phase t ~active:seat Precombat_main;
+    let cast_idx =
+      List.find_mapi (priority t seat) ~f:(fun i c ->
+        match c with
+        | Action.Legal_choice.Cast_spell { card_name; _ }
+          when String.is_substring card_name ~substring:(Cr_object.physical_name cmd) ->
+          Some i
+        | _ -> None)
+      |> Option.value_exn
+    in
+    act t seat (Choose_legal_index { index = cast_idx; mana_constraint = None });
+    resolve_stack t;
+    I.add_mana t seat (Color U) 1;
+    I.add_mana t seat Colorless 4;
+    I.set_phase t ~active:seat Precombat_main;
+    let ch_idx =
+      List.find_mapi (priority t seat) ~f:(fun i c ->
+        match c with
+        | Action.Legal_choice.Cast_spell { card_name; target; _ }
+          when String.is_substring card_name ~substring:"Channel"
+               && Option.equal Action.Target.equal target (Some (Permanent cmd.id)) ->
+          Some i
+        | _ -> None)
+      |> Option.value_exn
+    in
+    ignore proto;
+    act t seat (Choose_legal_index { index = ch_idx; mana_constraint = None });
+    resolve_until_choose t;
+    act t seat (Choose_option_indices [ (if on_top then 0 else 1) ]);
+    act t seat (Choose_option_indices [ 1 ])
+  in
+  (* P1 #2: Flame Jab Retrace with 1-card hand (Mountain) + 1-card library (tucked
+     Zedruu): when determinization shuffles Zedruu into Hand and Brainstorm into Library,
+     ensure_matching_in_hand swaps Zedruu back to Library and turns Brainstorm into Hidden
+     Land so Retrace never crashes and Zedruu stays intact! *)
+  let exile_extras_oracle =
+    Cr_rules_test.mk_card ~types:[ Sorcery ] ~colored:[ R ] "Trim For Retrace R17"
+  in
+  let exile_extras_def =
+    { (Dsl.Card_def.default ~name:"Trim For Retrace R17" ~coverage:Full) with
+      spell =
+        Resolve
+          (Core
+             (Sequence
+                [ Discard { who = Controller; filter = Any; count = Const 20 }
+                ; Mill (Controller, Const 200)
+                ]))
+    }
+  in
+  let t_ret =
+    engine
+      ~extra_defs:(String.Map.of_alist_exn [ "Trim For Retrace R17", exile_extras_def ])
+      ()
+  in
+  let trim = I.put_in_hand t_ret ~owner:Seat_0 exile_extras_oracle in
+  I.add_mana t_ret Seat_0 (Color R) 1;
+  I.set_phase t_ret ~active:Seat_0 Precombat_main;
+  cast t_ret Seat_0 trim;
+  let rec drain_trim () =
+    match decision t_ret with
+    | _, Priority _ when List.is_empty (I.stack_labels t_ret) -> ()
+    | s, Priority _ ->
+      pass t_ret s;
+      drain_trim ()
+    | s, Choose_options { min_choices; _ } ->
+      act t_ret s (Choose_option_indices (List.init min_choices ~f:Fn.id));
+      drain_trim ()
+    | _, other ->
+      raise_s [%message "Unexpected trim prompt" (other : Action.Prompt_kind.t)]
+  in
+  drain_trim ();
+  (* Now Seat_0's hand = [], library = []! Tuck Zedruu into library, put Mountain in hand
+     and Flame Jab in graveyard! *)
+  let zed_r = List.hd_exn (I.command_zone t_ret Seat_0) in
+  tuck_commander t_ret ~on_top:true Seat_0 zed_r;
+  ignore (I.put_in_hand t_ret ~owner:Seat_0 (card "Mountain") : Cr_object.t);
+  let fj = I.put_in_graveyard t_ret ~owner:Seat_0 (card "Flame Jab") in
+  I.add_mana t_ret Seat_0 (Color R) 1;
+  I.set_phase t_ret ~active:Seat_0 Precombat_main;
+  cast ~target:(Action.Target.Player Seat_1) t_ret Seat_0 fj;
+  for seed = 0 to 15 do
+    let det =
+      Cr_engine.determinize_for_seat
+        t_ret
+        ~observer:Seat_1
+        ~seed
+        ~sample_opponent_cards:sample_all_brainstorm
+    in
+    Cr_engine.invariant det;
+    let _, prompt = decision det in
+    (match prompt with
+     | Choose_options { min_choices = 1; options; _ } ->
+       assert (not (List.is_empty options))
+     | other ->
+       raise_s
+         [%message
+           "Expected non-empty Retrace discard prompt" (other : Action.Prompt_kind.t)]);
+    let fb = Cr_engine.fallback_action det prompt in
+    Cr_engine.apply_action det Seat_0 fb |> Result.ok_or_failwith;
+    Cr_engine.invariant det;
+    let z = I.find_object det zed_r.id |> Option.value_exn in
+    assert z.is_commander;
+    [%test_eq: string] "Zedruu the Greathearted" (Cr_object.physical_name z)
+  done;
+  (* P1 #3 & P2 #5: Zone-sensitive opponent searches + search sanitization:
+     (a) Or [Has_type Creature; In_zone Hand] on Shorikai (Hand vs Library) yields
+         bit-identical Seat_0 determinized snapshots.
+     (b) And [In_zone Library; Has_type Creature] with tucked Zedruu in Hand never puts
+         Zedruu into the sampled search prompt ("Fail to find" stays "Fail to find").
+     (c) Or [Has_type Creature; And [Has_type Land; Not (Has_name "Island")]] on 98
+         Islands + 1 Mulldrifter preserves exact 2 options instead of manufacturing
+         synthetic matches! *)
+  let make_zone_search_world ~filter ~shorikai_cmd ~on_top ~use_custom_deck =
+    let base_pod = Sample_decks.default_pod in
+    let shorikai_oracle =
+      { (card "Shorikai, Genesis Engine") with
+        oracle_text = "Shorikai, Genesis Engine can be your commander."
+      }
+    in
+    let search_oracle =
+      Cr_rules_test.mk_card ~types:[ Sorcery ] ~colored:[ U ] "Zone Search R17"
+    in
+    let search_def =
+      { (Dsl.Card_def.default ~name:"Zone Search R17" ~coverage:Full) with
+        spell =
+          Resolve
+            (Core
+               (Search_library
+                  { who = Target (`Player Opponent)
+                  ; filter
+                  ; to_zone = Battlefield
+                  ; to_top = false
+                  ; tapped = false
+                  ; count = 1
+                  ; reveal = false
+                  ; optional = false
+                  ; shuffle = true
+                  ; by_controller = true
+                  }))
+      }
+    in
+    let decks =
+      List.map base_pod ~f:(fun (s, d) ->
+        if Seat.equal s Seat_1 && use_custom_deck
+        then
+          ( s
+          , { d with
+              Deck.commander = (if shorikai_cmd then shorikai_oracle else d.commander)
+            ; partner = None
+            ; mainboard =
+                List.init 98 ~f:(fun _ -> card "Island") @ [ card "Mulldrifter" ]
+            } )
+        else s, d)
+    in
+    let t =
+      Cr_engine.create
+        ~game_id:(Ids.Game_id.of_int 9918)
+        ~seed:1
+        ~enable_talk:false
+        ~opening_mulligans:false
+        ~extra_defs:(String.Map.of_alist_exn [ "Zone Search R17", search_def ])
+        ~decks
+        ()
+      |> Result.ok_or_failwith
+    in
+    Cr_engine.set_check_invariants t true;
+    List.iter (I.seats t) ~f:(fun s -> I.set_hold_priority t s true);
+    let cmd1 = List.hd_exn (I.command_zone t Seat_1) in
+    tuck_commander t ~on_top Seat_1 cmd1;
+    let nw = I.put_in_hand t ~owner:Seat_1 (card "Night's Whisper") in
+    I.add_mana t Seat_1 (Color B) 1;
+    I.add_mana t Seat_1 Colorless 1;
+    I.set_phase t ~active:Seat_1 Precombat_main;
+    let nw_idx =
+      List.find_mapi (priority t Seat_1) ~f:(fun i c ->
+        match c with
+        | Action.Legal_choice.Cast_spell { card_name; _ }
+          when String.is_substring card_name ~substring:"Night's Whisper" -> Some i
+        | _ -> None)
+      |> Option.value_exn
+    in
+    ignore nw;
+    act t Seat_1 (Choose_legal_index { index = nw_idx; mana_constraint = None });
+    resolve_stack t;
+    [%test_eq: Zone.t] (if on_top then Hand else Library) cmd1.zone;
+    let sp = I.put_in_hand t ~owner:Seat_0 search_oracle in
+    I.add_mana t Seat_0 (Color U) 1;
+    I.set_phase t ~active:Seat_0 Precombat_main;
+    cast ~target:(Action.Target.Player Seat_1) t Seat_0 sp;
+    resolve_until_choose t;
+    let det =
+      Cr_engine.determinize_for_seat
+        t
+        ~observer:Seat_0
+        ~seed:37
+        ~sample_opponent_cards:sample_all_plains
+    in
+    Cr_engine.invariant det;
+    t, det
+  in
+  let _, det_zs1 =
+    make_zone_search_world
+      ~filter:(Object_filter.Or [ Has_type Creature; In_zone Hand ])
+      ~shorikai_cmd:true
+      ~on_top:true
+      ~use_custom_deck:true
+  in
+  let _, det_zs2 =
+    make_zone_search_world
+      ~filter:(Object_filter.Or [ Has_type Creature; In_zone Hand ])
+      ~shorikai_cmd:true
+      ~on_top:false
+      ~use_custom_deck:true
+  in
+  [%test_eq: Sexp.t] (I.gameplay_snapshot det_zs1) (I.gameplay_snapshot det_zs2);
+  let t_zlib, det_zlib =
+    make_zone_search_world
+      ~filter:(Object_filter.And [ In_zone Library; Has_type Creature ])
+      ~shorikai_cmd:false
+      ~on_top:true
+      ~use_custom_deck:false
+  in
+  (match I.pending_prompt t_zlib, I.pending_prompt det_zlib with
+   | ( Some (Seat_0, Choose_options { options = live_opts; _ })
+     , Some (Seat_0, Choose_options { options = det_opts; _ }) ) ->
+     [%test_eq: int] (List.length live_opts) (List.length det_opts)
+   | _ -> failwith "Expected Search_cards prompt for And [In_zone Library; Creature]");
+  let t_san, det_san =
+    make_zone_search_world
+      ~filter:
+        (Object_filter.Or
+           [ Has_type Creature; And [ Has_type Land; Not (Named "Island") ] ])
+      ~shorikai_cmd:true
+      ~on_top:false
+      ~use_custom_deck:true
+  in
+  (match I.pending_prompt t_san, I.pending_prompt det_san with
+   | ( Some (Seat_0, Choose_options { options = live_opts; _ })
+     , Some (Seat_0, Choose_options { options = det_opts; _ }) ) ->
+     [%test_eq: int] 2 (List.length live_opts);
+     [%test_eq: int] 2 (List.length det_opts)
+   | _ -> failwith "Expected 2-option sanitized search prompt");
+  (* P1 #4: Suspended Foretell X spell in face-down Exile is scrubbed from opponent
+     determinization so two distinct foretold X spells yield bit-identical snapshots! *)
+  let mk_foretell_x name =
+    let oracle =
+      { (Cr_rules_test.mk_card ~types:[ Sorcery ] ~colored:[ U ] name) with
+        oracle_text = "Foretell {X}{U}"
+      }
+    in
+    let def =
+      { (Dsl.Card_def.default ~name ~coverage:Full) with
+        mana_cost_override = Some (Cr_mana_cost.make ~x_count:1 [ U ])
+      ; spell = Resolve (Core (Draw (Controller, X)))
+      ; alt_costs = [ Foretell (Cr_mana_cost.make ~x_count:1 [ U ]) ]
+      }
+    in
+    oracle, def
+  in
+  let fx_a_ora, fx_a_def = mk_foretell_x "Foretell X Alpha R17" in
+  let fx_b_ora, fx_b_def = mk_foretell_x "Foretell X Beta R17" in
+  let make_foretell_x_world use_a =
+    let t =
+      engine
+        ~extra_defs:
+          (String.Map.of_alist_exn
+             [ "Foretell X Alpha R17", fx_a_def; "Foretell X Beta R17", fx_b_def ])
+        ()
+    in
+    let sp = I.put_in_hand t ~owner:Seat_0 (if use_a then fx_a_ora else fx_b_ora) in
+    I.add_mana t Seat_0 Colorless 2;
+    I.set_phase t ~active:Seat_0 Precombat_main;
+    let ft_idx =
+      Cr_rules_test.find_choice_idx (priority t Seat_0) ~f:(function
+        | Special_action { card_id; action = `Foretell; _ } ->
+          Ids.Card_instance_id.equal card_id sp.id
+        | _ -> false)
+      |> Option.value_exn
+    in
+    act t Seat_0 (Choose_legal_index { index = ft_idx; mana_constraint = None });
+    (* Advance past End_step so Starting_next_turn Foretell permission activates. *)
+    I.set_phase t ~active:Seat_0 End_step;
+    ignore
+      (until t (fun () -> Seat.equal (I.active_seat t) Seat_1)
+       : Seat.t * Action.Prompt_kind.t);
+    I.set_phase t ~active:Seat_0 Precombat_main;
+    I.add_mana t Seat_0 (Color U) 1;
+    I.add_mana t Seat_0 Colorless 3;
+    let cast_idx =
+      List.find_mapi (priority t Seat_0) ~f:(fun i c ->
+        match c with
+        | Action.Legal_choice.Cast_spell { card_name; _ }
+          when String.is_substring card_name ~substring:"Foretold" -> Some i
+        | _ -> None)
+      |> Option.value_exn
+    in
+    act t Seat_0 (Choose_legal_index { index = cast_idx; mana_constraint = None });
+    let view = Cr_engine.project_for_seat t Seat_1 in
+    let seen = I.public_seen_card_names t ~observer:Seat_1 in
+    let det =
+      Cr_engine.determinize_for_seat
+        t
+        ~observer:Seat_1
+        ~seed:37
+        ~sample_opponent_cards:sample_all_plains
+    in
+    Cr_engine.invariant det;
+    [%test_eq: (Seat.t * Action.Prompt_kind.t) option] None (I.pending_prompt det);
+    view, seen, I.gameplay_snapshot det
+  in
+  let v_fxa, seen_fxa, snap_fxa = make_foretell_x_world true in
+  let v_fxb, seen_fxb, snap_fxb = make_foretell_x_world false in
+  [%test_eq: View.Seat_view.t] v_fxa v_fxb;
+  [%test_eq: String.Set.t Seat.Map.t] seen_fxa seen_fxb;
+  [%test_eq: Sexp.t] snap_fxa snap_fxb;
+  (* P2 #6: Mishra's Bauble on an independently revealed non-commander (Darksteel
+     Mutation) pins that exact card by ID without duplicating it! *)
+  let t_mbr = engine () in
+  Cr_engine.set_check_invariants t_mbr true;
+  let dm = I.put_on_top_of_library t_mbr ~owner:Seat_1 (card "Darksteel Mutation") in
+  Cr_engine.reveal_card_to_seat t_mbr ~card_id:dm.id ~viewer:Seat_0;
+  let bauble = I.put_on_battlefield t_mbr ~owner:Seat_0 (card "Mishra's Bauble") in
+  I.set_phase t_mbr ~active:Seat_0 Precombat_main;
+  A.activate t_mbr ~target:(Action.Target.Player Seat_1) bauble "Look";
+  resolve_until_choose t_mbr;
+  let det_mbr =
+    Cr_engine.determinize_for_seat
+      t_mbr
+      ~observer:Seat_0
+      ~seed:37
+      ~sample_opponent_cards:sample_all_plains
+  in
+  Cr_engine.invariant det_mbr;
+  let top_mbr = I.library det_mbr Seat_1 |> List.hd_exn in
+  [%test_eq: Ids.Card_instance_id.t] dm.id top_mbr.id;
+  let dm_copies =
+    List.count
+      (I.library det_mbr Seat_1 @ I.hand det_mbr Seat_1)
+      ~f:(fun o -> String.equal (Cr_object.physical_name o) "Darksteel Mutation")
+  in
+  [%test_eq: int] 1 dm_copies
 ;;

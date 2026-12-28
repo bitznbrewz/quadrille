@@ -860,6 +860,22 @@ let verify ?(check_invariants = true) (journal : t) : (Verify_report.t, string) 
           (match verify_with_encoding ~check_invariants Disjoint_public_ids_v1 journal with
            | Ok _ as ok -> ok
            | Error _ -> Error first_err))
+     | Some Physical_legacy ->
+       (match verify_with_encoding ~check_invariants Physical_legacy journal with
+        | Ok _ as ok -> ok
+        | Error first_err ->
+          if Option.is_some journal.legacy_pre_track_b_until_step
+          then Error first_err
+          else (
+            match
+              verify_with_encoding
+                ~check_invariants
+                ~legacy_pre_track_b_until_step:total_steps
+                Physical_legacy
+                journal
+            with
+            | Ok _ as ok -> ok
+            | Error _ -> Error first_err))
      | Some encoding -> verify_with_encoding ~check_invariants encoding journal
      | None ->
        if journal.public_face_down_ids
