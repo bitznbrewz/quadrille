@@ -298,6 +298,7 @@ function action(board: Board, pass: () => void, skip: () => void) {
     return {
       label: d.payment?.release
         ? d.payment.preview.needs_choice ||
+          d.payment.preview.is_special_action ||
           d.review.choice.kind[0] === 'Special_action'
           ? 'Release & confirm'
           : 'Release & cast'
@@ -305,7 +306,8 @@ function action(board: Board, pass: () => void, skip: () => void) {
           ? 'Continue'
           : d.payment?.preview.is_activation
             ? 'Activate'
-            : d.review.choice.kind[0] === 'Special_action'
+            : d.payment?.preview.is_special_action ||
+                d.review.choice.kind[0] === 'Special_action'
               ? 'Confirm'
               : 'Cast spell',
       run: d.payment ? d.confirm : undefined,

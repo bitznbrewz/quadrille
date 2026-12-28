@@ -222,7 +222,10 @@ let rec advance_inner t : Engine_intf.Step_result.t =
                 else (
                   let prompt =
                     Action.Prompt_kind.Declare_attackers
-                      { eligible_attackers = eligible; legal_defenders = defenders }
+                      { eligible_attackers =
+                          List.map eligible ~f:(projected_id t ~viewer:(Some t.active_seat))
+                      ; legal_defenders = defenders
+                      }
                   in
                   t.pending_prompt <- Some (t.active_seat, prompt);
                   Needs_decision { seat = t.active_seat; tier = Tier_2_strategic; prompt }))
@@ -259,7 +262,10 @@ let rec advance_inner t : Engine_intf.Step_result.t =
                      Action.Prompt_kind.Declare_blockers
                        { incoming_attackers =
                            List.map incoming ~f:(projected_id t ~viewer:(Some def_seat))
-                       ; eligible_blockers
+                       ; eligible_blockers =
+                           List.map
+                             eligible_blockers
+                             ~f:(projected_id t ~viewer:(Some def_seat))
                        }
                    in
                    t.pending_prompt <- Some (def_seat, prompt);
@@ -537,7 +543,18 @@ let fallback_action t (prompt : Action.Prompt_kind.t) : Action.t =
   match prompt with
   | Priority _ -> Pass { standing_yield = None }
   | Declare_attackers { eligible_attackers; legal_defenders } ->
-    Declare_attackers (mandatory_attacks t ~eligible_attackers ~legal_defenders)
+    let viewer =
+      match t.pending_prompt with
+      | Some (seat, Declare_attackers _) -> Some seat
+      | _ -> Some t.active_seat
+    in
+    let physical_eligible = List.map eligible_attackers ~f:(resolve_any_public_id t) in
+    let raw_attacks =
+      mandatory_attacks t ~eligible_attackers:physical_eligible ~legal_defenders
+    in
+    Declare_attackers
+      (List.map raw_attacks ~f:(fun (a : Action.Attack_assignment.t) ->
+         { a with attacker = projected_id t ~viewer a.attacker }))
   | Declare_blockers { incoming_attackers; eligible_blockers } ->
     let viewer =
       match t.pending_prompt with
@@ -545,12 +562,19 @@ let fallback_action t (prompt : Action.Prompt_kind.t) : Action.t =
       | _ -> None
     in
     let physical_incoming = List.map incoming_attackers ~f:(resolve_any_public_id t) in
+    let physical_eligible = List.map eligible_blockers ~f:(resolve_any_public_id t) in
     let raw_blocks =
-      snd (block_requirements t ~incoming_attackers:physical_incoming ~eligible_blockers)
+      snd
+        (block_requirements
+           t
+           ~incoming_attackers:physical_incoming
+           ~eligible_blockers:physical_eligible)
     in
     Declare_blockers
       (List.map raw_blocks ~f:(fun (b : Action.Block_assignment.t) ->
-         { b with attacker = projected_id t ~viewer b.attacker }))
+         { Action.Block_assignment.blocker = projected_id t ~viewer b.blocker
+         ; attacker = projected_id t ~viewer b.attacker
+         }))
   | Choose_options { min_choices; max_choices; options; _ } ->
     let suggested = Action.Prompt_kind.suggested_options ~min_choices ~max_choices options in
     Choose_option_indices
@@ -830,7 +854,16 @@ let apply_action_inner t seat (action : Action.t) =
         (* CR 734.1. Reject the same invalid declaration on every retry.
            A driver can separately request and submit [fallback_action]. *)
         let eval = evaluate_battlefield t in
+        let viewer = Some seat in
+        let resolve_id id = resolve_viewer_card_id t ~viewer id in
+        let resolved_eligible =
+          List.map eligible_attackers ~f:(fun id ->
+            match resolve_id id with
+            | Ok phys -> phys
+            | Error _ -> resolve_any_public_id t id)
+        in
         let seen = Ids.Card_instance_id.Hash_set.create () in
+        let resolved_attacks = ref [] in
         let invalid =
           List.find_map attacks ~f:(fun { attacker; defender } ->
             if Hash_set.mem seen attacker
@@ -840,28 +873,35 @@ let apply_action_inner t seat (action : Action.t) =
             else if not (List.mem legal_defenders defender ~equal:Seat.equal)
             then Some "Declared defender is not an alive opponent"
             else (
-              match Map.find eval attacker with
-              | Some ev when List.mem ev.cant_attack_seats defender ~equal:Seat.equal ->
-                Some "Creature cannot attack that player (vow counter)"
-              | _ ->
-                Hash_set.add seen attacker;
-                None))
+              match resolve_id attacker with
+              | Error _ -> Some "Declared attacker is not eligible"
+              | Ok phys_attacker ->
+                (match Map.find eval phys_attacker with
+                 | Some ev when List.mem ev.cant_attack_seats defender ~equal:Seat.equal ->
+                   Some "Creature cannot attack that player (vow counter)"
+                 | _ ->
+                   Hash_set.add seen attacker;
+                   resolved_attacks
+                   := { Action.Attack_assignment.attacker = phys_attacker; defender }
+                      :: !resolved_attacks;
+                   None)))
         in
+        let resolved_attacks = List.rev !resolved_attacks in
         let requirements =
           Ids.Card_instance_id.Map.of_alist_exn
-            (List.map eligible_attackers ~f:(fun id ->
+            (List.map resolved_eligible ~f:(fun id ->
                id, attack_requirements t ~eval ~legal_defenders id))
         in
         let attack_error =
           match invalid with
           | Some _ -> invalid
           | None ->
-            List.find_map eligible_attackers ~f:(fun aid ->
+            List.find_map resolved_eligible ~f:(fun aid ->
               let o = obj_exn t aid in
               let ev = Map.find_exn eval aid in
               let free, best = Map.find_exn requirements aid in
               if List.is_empty free then None else
-                match List.find attacks ~f:(fun a -> Ids.Card_instance_id.equal a.attacker aid) with
+                match List.find resolved_attacks ~f:(fun a -> Ids.Card_instance_id.equal a.attacker aid) with
                 | None ->
                   let prefix = if Set.is_empty o.goaded_by then "" else "Goaded creature " in
                   Some (sprintf "%s%s must attack if able" prefix ev.name)
@@ -874,13 +914,19 @@ let apply_action_inner t seat (action : Action.t) =
          | Some err ->
            Error err
          | None ->
-           choose_attack_targets t seat ~eval ~requirements attacks)
+           choose_attack_targets t seat ~eval ~requirements resolved_attacks)
       | Declare_blockers { incoming_attackers; eligible_blockers }, Declare_blockers blocks ->
         let eval = evaluate_battlefield t in
         let viewer = Some seat in
         let resolve_id id = resolve_viewer_card_id t ~viewer id in
         let resolved_incoming =
           List.map incoming_attackers ~f:(fun id ->
+            match resolve_id id with
+            | Ok phys -> phys
+            | Error _ -> resolve_any_public_id t id)
+        in
+        let resolved_eligible_blockers =
+          List.map eligible_blockers ~f:(fun id ->
             match resolve_id id with
             | Ok phys -> phys
             | Error _ -> resolve_any_public_id t id)
@@ -894,15 +940,17 @@ let apply_action_inner t seat (action : Action.t) =
             else if not (List.mem eligible_blockers blocker ~equal:Ids.Card_instance_id.equal)
             then Some "Declared blocker is not eligible"
             else if not (List.mem incoming_attackers attacker ~equal:Ids.Card_instance_id.equal)
-            then (
-              match resolve_id attacker with
-              | Error err -> Some err
-              | Ok _ -> Some "Blocked attacker is not attacking this seat")
+            then Some "Blocked attacker is not attacking this seat"
             else (
-              match resolve_id attacker with
-              | Error err -> Some err
-              | Ok phys_attacker ->
-                (match find_obj t blocker, Map.find eval blocker, Map.find eval phys_attacker with
+              match resolve_id blocker, resolve_id attacker with
+              | Error _, _ -> Some "Declared blocker is not eligible"
+              | _, Error _ -> Some "Blocked attacker is not attacking this seat"
+              | Ok phys_blocker, Ok phys_attacker ->
+                (match
+                   ( find_obj t phys_blocker
+                   , Map.find eval phys_blocker
+                   , Map.find eval phys_attacker )
+                 with
                  | Some blk, Some bev, Some aev
                    when can_block
                           t
@@ -912,7 +960,9 @@ let apply_action_inner t seat (action : Action.t) =
                           ~attacker_ev:aev ->
                    Hash_set.add seen blocker;
                    resolved_blocks
-                   := { Action.Block_assignment.blocker; attacker = phys_attacker }
+                   := { Action.Block_assignment.blocker = phys_blocker
+                      ; attacker = phys_attacker
+                      }
                       :: !resolved_blocks;
                    None
                  | _ -> Some "Illegal block (Flying / Reach / Unblockable / Cant_block)")))
@@ -926,7 +976,7 @@ let apply_action_inner t seat (action : Action.t) =
               block_requirements
                 t
                 ~incoming_attackers:resolved_incoming
-                ~eligible_blockers
+                ~eligible_blockers:resolved_eligible_blockers
             in
             Option.some_if
               (block_score t eval resolved_blocks < required)
@@ -1074,6 +1124,10 @@ module Inspect = struct
     then true
     else (
       let eval = evaluate_battlefield t in
+      let assignments =
+        List.map assignments ~f:(fun a ->
+          { a with attacker = resolve_any_public_id t a.attacker })
+      in
       let taps =
         List.fold
           assignments

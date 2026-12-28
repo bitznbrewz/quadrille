@@ -600,59 +600,61 @@ let validate_root_moves
   (moves : candidate_move list)
   : candidate_move list
   =
-  let is_legal (action : Action.t) =
-    Cr_engine.Inspect.probe_action_legal det_check observer action
-  in
-  let extra_moves =
-    match prompt with
-    | Declare_attackers { eligible_attackers; legal_defenders } ->
-      let fb =
-        candidate_move_of_fallback
-          ~ledger
-          ~view
-          ~observer
-          (Cr_engine.fallback_action det_check prompt)
-      in
-      let single_def_moves =
-        List.filter_map legal_defenders ~f:(fun def ->
-          let canon =
-            List.map eligible_attackers ~f:(fun id -> id, def)
-            |> List.sort ~compare:(fun (a1, s1) (a2, s2) ->
-              let c = Ids.Card_instance_id.compare a1 a2 in
-              if c <> 0 then c else Seat.compare s1 s2)
-          in
-          let assignments = attack_assignments_of_canon canon in
-          if not
-               (Cr_engine.Inspect.can_afford_attack_tax
-                  det_check
-                  ~attacker:observer
-                  assignments)
-          then None
-          else
-            Some
-              { key = Action_key.Declare_attackers canon
-              ; action = Action.Declare_attackers assignments
-              ; label = sprintf "Attack (%d) -> %s" (List.length canon) (Seat.to_string def)
-              ; prior_score = 2.0
-              ; policy_bias = pact_policy_bias_for_attack ~ledger ~view ~seat:observer canon
-              })
-      in
-      fb :: single_def_moves
-    | Priority _ | Declare_blockers _ | Choose_options _ -> []
-  in
-  let combined =
-    List.fold (moves @ extra_moves) ~init:Action_key.Map.empty ~f:(fun acc m ->
-      Map.update acc m.key ~f:(function
-        | None -> m
-        | Some prev -> prev))
-    |> Map.data
-    |> List.sort ~compare:(fun a b ->
-      let c = Float.compare b.prior_score a.prior_score in
-      if c <> 0 then c else Action_key.compare a.key b.key)
-  in
   if max_legal <= 0
   then []
   else (
+    let is_legal (action : Action.t) =
+      Cr_engine.Inspect.probe_action_legal det_check observer action
+    in
+    let extra_moves =
+      match prompt with
+      | Declare_attackers { eligible_attackers; legal_defenders } ->
+        let fb =
+          candidate_move_of_fallback
+            ~ledger
+            ~view
+            ~observer
+            (Cr_engine.fallback_action det_check prompt)
+        in
+        let single_def_moves =
+          List.filter_map legal_defenders ~f:(fun def ->
+            let canon =
+              List.map eligible_attackers ~f:(fun id -> id, def)
+              |> List.sort ~compare:(fun (a1, s1) (a2, s2) ->
+                let c = Ids.Card_instance_id.compare a1 a2 in
+                if c <> 0 then c else Seat.compare s1 s2)
+            in
+            let assignments = attack_assignments_of_canon canon in
+            if not
+                 (Cr_engine.Inspect.can_afford_attack_tax
+                    det_check
+                    ~attacker:observer
+                    assignments)
+            then None
+            else
+              Some
+                { key = Action_key.Declare_attackers canon
+                ; action = Action.Declare_attackers assignments
+                ; label =
+                    sprintf "Attack (%d) -> %s" (List.length canon) (Seat.to_string def)
+                ; prior_score = 2.0
+                ; policy_bias =
+                    pact_policy_bias_for_attack ~ledger ~view ~seat:observer canon
+                })
+        in
+        fb :: single_def_moves
+      | Priority _ | Declare_blockers _ | Choose_options _ -> []
+    in
+    let combined =
+      List.fold (moves @ extra_moves) ~init:Action_key.Map.empty ~f:(fun acc m ->
+        Map.update acc m.key ~f:(function
+          | None -> m
+          | Some prev -> prev))
+      |> Map.data
+      |> List.sort ~compare:(fun a b ->
+        let c = Float.compare b.prior_score a.prior_score in
+        if c <> 0 then c else Action_key.compare a.key b.key)
+    in
     let rec take_legal acc count = function
       | [] -> List.rev acc
       | _ when count >= max_legal -> List.rev acc

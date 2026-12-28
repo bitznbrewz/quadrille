@@ -71,6 +71,9 @@ type t =
   ; round_mulligans : bool
       (** Paid redraws require bottoming before the next declaration. Older
           journals encoded a Keep at the same index as the first card. *)
+  ; public_face_down_ids : bool
+      (** Journals recorded after opaque face-down public IDs were introduced
+          store projected combat IDs directly. *)
   ; extra_defs : (string * Cr_card_dsl.Card_def.t) list
   ; decks : (Seat.t * Deck.t) list
   ; steps : Recorded_step.t list
@@ -170,6 +173,7 @@ end
     live VTT [Rules_session.restore]. *)
 val apply_recorded_step
   :  round_mulligans:bool
+  -> ?public_face_down_ids:bool
   -> Cr_engine.t
   -> in_talk_window:bool ref
   -> idx:int

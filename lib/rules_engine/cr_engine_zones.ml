@@ -2810,6 +2810,7 @@ let eliminate_players t losses ~before ~departures =
         remember_source t o ~characteristics:(Map.find before id)
           ~was_attached_to:(Map.find departing_attachments id)
           ~became:new_timestamp ~activating:None;
+      retire_public_id t o;
       Cr_object.reset_for_zone_change o ~new_zone:Outside_game ~new_timestamp);
     let departed_ids = Set.union all_owned_ids (update_control t ~before) in
     (* CR 800.4a. A spell cast from a surviving player's graveyard (The
@@ -3565,6 +3566,7 @@ let run_sbas t =
             let obj = obj_exn t id in
             if obj.is_token
             then (
+              retire_public_id t obj;
               Cr_object.reset_for_zone_change
                 obj
                 ~new_zone:Outside_game

@@ -322,6 +322,7 @@ module Payment_preview = struct
     ; open_sources : int
     ; needs_choice : bool
     ; is_activation : bool
+    ; is_special_action : bool [@yojson.default false]
     }
   [@@deriving sexp_of, compare, equal, yojson]
 end

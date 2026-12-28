@@ -107,7 +107,7 @@ let public_permanent t id =
     then "Face-down creature"
     else (Map.find_exn (evaluate_battlefield t) id).name
   in
-  sprintf "%s (#%d)" name (Ids.Card_instance_id.to_int id)
+  format_object_for_viewer t ~viewer:None ~name id
 ;;
 
 let moves t ?(top = true) zone ids =

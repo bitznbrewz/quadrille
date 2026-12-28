@@ -121,6 +121,8 @@ type t =
   ; enable_talk : bool
   ; opening_mulligans : bool [@sexp.default false] [@yojson.default false]
   ; round_mulligans : bool [@default false] [@sexp_drop_default.equal] [@yojson.default false]
+  ; public_face_down_ids : bool
+      [@default false] [@sexp_drop_default.equal] [@yojson.default false]
   ; extra_defs : (string * Cr_card_dsl.Card_def.t) list
       [@sexp.default []] [@yojson.default []]
   ; decks : (Seat.t * Deck.t) list
@@ -205,6 +207,7 @@ module Recorder = struct
     ; enable_talk = t.enable_talk
     ; opening_mulligans = t.opening_mulligans
     ; round_mulligans = t.opening_mulligans
+    ; public_face_down_ids = true
     ; extra_defs = Option.value extra_defs ~default:t.extra_defs
     ; decks = t.decks
     ; steps
@@ -290,6 +293,7 @@ let find_first_trace_divergence
 
 let apply_recorded_step
   ~round_mulligans
+  ?(public_face_down_ids = true)
   (engine : Cr_engine.t)
   ~(in_talk_window : bool ref)
   ~idx
@@ -405,6 +409,28 @@ let apply_recorded_step
                 (Seat.to_string exp_seat)
                 (Seat.to_string seat))
          else (
+           let action =
+             if public_face_down_ids
+             then action
+             else (
+               (* Legacy journals predating opaque face-down public IDs recorded physical
+                  card IDs in combat assignments; translate them to the viewer's projected
+                  IDs while keeping live play strict. *)
+               let proj id =
+                 Cr_engine.Inspect.public_id_for_viewer engine ~viewer:(Some seat) id
+               in
+               match action with
+               | Action.Declare_attackers attacks ->
+                 Action.Declare_attackers
+                   (List.map attacks ~f:(fun a -> { a with attacker = proj a.attacker }))
+               | Action.Declare_blockers blocks ->
+                 Action.Declare_blockers
+                   (List.map blocks ~f:(fun (b : Action.Block_assignment.t) ->
+                      { Action.Block_assignment.blocker = proj b.blocker
+                      ; attacker = proj b.attacker
+                      }))
+               | other -> other)
+           in
            let res = Cr_engine.apply_action engine seat action in
            let actual_ok = Result.is_ok res in
            if Bool.equal actual_ok expected_ok
@@ -548,7 +574,12 @@ let verify ?(check_invariants = true) (journal : t) : (Verify_report.t, string) 
       | step :: rest ->
         (match
            apply_recorded_step
-             ~round_mulligans:journal.round_mulligans engine ~in_talk_window ~idx step
+             ~round_mulligans:journal.round_mulligans
+             ~public_face_down_ids:journal.public_face_down_ids
+             engine
+             ~in_talk_window
+             ~idx
+             step
          with
          | Error _ as err -> err
          | Ok () -> run_steps (idx + 1) rest)

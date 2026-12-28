@@ -891,7 +891,10 @@ let%expect_test "Phase 3 Cycle 2 firewall regressions: face-down stack Disguise,
   in
   Cr_engine.invariant det_fd_stack;
   let falcon_on_stack =
-    Option.value_exn (Cr_engine.Inspect.find_object det_fd_stack falcon_obj.id)
+    Cr_engine.Inspect.all_objects det_fd_stack
+    |> Map.data
+    |> List.find_exn ~f:(fun o ->
+      o.face_down && Cr_types.Zone.equal o.zone Stack)
   in
   let stack_fd_scrubbed =
     falcon_on_stack.face_down
@@ -900,7 +903,7 @@ let%expect_test "Phase 3 Cycle 2 firewall regressions: face-down stack Disguise,
   Cr_engine.Inspect.resolve_all_stack det_fd_stack;
   Cr_engine.invariant det_fd_stack;
   let falcon_on_bf =
-    Option.value_exn (Cr_engine.Inspect.find_object det_fd_stack falcon_obj.id)
+    Option.value_exn (Cr_engine.Inspect.find_object det_fd_stack falcon_on_stack.id)
   in
   let resolved_fd_scrubbed =
     falcon_on_bf.face_down

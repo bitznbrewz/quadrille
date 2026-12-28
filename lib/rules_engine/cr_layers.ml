@@ -146,12 +146,7 @@ let base_characteristics_with_def
      ability (Layer 7a), an undefined [*] evaluates to 0 when the CDA is suppressed in
      Layer 6 — never to a placeholder estimate from a deck export. *)
   let has_self_cda_pt =
-    List.exists def.statics ~f:(function
-      | Cr_card_dsl.Static_def.Continuous_grant { filter = Self; mods; _ } ->
-        List.exists mods ~f:(function
-          | Set_cda_pt _ -> true
-          | _ -> false)
-      | _ -> false)
+    Option.is_some (Cr_card_dsl.Static_def.self_cda_pt def.statics)
   in
   let base_power = if has_self_cda_pt then Some 0 else oracle.power in
   let base_toughness = if has_self_cda_pt then Some 0 else oracle.toughness in

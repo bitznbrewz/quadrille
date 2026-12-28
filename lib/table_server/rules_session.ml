@@ -329,7 +329,15 @@ let flush_events ?on_after_event_seq t : Log_entry.t list =
   in
   let object_name id =
     Cr_engine.Inspect.find_object t.engine id
-    |> Option.bind ~f:(fun o -> if o.face_down then None else Some (Cr_types.Cr_object.physical_name o))
+    |> Option.map ~f:(fun o ->
+      if o.face_down
+      then (
+        let pid =
+          Cr_engine.Inspect.public_id_for_viewer t.engine ~viewer:None id
+          |> P_ids.Card_instance_id.to_int
+        in
+        sprintf "Face-down creature (#%d)" pid)
+      else Cr_types.Cr_object.physical_name o)
   in
   let stack_name sid = Hashtbl.find t.stack_names (P_ids.Stack_item_id.to_int sid) in
   let seat_names = seat_name_fn t in
@@ -1403,6 +1411,7 @@ let note_of_cr_object t (obj : Cr_types.Cr_object.t) =
    - Lands: y = 2.75 (wrapping to 3.25)
    Evenly spaced across x = 0.2 .. 10.8. *)
 let compute_battlefield_positions
+      ~(project_id : P_ids.Card_instance_id.t -> int)
       (eval_map : Cr_types.Evaluated_characteristics.t P_ids.Card_instance_id.Map.t)
       (objs : Cr_types.Cr_object.t list)
   : Position.t Int.Map.t
@@ -1411,13 +1420,16 @@ let compute_battlefield_positions
     List.fold objs ~init:Int.Set.empty ~f:(fun acc o ->
       Set.add acc (P_ids.Card_instance_id.to_int o.id))
   in
+  (* Sort by public entry timestamp, tie-breaking by viewer-projected ID so swapping a
+     face-down creature's deck slot never alters board layout (#09 / P2 #9). *)
   let top_level =
     List.filter objs ~f:(fun o ->
       match o.attached_to with
       | Some host_id -> not (Set.mem by_id (P_ids.Card_instance_id.to_int host_id))
       | None -> true)
     |> List.sort ~compare:(fun a b ->
-      Int.compare (P_ids.Card_instance_id.to_int a.id) (P_ids.Card_instance_id.to_int b.id))
+      let c = Int.compare a.timestamp b.timestamp in
+      if c <> 0 then c else Int.compare (project_id a.id) (project_id b.id))
   in
   let creatures = ref [] in
   let others = ref [] in
@@ -1650,7 +1662,16 @@ let project_view_interned ~catalog ~(viewer : Viewer.t) t
       let seat_bf =
         List.filter all_bf ~f:(fun o -> P_seat.equal (eff_controller_of o) ps)
       in
-      let pos_map = compute_battlefield_positions eval_bf seat_bf in
+      let viewer_seat_for_bf =
+        match viewer with
+        | Viewer.Seat v -> proto_seat_of_int v
+        | Viewer.Spectator -> None
+      in
+      let project_bf_id id =
+        Cr_engine.Inspect.public_id_for_viewer t.engine ~viewer:viewer_seat_for_bf id
+        |> P_ids.Card_instance_id.to_int
+      in
+      let pos_map = compute_battlefield_positions ~project_id:project_bf_id eval_bf seat_bf in
       let battlefield =
         List.mapi seat_bf ~f:(fun idx obj ->
           let oid = P_ids.Card_instance_id.to_int obj.id in
@@ -1733,38 +1754,46 @@ let project_view_interned ~catalog ~(viewer : Viewer.t) t
     |> P_ids.Card_instance_id.to_int
   in
   let stack =
-    Cr_engine.Inspect.map_stack_entries t.engine ~f:(fun item ~kind ~face:public_face ->
-      let label = P_stack.label item in
-      let src_obj_opt = Cr_engine.Inspect.find_object t.engine item.source_card_id in
-      let card_ref =
-        match src_obj_opt, public_face with
-        | Some obj, Some face ->
-          Rules_deck.lookup_face_ref ~art_by_name:t.art_by_name ~physical:(Cr_types.Cr_object.For_view.oracle obj) face
-        | _ -> Card_ref.simple ~oracle_text:item.oracle_text item.card_name
-      in
-      let cid = record_card card_ref in
-      let src_id_int = project_id item.source_card_id in
-      let kind =
-        match kind with
-        | `Spell -> Stack_item_kind.Card src_id_int
-        | `Ability ->
-          Stack_item_kind.Placeholder
-            { label; source_object_id = Some src_id_int }
-      in
-      let targets =
-        List.map (P_stack.targets item) ~f:(function
-          | P_action.Target.Player s -> Target.Player (P_seat.to_int s)
-          | Permanent cid -> Target.Object (project_id cid)
-          | Stack_item sid -> Target.Stack_item (P_ids.Stack_item_id.to_int sid))
-      in
-      { View.Visible_stack_item.id = P_ids.Stack_item_id.to_int item.stack_id
-      ; controller = P_seat.to_int item.controller
-      ; kind
-      ; card_id = Some cid
-      ; card = None
-      ; label
-      ; targets
-      })
+    Cr_engine.Inspect.map_stack_entries
+      ~viewer:viewer_seat
+      t.engine
+      ~f:(fun item ~kind ~face:public_face ->
+        let label = P_stack.label item in
+        let src_obj_opt = Cr_engine.Inspect.find_object t.engine item.source_card_id in
+        let card_ref =
+          match src_obj_opt, public_face with
+          | Some obj, Some face ->
+            Rules_deck.lookup_face_ref
+              ~art_by_name:t.art_by_name
+              ~physical:(Cr_types.Cr_object.For_view.oracle obj)
+              face
+          | _ -> Card_ref.simple ~oracle_text:item.oracle_text item.card_name
+        in
+        let cid = record_card card_ref in
+        (* [map_stack_entries ~viewer:viewer_seat] already projected [source_card_id]
+           and [targets] once for [viewer_seat]; do not double-project (#09 / P2 #7). *)
+        let src_id_int = P_ids.Card_instance_id.to_int item.source_card_id in
+        let kind =
+          match kind with
+          | `Spell -> Stack_item_kind.Card src_id_int
+          | `Ability ->
+            Stack_item_kind.Placeholder
+              { label; source_object_id = Some src_id_int }
+        in
+        let targets =
+          List.map (P_stack.targets item) ~f:(function
+            | P_action.Target.Player s -> Target.Player (P_seat.to_int s)
+            | Permanent cid -> Target.Object (P_ids.Card_instance_id.to_int cid)
+            | Stack_item sid -> Target.Stack_item (P_ids.Stack_item_id.to_int sid))
+        in
+        { View.Visible_stack_item.id = P_ids.Stack_item_id.to_int item.stack_id
+        ; controller = P_seat.to_int item.controller
+        ; kind
+        ; card_id = Some cid
+        ; card = None
+        ; label
+        ; targets
+        })
   in
   let stack_arrows =
     List.concat_map stack ~f:(fun (item : View.Visible_stack_item.t) ->
@@ -1921,7 +1950,7 @@ let public_rules_snapshot t : Public_rules_snapshot.t =
   { owner_session = t
   ; version = t.version
   ; last_event_seq = t.last_event_seq
-  ; engine_events_len = List.length (Cr_engine.events t.engine)
+  ; engine_events_len = Cr_engine.Inspect.event_count t.engine
   ; players
   ; raw_attackers
   ; raw_blockers
@@ -1944,7 +1973,7 @@ let project_rules_state
       if (not (phys_equal s.owner_session t))
          || s.version <> t.version
          || s.last_event_seq <> t.last_event_seq
-         || s.engine_events_len <> List.length (Cr_engine.events t.engine)
+         || s.engine_events_len <> Cr_engine.Inspect.event_count t.engine
       then
         invalid_arg
           "Rules_session.project_rules_state: public_snapshot does not match this \
@@ -2119,10 +2148,11 @@ let preview_payment t ~seat ~decision_id (payment : Protocol.Payment_request.t)
   (* Synchronous, with no advance, event flush, journal, or broadcast. Return
      only the costs to the requesting player, never the speculative view. *)
   I.with_saved_state t.engine ~f:(fun engine ->
-    let is_activation =
+    let is_activation, is_special_action =
       match I.payment_kind engine ~index:payment.index with
-      | Some `Ability -> true
-      | None | Some (`Spell | `Special) -> false
+      | Some `Ability -> true, false
+      | Some `Special -> false, true
+      | None | Some `Spell -> false, false
     in
     let life = I.life engine actor in
     let controlled =
@@ -2137,7 +2167,10 @@ let preview_payment t ~seat ~decision_id (payment : Protocol.Payment_request.t)
     let after = I.evaluated_battlefield engine in
     let tapped, spent =
       List.partition_map controlled ~f:(fun (id, was_tapped) ->
-        let number = P_ids.Card_instance_id.to_int id in
+        let number =
+          I.public_id_for_viewer engine ~viewer:(Some actor) id
+          |> P_ids.Card_instance_id.to_int
+        in
         if not (Map.mem after id)
         then Second number
         else
@@ -2153,6 +2186,7 @@ let preview_payment t ~seat ~decision_id (payment : Protocol.Payment_request.t)
     ; open_sources = I.open_mana_sources engine actor
     ; needs_choice = Option.is_some (I.pending_prompt engine)
     ; is_activation
+    ; is_special_action
     })
 ;;
 

@@ -730,9 +730,7 @@ let finish_cast_spell t ~seat ~(plan : Dsl.Cast_plan.t) ~leave_open ~sacrifices 
          |> List.filter ~f:(fun c -> not (Action.Target.equal c first)) in
        let describe = function
          | Action.Target.Player s -> Seat.to_string s
-         | Permanent id ->
-           sprintf "%s (#%d)" (Cr_object.name (obj_exn t id))
-             (Ids.Card_instance_id.to_int id)
+         | Permanent id -> format_object_for_viewer t ~viewer:(Some seat) id
          | Stack_item _ -> assert false
        in
        choose_one t seat "Divide damage" ("Deal 2 to the first target" ::

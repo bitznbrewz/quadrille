@@ -1390,6 +1390,7 @@ let server_msg_fixtures : Protocol.Server_msg.t list =
           ; open_sources = 2
           ; needs_choice = false
           ; is_activation = false
+          ; is_special_action = false
           }
       }
   ; Rules_state sample_rules_state_active

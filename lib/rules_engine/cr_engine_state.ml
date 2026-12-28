@@ -90,6 +90,8 @@ type stack_choice =
 type target_version =
   { stamp : Timestamp.t
   ; controller_at_choice : Seat.t
+  ; public_id_at_choice : Ids.Card_instance_id.t option
+      [@sexp.default None] [@sexp_drop_if Option.is_none]
   }
 [@@deriving sexp]
 
@@ -1080,6 +1082,7 @@ type t =
   ; mutable public_id_aliases :
       (Ids.Card_instance_id.t * Timestamp.t) Ids.Card_instance_id.Map.t
       [@sexp_drop_if Map.is_empty]
+  ; mutable next_public_id : int [@sexp_drop_if fun n -> n = 1_000_000]
   ; mutable extra_turns : Seat.t list
   ; mutable combats_started : int
   ; mutable extra_combats : pending_trigger option list
@@ -1230,8 +1233,8 @@ let obj_exn t id = Hashtbl.find_exn t.objects id
 let find_obj t id = Hashtbl.find t.objects id
 
 let assign_public_id t (obj : Cr_object.t) =
-  let pid = t.next_card_id in
-  t.next_card_id <- Ids.Card_instance_id.succ pid;
+  let pid = Ids.Card_instance_id.of_int t.next_public_id in
+  t.next_public_id <- t.next_public_id + 1;
   obj.public_id <- Some pid;
   t.public_id_aliases <- Map.set t.public_id_aliases ~key:pid ~data:(obj.id, obj.timestamp)
 ;;
@@ -1283,6 +1286,22 @@ let resolve_any_public_id t id =
   | None -> id
 ;;
 
+let format_object_for_viewer t ~viewer ?name id =
+  let pid = projected_id t ~viewer id in
+  let label =
+    match name with
+    | Some n -> n
+    | None ->
+      (match find_obj t id with
+       | Some obj ->
+         if obj.face_down
+         then "Face-down creature"
+         else Cr_object.name obj
+       | None -> "Permanent")
+  in
+  sprintf "%s (#%d)" label (Ids.Card_instance_id.to_int pid)
+;;
+
 let is_bearer t (obj : Cr_object.t) =
   Option.exists (player t obj.controller).ring_bearer ~f:(fun (id, timestamp) ->
     Ids.Card_instance_id.equal obj.id id && Timestamp.equal obj.timestamp timestamp)
@@ -1318,7 +1337,12 @@ let target_versions t target choice =
   List.filter_map (Option.to_list target @ additional_targets choice) ~f:(function
     | Action.Target.Permanent id ->
       let o = obj_exn t id in
-      Some (id, { stamp = o.timestamp; controller_at_choice = o.controller })
+      Some
+        ( id
+        , { stamp = o.timestamp
+          ; controller_at_choice = o.controller
+          ; public_id_at_choice = o.public_id
+          } )
     | Player _ | Stack_item _ -> None)
 ;;
 
@@ -1444,6 +1468,7 @@ let conceal_reordered_cards t ids =
     | Hidden_from_all -> ()
     | Public | Only _ ->
       assert (Zone.equal obj.zone Library);
+      retire_public_id t obj;
       Cr_object.reset_for_zone_change obj ~new_zone:Library ~new_timestamp:(next_ts t))
 ;;
 
@@ -1609,7 +1634,7 @@ let choose_cards ?(suggested = []) ?replacement ?suspend_sbas t seat header ~min
         if List.mem suggested id ~equal:Ids.Card_instance_id.equal
         then Action.Prompt_kind.suggested_prefix else ""
       in
-      sprintf "%s%s (#%d)" prefix (Cr_object.name (obj_exn t id)) (Ids.Card_instance_id.to_int id))
+      prefix ^ format_object_for_viewer t ~viewer:(Some seat) id)
   in
   choose ?replacement ?suspend_sbas t seat header ~min ~max options decision
 ;;

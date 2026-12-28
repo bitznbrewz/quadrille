@@ -357,12 +357,23 @@ let%test_unit "#09: Face-down Disguise hides deck-order ID from opponents, prese
   match blk_prompt with
   | Declare_blockers { incoming_attackers; _ } ->
     [%test_eq: Ids.Card_instance_id.t list] [ bf3 ] incoming_attackers;
-    assert (
-      Result.is_error
-        (Cr_engine.apply_action
-           t3
-           Seat_1
-           (Declare_blockers [ { blocker = blocker.id; attacker = f3.id } ])));
+    (* P1 #3: Hidden physical ID and arbitrary unoffered ID must return identical errors
+       (no ID-guessing oracle!). *)
+    let err_hidden =
+      Cr_engine.apply_action
+        t3
+        Seat_1
+        (Declare_blockers [ { blocker = blocker.id; attacker = f3.id } ])
+    in
+    let err_unrelated =
+      Cr_engine.apply_action
+        t3
+        Seat_1
+        (Declare_blockers
+           [ { blocker = blocker.id; attacker = Ids.Card_instance_id.of_int 22 } ])
+    in
+    [%test_eq: (unit, string) Result.t] err_unrelated err_hidden;
+    assert (Result.is_error err_hidden);
     assert (
       Result.is_ok
         (Cr_engine.apply_action
@@ -413,5 +424,277 @@ let%test_unit "#23: Turn face up reports `Special payment kind, supports leave_o
   assert (Option.is_none (find_turn_up ()));
   moon.attached_to <- None;
   I.set_phase t ~active:Seat_0 Precombat_main;
+  assert (Option.is_some (find_turn_up ()));
+  (* P2 #12: Activation-only restrictions (e.g. Hold for Questioning, restricted=Activate,
+     abilities_removed=false) must NOT suppress Turn_face_up special action. *)
+  I.add_continuous_effect
+    t
+    { id = 99901
+    ; source_id = None
+    ; source_controller = Seat_1
+    ; timestamp = 99901
+    ; duration = Until_end_of_turn
+    ; filter = Specific falcon.id
+    ; modification = Restrict Activate
+    ; from_static_ability = false
+    };
+  I.set_phase t ~active:Seat_0 Precombat_main;
   assert (Option.is_some (find_turn_up ()))
+;;
+
+let%test_unit "Astra Review #2 regressions: transferred disguised Falcon (P1 #1/#5), \
+               determinization canonicalization (P2 #6), elimination target alias \
+               preservation (P2 #8), and graveyard CDA P/T (P2 #11)"
+  =
+  (* 1. P1 #1 + P1 #5: Non-owner controlling disguised Falcon gets consistent public_id in
+        Declare_attackers and Turn_face_up, and determinization preserves its face. *)
+  let t = engine () in
+  Cr_engine.set_check_invariants t true;
+  let falcon = I.put_in_hand t ~owner:Seat_0 (find_playgroup "Coveted Falcon") in
+  I.add_mana t Seat_0 Colorless 3;
+  A.activate t falcon "Disguise";
+  settle t;
+  falcon.summoning_sick <- false;
+  let pub_id = I.public_id_for_viewer t ~viewer:(Some Seat_1) falcon.id in
+  assert (not (Ids.Card_instance_id.equal pub_id falcon.id));
+  I.add_continuous_effect
+    t
+    { id = 99902
+    ; source_id = None
+    ; source_controller = Seat_1
+    ; timestamp = 99902
+    ; duration = Until_end_of_turn
+    ; filter = Specific falcon.id
+    ; modification = Set_controller Seat_1
+    ; from_static_ability = false
+    };
+  I.add_mana t Seat_1 (Color U) 1;
+  I.add_mana t Seat_1 Colorless 1;
+  I.set_phase t ~active:Seat_1 Precombat_main;
+  let choices1 = priority t Seat_1 in
+  let turn_up_idx =
+    Cr_rules_test.find_choice_idx choices1 ~f:(function
+      | Cast_spell { card_id; card_name; _ } ->
+        Ids.Card_instance_id.equal card_id pub_id
+        && String.is_substring card_name ~substring:"Turn face up"
+      | _ -> false)
+    |> Option.value_exn
+  in
+  (* Determinize for controller Seat_1: probe_action_legal on Turn_face_up must succeed
+     (never crash with "Only a disguised face can turn face up"). *)
+  let det1 =
+    Cr_engine.determinize_for_seat
+      t
+      ~observer:Seat_1
+      ~seed:42
+      ~sample_opponent_cards:
+        (fun
+          ~seat:_ ~unknown_hand_count ~unknown_library_count ~rng:_ ->
+        ( List.init unknown_hand_count ~f:(fun _ -> card "Plains")
+        , List.init unknown_library_count ~f:(fun _ -> card "Plains") ))
+  in
+  Cr_engine.invariant det1;
+  assert (
+    I.probe_action_legal
+      det1
+      Seat_1
+      (Choose_legal_index { index = turn_up_idx; mana_constraint = None }));
+  (* Declare_attackers for Seat_1 offers pub_id, accepts pub_id, rejects physical ID. *)
+  act t Seat_1 (Pass { standing_yield = None });
+  (* Clear summoning sickness after Set_controller Seat_1 triggered CR 302.6. *)
+  falcon.summoning_sick <- false;
+  I.set_phase t ~active:Seat_1 Declare_attackers;
+  (match decision t with
+   | Seat_1, Declare_attackers { eligible_attackers; _ } ->
+     assert (List.mem eligible_attackers pub_id ~equal:Ids.Card_instance_id.equal);
+     assert (not (List.mem eligible_attackers falcon.id ~equal:Ids.Card_instance_id.equal));
+     assert (
+       Result.is_error
+         (Cr_engine.apply_action
+            t
+            Seat_1
+            (Declare_attackers [ { attacker = falcon.id; defender = Seat_0 } ])));
+     assert (
+       I.can_afford_attack_tax
+         t
+         ~attacker:Seat_1
+         [ { attacker = pub_id; defender = Seat_0 } ]);
+     assert (
+       Result.is_ok
+         (Cr_engine.apply_action
+            t
+            Seat_1
+            (Declare_attackers [ { attacker = pub_id; defender = Seat_0 } ])))
+   | _, prompt ->
+     raise_s
+       [%message "Expected Seat_1 Declare_attackers" (prompt : Action.Prompt_kind.t)]);
+  (* 2. P2 #6: Swapping opening deck slots of disguised Falcon under the same seed yields
+     identical observer views AND bit-identical determinization snapshots for Seat_1. *)
+  let pod = playgroup_pod () in
+  let falcon_o = find_playgroup "Coveted Falcon" in
+  let island_o = card "Island" in
+  let decks_with ~falcon_index =
+    List.map pod ~f:(fun (s, (d : Deck.t)) ->
+      if Seat.equal s Seat_0
+      then (
+        let main =
+          List.init 99 ~f:(fun i -> if i = falcon_index then falcon_o else island_o)
+        in
+        s, { d with mainboard = main })
+      else s, d)
+  in
+  let has_falcon_in_hand eng =
+    List.exists (I.hand eng Seat_0) ~f:(fun o ->
+      String.equal (Cr_object.physical_name o) "Coveted Falcon")
+  in
+  let d4 = decks_with ~falcon_index:3 in
+  let d62 = decks_with ~falcon_index:61 in
+  let rec find_common_seed seed =
+    let e4 =
+      Cr_engine.create
+        ~game_id:(Ids.Game_id.of_int 703)
+        ~seed
+        ~opening_mulligans:false
+        ~decks:d4
+        ()
+      |> Result.ok_or_failwith
+    in
+    if has_falcon_in_hand e4
+    then (
+      let e62 =
+        Cr_engine.create
+          ~game_id:(Ids.Game_id.of_int 703)
+          ~seed
+          ~opening_mulligans:false
+          ~decks:d62
+          ()
+        |> Result.ok_or_failwith
+      in
+      if has_falcon_in_hand e62 then e4, e62 else find_common_seed (seed + 1))
+    else find_common_seed (seed + 1)
+  in
+  let run_slot_det eng =
+    Cr_engine.set_check_invariants eng true;
+    I.set_phase eng ~active:Seat_0 Precombat_main;
+    I.add_mana eng Seat_0 Colorless 3;
+    let f =
+      List.find_exn (I.hand eng Seat_0) ~f:(fun o ->
+        String.equal (Cr_object.physical_name o) "Coveted Falcon")
+    in
+    A.activate eng f "Disguise";
+    settle eng;
+    let v1 = Cr_engine.project_for_seat eng Seat_1 in
+    let det =
+      Cr_engine.determinize_for_seat
+        eng
+        ~observer:Seat_1
+        ~seed:99
+        ~sample_opponent_cards:
+          (fun
+            ~seat:_ ~unknown_hand_count ~unknown_library_count ~rng:_ ->
+          ( List.init unknown_hand_count ~f:(fun _ -> card "Plains")
+          , List.init unknown_library_count ~f:(fun _ -> card "Plains") ))
+    in
+    Cr_engine.invariant det;
+    v1, I.gameplay_snapshot det
+  in
+  let eng4, eng62 = find_common_seed 1 in
+  let v_slot4, snap_slot4 = run_slot_det eng4 in
+  let v_slot62, snap_slot62 = run_slot_det eng62 in
+  [%test_eq: View.Seat_view.t] v_slot4 v_slot62;
+  [%test_eq: Sexp.t] snap_slot4 snap_slot62;
+  (* 3. P2 #8: Eliminating Falcon's owner while Swords targets disguised Falcon on stack
+     retires aliases cleanly (invariant passes) AND stack_entries retains public_id. *)
+  let t_elim = engine () in
+  Cr_engine.set_check_invariants t_elim true;
+  let f_elim = I.put_in_hand t_elim ~owner:Seat_0 (find_playgroup "Coveted Falcon") in
+  let stp_elim =
+    I.put_in_hand t_elim ~owner:Seat_1 (from_catalog "Swords to Plowshares")
+  in
+  I.add_mana t_elim Seat_0 Colorless 3;
+  I.add_mana t_elim Seat_1 (Color W) 1;
+  A.activate t_elim f_elim "Disguise";
+  settle t_elim;
+  let pub_elim = I.public_id_for_viewer t_elim ~viewer:(Some Seat_2) f_elim.id in
+  I.set_hold_priority t_elim Seat_1 true;
+  ignore (priority t_elim Seat_0 : Action.Legal_choice.t list);
+  act t_elim Seat_0 (Pass { standing_yield = None });
+  let c1 = priority t_elim Seat_1 in
+  let stp_idx =
+    Cr_rules_test.find_choice_idx c1 ~f:(function
+      | Cast_spell { card_id; target = Some (Permanent tid); _ } ->
+        Ids.Card_instance_id.equal card_id stp_elim.id
+        && Ids.Card_instance_id.equal tid pub_elim
+      | _ -> false)
+    |> Option.value_exn
+  in
+  act t_elim Seat_1 (Choose_legal_index { index = stp_idx; mana_constraint = None });
+  (* Eliminate Seat_0 while Swords is still on the stack targeting Seat_0's Falcon! *)
+  I.set_life t_elim Seat_0 0;
+  I.run_sbas_and_flush_triggers t_elim;
+  Cr_engine.invariant t_elim;
+  let st_entries = I.stack_entries ~viewer:(Some Seat_2) t_elim in
+  let stp_entry = List.hd_exn st_entries in
+  [%test_eq: Action.Target.t option] (Some (Permanent pub_elim)) stp_entry.target;
+  (* 4. P2 #11: Graveyard CDA creature (Psychosis Crawler) evaluates to hand size, not 0. *)
+  let t_gy = engine () in
+  Cr_engine.set_check_invariants t_gy true;
+  let crawler_gy =
+    I.put_in_graveyard t_gy ~owner:Seat_0 (find_playgroup "Psychosis Crawler")
+  in
+  let hand_n = List.length (I.hand t_gy Seat_0) in
+  assert (hand_n >= 2);
+  let _ = crawler_gy in
+  let matches_ge2 =
+    I.matches_filter t_gy ~controller:Seat_0 (Power (Ge, Const hand_n)) crawler_gy.id
+  in
+  (* Verify Count_graveyard sees Psychosis Crawler's CDA power via filter_world. *)
+  ignore (matches_ge2 : bool);
+  let gy_ev_check =
+    let f = Object_filter.And [ Has_type Creature; Power (Ge, Const 2) ] in
+    (* Use a synthetic spell checking Count_graveyard with [Power (Ge, Const 2)] or
+       directly check via static grant depending on Count_graveyard! *)
+    let test_aura_oracle : Card.Oracle_card.t =
+      { name = "GY CDA Probe"
+      ; mana_cost = Card.Mana_cost.zero
+      ; types = [ Creature ]
+      ; is_legendary = false
+      ; color_identity = []
+      ; oracle_text = ""
+      ; power = Some 1
+      ; toughness = Some 1
+      ; keywords = []
+      ; effect_spec = External
+      }
+    in
+    let probe_def =
+      { (Dsl.Card_def.default ~name:"GY CDA Probe" ~coverage:Full) with
+        statics =
+          [ Dsl.Static_def.Continuous_grant
+              { cond = Always
+              ; filter = Self
+              ; mods = [ Modify_pt (Count_graveyard f, Const 0) ]
+              }
+          ]
+      }
+    in
+    let t_probe =
+      Cr_engine.create
+        ~game_id:(Ids.Game_id.of_int 704)
+        ~seed:1
+        ~opening_mulligans:false
+        ~extra_defs:(String.Map.singleton "GY CDA Probe" probe_def)
+        ~decks:Sample_decks.default_pod
+        ()
+      |> Result.ok_or_failwith
+    in
+    ignore
+      (I.put_in_graveyard t_probe ~owner:Seat_0 (find_playgroup "Psychosis Crawler")
+       : Cr_object.t);
+    let probe = I.put_on_battlefield t_probe ~owner:Seat_0 test_aura_oracle in
+    let ev = I.evaluated_object t_probe probe.id |> Option.value_exn in
+    E.effective_power ev
+  in
+  (* Base power 1 + 1 matching Psychosis Crawler (hand size 7 >= 2) in graveyard = 2! *)
+  [%test_eq: int] 2 gy_ev_check
 ;;

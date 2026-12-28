@@ -135,7 +135,7 @@ module Inspect : sig
   val find_object : t -> Ids.Card_instance_id.t -> Cr_object.t option
   val all_objects : t -> Cr_object.t Ids.Card_instance_id.Map.t
   val stack_labels : t -> string list
-  val stack_entries : t -> Stack_item_info.t list
+  val stack_entries : ?viewer:Seat.t option -> t -> Stack_item_info.t list
   val stack_cast_plan : t -> Ids.Stack_item_id.t -> Cr_card_dsl.Cast_plan.t option
 
   (** Face visible when the spell or ability was announced. The source may
@@ -146,9 +146,13 @@ module Inspect : sig
   (** Project the public stack in one pass. Copies can be spells while
       their source remains on the battlefield or has already left play. *)
   val map_stack_entries
-    :  t
+    :  ?viewer:Seat.t option
+    -> t
     -> f:(Stack_item_info.t -> kind:[ `Spell | `Ability ] -> face:Card.Oracle_card.t option -> 'a)
     -> 'a list
+
+  (** O(1) monotonic revision count of emitted engine events. *)
+  val event_count : t -> int
 
   val combat_attackers : t -> (Ids.Card_instance_id.t * Seat.t) list
   val combat_blockers : t -> (Ids.Card_instance_id.t * Ids.Card_instance_id.t) list

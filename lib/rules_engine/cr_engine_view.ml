@@ -46,6 +46,23 @@ let stack_entry_view ?(viewer = None) t (s : stack_item) : View.Stack_entry_view
     | Spell { origin = Cast_copy _ | Spell_copy; _ } -> None, true, false
     | Activated _ | Triggered _ -> None, true, false
   in
+  let project_stack_target (target : Action.Target.t) : Action.Target.t =
+    match target with
+    | (Player _ | Stack_item _) as other -> other
+    | Permanent id ->
+      let pid =
+        match find_obj t id with
+        | Some obj when Option.exists viewer ~f:(Seat.equal obj.owner) -> id
+        | Some { public_id = Some pid; _ } -> pid
+        | _ ->
+          (match
+             List.Assoc.find s.target_versions id ~equal:Ids.Card_instance_id.equal
+           with
+           | Some { public_id_at_choice = Some pid; _ } -> pid
+           | _ -> id)
+      in
+      Permanent pid
+  in
   { stack_id = s.stack_id
   ; source_card_id = projected_id t ~viewer s.source_card_id
   ; controller = s.controller
@@ -54,9 +71,8 @@ let stack_entry_view ?(viewer = None) t (s : stack_item) : View.Stack_entry_view
   ; is_commander
   ; card_name = s.card_name
   ; oracle_text = s.oracle_text
-  ; target = Option.map s.target ~f:(projected_target t ~viewer)
-  ; additional_targets =
-      List.map (additional_targets s.choice) ~f:(projected_target t ~viewer)
+  ; target = Option.map s.target ~f:project_stack_target
+  ; additional_targets = List.map (additional_targets s.choice) ~f:project_stack_target
   ; announcements = s.announcements
   }
 ;;
@@ -164,6 +180,19 @@ let invariant (t : t) : unit =
           assert (List.is_empty p.command_zone))
       done;
       let eval = evaluate_battlefield t in
+      (* Bidirectional invariant between [t.public_id_aliases] and [obj.public_id]. *)
+      Map.iteri t.public_id_aliases ~f:(fun ~key:pid ~data:(phys_id, ts) ->
+        let obj = obj_exn t phys_id in
+        assert (Option.equal Ids.Card_instance_id.equal obj.public_id (Some pid));
+        assert (Timestamp.equal obj.timestamp ts));
+      (* @deterministic-order-ok: pure invariant check over every object. *)
+      Hashtbl.iter t.objects ~f:(fun obj ->
+        Option.iter obj.public_id ~f:(fun pid ->
+          match Map.find t.public_id_aliases pid with
+          | Some (phys_id, ts) ->
+            assert (Ids.Card_instance_id.equal phys_id obj.id);
+            assert (Timestamp.equal ts obj.timestamp)
+          | None -> assert false));
       let controller_of = battlefield_controller t ~eval in
       List.iter t.play_permissions ~f:(fun permission ->
         assert (still_playing t permission.player);
@@ -961,14 +990,21 @@ let determinize_for_seat
         if record_exile then scrubbed_exile_ids := Set.add !scrubbed_exile_ids id;
         replace_with_oracle ~preserve_face_down:true id neutral_hidden_oracle))
   in
+  (* CR 708.5: A face-down permanent's current evaluated controller is also authorized to
+     view its face (e.g. after a control change) and turn it face up. *)
+  let can_view_face_down (o : Cr_object.t) =
+    Card.Visibility.is_visible_to o.visibility observer
+    ||
+    match Map.find eval o.id with
+    | Some ev -> Seat.equal ev.controller observer
+    | None -> Zone.equal o.zone Stack && Seat.equal o.controller observer
+  in
   (* Scrub unrevealed face-down permanents on the battlefield AND face-down spells on the
      stack so their real printed face and morph/disguise/manifest turn-up eligibility never
      leak before or after resolution. *)
   let scrub_face_down_obj id =
     let o = obj_exn det id in
-    if o.face_down
-       && (not o.is_commander)
-       && not (Card.Visibility.is_visible_to o.visibility observer)
+    if o.face_down && (not o.is_commander) && not (can_view_face_down o)
     then replace_with_oracle ~preserve_face_down:true id neutral_hidden_oracle
   in
   List.iter det.battlefield ~f:scrub_face_down_obj;
@@ -995,6 +1031,99 @@ let determinize_for_seat
          List.hd orders |> Option.value ~default:[]
        | _ -> [])
     | _ -> []
+  in
+  (* Helper to remap canonicalized unrevealed opponent face-down physical IDs across
+     all engine state structures so swapping opening deck slots (e.g. slot 4 vs slot 62)
+     produces bit-identical determinizations and snapshots (#09 / P2 #6). *)
+  let remap_det_ids (remap : Ids.Card_instance_id.t Ids.Card_instance_id.Map.t) =
+    if not (Map.is_empty remap)
+    then (
+      let f id = Map.find remap id |> Option.value ~default:id in
+      let f_target = function
+        | Action.Target.Permanent id -> Action.Target.Permanent (f id)
+        | (Player _ | Stack_item _) as other -> other
+      in
+      let rec f_filter (flt : Object_filter.t) : Object_filter.t =
+        match flt with
+        | Specific id -> Specific (f id)
+        | And xs -> And (List.map xs ~f:f_filter)
+        | Or xs -> Or (List.map xs ~f:f_filter)
+        | Not x -> Not (f_filter x)
+        | other -> other
+      in
+      det.battlefield <- List.map det.battlefield ~f;
+      det.public_id_aliases
+      <- Map.map det.public_id_aliases ~f:(fun (phys_id, ts) -> f phys_id, ts);
+      det.active_effects
+      <- List.map det.active_effects ~f:(fun eff ->
+           { eff with
+             source_id = Option.map eff.source_id ~f
+           ; filter = f_filter eff.filter
+           });
+      det.phased_static_grants
+      <- Map.fold
+           det.phased_static_grants
+           ~init:Ids.Card_instance_id.Map.empty
+           ~f:(fun ~key ~data acc -> Map.set acc ~key:(f key) ~data);
+      det.combat.attacks
+      <- List.map det.combat.attacks ~f:(fun a -> { a with attacker = f a.attacker });
+      det.combat.blocks
+      <- List.map det.combat.blocks ~f:(fun (b : Action.Block_assignment.t) ->
+           { Action.Block_assignment.blocker = f b.blocker; attacker = f b.attacker });
+      det.combat.blocked_attackers <- Ids.Card_instance_id.Set.map det.combat.blocked_attackers ~f;
+      det.combat.blocking_creatures <- Ids.Card_instance_id.Set.map det.combat.blocking_creatures ~f;
+      det.combat.first_strikers <- Ids.Card_instance_id.Set.map det.combat.first_strikers ~f;
+      det.combat.walker_targets
+      <- Map.fold
+           det.combat.walker_targets
+           ~init:Ids.Card_instance_id.Map.empty
+           ~f:(fun ~key ~data acc ->
+             let data =
+               match data with
+               | Attacked id -> Attacked (f id)
+               | Removed_from_combat -> Removed_from_combat
+             in
+             Map.set acc ~key:(f key) ~data);
+      det.stack
+      <- List.map det.stack ~f:(fun item ->
+           let choice =
+             match item.choice with
+             | No_choice | Promised_gift _ -> item.choice
+             | Additional_targets { rule; targets } ->
+               Additional_targets { rule; targets = List.map targets ~f:f_target }
+           in
+           let kind =
+             match item.kind with
+             | Spell ({ plan; _ } as sp) ->
+               Spell { sp with plan = Dsl.Cast_plan.remap_ids plan ~f }
+             | Activated ({ source; _ } as ac) ->
+               Activated { ac with source = { source with source_id = f source.source_id } }
+             | Triggered tr -> Triggered tr
+           in
+           { item with
+             source_card_id = f item.source_card_id
+           ; target = Option.map item.target ~f:f_target
+           ; choice
+           ; target_versions = List.map item.target_versions ~f:(fun (id, v) -> f id, v)
+           ; kind
+           });
+      det.pending_internal_choices
+      <- List.map det.pending_internal_choices ~f:(function
+           | Int_cast_spell plan -> Int_cast_spell (Dsl.Cast_plan.remap_ids plan ~f)
+           | Int_activate_ability plan ->
+             Int_activate_ability
+               { plan with
+                 obj_id = f plan.obj_id
+               ; targets = Dsl.Bound_targets.remap_ids plan.targets ~f
+               }
+           | Int_play_land p -> Int_play_land { p with obj_id = f p.obj_id }
+           | Int_exile_from_hand p -> Int_exile_from_hand { p with obj_id = f p.obj_id }
+           | Int_pass -> Int_pass);
+      (* @deterministic-order-ok: pure per-object reference update *)
+      Hashtbl.iter det.objects ~f:(fun o ->
+        o.attached_to <- Option.map o.attached_to ~f;
+        o.paired_with <- Option.map o.paired_with ~f;
+        o.exiled_by <- Option.map o.exiled_by ~f))
   in
   let sorted_seats = List.sort det.seats ~compare:Seat.compare in
   List.iter sorted_seats ~f:(fun s ->
@@ -1074,14 +1203,93 @@ let determinize_for_seat
         in
         let hidden_hand_count = List.length hidden_hand_ids in
         let hidden_lib_count = List.length hidden_lib_ids in
-        let all_hidden_ids =
-          List.sort (hidden_hand_ids @ hidden_lib_ids) ~compare:Ids.Card_instance_id.compare
+        (* Include unrevealed face-down objects owned by [s] (on battlefield or stack) in
+           the canonical ID pool so swapping opening deck slots yields identical IDs
+           across battlefield, hand, and library (#09 / P2 #6). *)
+        let unrevealed_fd_objs =
+          let on_bf =
+            List.filter_map det.battlefield ~f:(fun id ->
+              let o = obj_exn det id in
+              Option.some_if
+                (o.face_down
+                 && Seat.equal o.owner s
+                 && (not o.is_commander)
+                 && Option.is_some o.public_id
+                 && not (can_view_face_down o))
+                o)
+          in
+          let on_stack =
+            List.filter_map (visible_stack det) ~f:(fun item ->
+              match item.kind with
+              | Spell { plan = { obj_id; _ }; origin = Cast_card } ->
+                let o = obj_exn det obj_id in
+                Option.some_if
+                  (o.face_down
+                   && Seat.equal o.owner s
+                   && (not o.is_commander)
+                   && Option.is_some o.public_id
+                   && not (can_view_face_down o))
+                  o
+              | Spell { origin = Cast_copy _ | Spell_copy; _ }
+              | Triggered _
+              | Activated _ -> None)
+          in
+          (on_bf @ on_stack)
+          |> List.stable_dedup ~compare:(fun a b -> Ids.Card_instance_id.compare a.id b.id)
+          |> List.sort ~compare:(fun a b ->
+               Ids.Card_instance_id.compare
+                 (Option.value_exn a.public_id)
+                 (Option.value_exn b.public_id))
         in
-        let sorted_hidden_ts =
-          List.map all_hidden_ids ~f:(fun id -> (obj_exn det id).timestamp)
-          |> List.sort ~compare:Int.compare
+        let fd_old_ids = List.map unrevealed_fd_objs ~f:(fun o -> o.id) in
+        let combined_pool =
+          List.sort
+            (fd_old_ids @ hidden_hand_ids @ hidden_lib_ids)
+            ~compare:Ids.Card_instance_id.compare
         in
-        let hidden_with_ts = List.zip_exn all_hidden_ids sorted_hidden_ts in
+        let canon_fd_ids, all_hidden_ids =
+          split_list combined_pool (List.length unrevealed_fd_objs)
+        in
+        if not (List.is_empty unrevealed_fd_objs)
+        then (
+          let saved_fd =
+            List.map unrevealed_fd_objs ~f:(fun o -> o.id, { o with id = o.id })
+          in
+          let fd_template = snd (List.hd_exn saved_fd) in
+          let remap =
+            List.fold2_exn
+              saved_fd
+              canon_fd_ids
+              ~init:Ids.Card_instance_id.Map.empty
+              ~f:(fun acc (old_id, _) new_id ->
+                if Ids.Card_instance_id.equal old_id new_id
+                then acc
+                else Map.set acc ~key:old_id ~data:new_id)
+          in
+          (* Move each face-down object to its canonical ID, and reset every [all_hidden_ids]
+             slot to a fresh hidden-zone object before sample assignment so no battlefield
+             fields (e.g. summoning_sick, timestamps) leak from a swapped deck slot. *)
+          List.iter2_exn saved_fd canon_fd_ids ~f:(fun (_, saved_obj) new_id ->
+            Hashtbl.set det.objects ~key:new_id ~data:{ saved_obj with id = new_id });
+          List.iter all_hidden_ids ~f:(fun hid ->
+            let base =
+              { fd_template with
+                id = hid
+              ; owner = s
+              ; is_commander = false
+              ; is_token = false
+              ; cast_from_hand = false
+              }
+            in
+            Cr_object.reset_for_zone_change
+              base
+              ~new_zone:Library
+              ~new_timestamp:(Ids.Card_instance_id.to_int hid);
+            Hashtbl.set det.objects ~key:hid ~data:base);
+          remap_det_ids remap);
+        let hidden_with_ts =
+          List.map all_hidden_ids ~f:(fun id -> id, Ids.Card_instance_id.to_int id)
+        in
         let canon_hand_with_ts, canon_lib_with_ts =
           split_list hidden_with_ts hidden_hand_count
         in
@@ -1414,6 +1622,28 @@ let determinize_for_seat
              update_choose_options prompt_seat ~header ~min:min_s ~max:count opts)
          | _ -> ())
       | Some _ -> ())
+   | None, Some (prompt_seat, Priority choices) ->
+     (* Prune any retained Turn_face_up choice whose underlying object was scrubbed to a
+        non-disguisable face so every retained pending choice stays executable (#09 / P1 #1). *)
+     let is_executable_internal = function
+       | Int_activate_ability { obj_id; kind = Turn_face_up; _ } ->
+         (match find_obj det obj_id with
+          | Some o ->
+            (match turn_up_rules det o with
+             | Disguisable _ -> true
+             | Single | Split _ | Modal_spell _ | Adventure _ | Prepare _ | Modal_land _
+             | Transforming _ -> false)
+          | None -> false)
+       | _ -> true
+     in
+     if List.exists det.pending_internal_choices ~f:(fun x -> not (is_executable_internal x))
+     then (
+       let paired =
+         List.zip_with_remainder choices det.pending_internal_choices |> fst
+         |> List.filter ~f:(fun (_, internal) -> is_executable_internal internal)
+       in
+       det.pending_prompt <- Some (prompt_seat, Priority (List.map paired ~f:fst));
+       det.pending_internal_choices <- List.map paired ~f:snd)
    | _ -> ());
   det.eval_cache <- None;
   det
@@ -1734,6 +1964,7 @@ let create
           ; commanders_pending_cz_sba = []
           ; departed_tokens = []
           ; public_id_aliases = Ids.Card_instance_id.Map.empty
+          ; next_public_id = 1_000_000
           ; extra_turns = []
           ; combats_started = 0
           ; extra_combats = []
@@ -1918,7 +2149,9 @@ module Inspect = struct
 
   let stack_labels t = List.map (visible_stack t) ~f:(fun s -> s.card_name)
 
-  let stack_entries t = List.map (visible_stack t) ~f:(stack_entry_view t)
+  let stack_entries ?(viewer = None) t =
+    List.map (visible_stack t) ~f:(stack_entry_view ~viewer t)
+  ;;
 
   let stack_cast_plan t id =
     List.find_map (visible_stack t) ~f:(fun item ->
@@ -1927,7 +2160,7 @@ module Inspect = struct
       | Spell _ | Activated _ | Triggered _ -> None)
   ;;
 
-  let map_stack_entries t ~f =
+  let map_stack_entries ?(viewer = None) t ~f =
     List.map (visible_stack t) ~f:(fun item ->
       let kind, face =
         match item.kind with
@@ -1941,12 +2174,14 @@ module Inspect = struct
         | Activated { source; _ } | Triggered { source; _ } ->
           `Ability, Option.map source.public_face ~f:Printed_characteristics.For_layers_and_view.to_oracle
       in
-      f (stack_entry_view t item) ~kind ~face)
+      f (stack_entry_view ~viewer t item) ~kind ~face)
   ;;
 
   let stack_entries_with_faces t =
     map_stack_entries t ~f:(fun item ~kind:_ ~face -> item, face)
   ;;
+
+  let event_count t = Ids.Event_seq.to_int t.next_seq
 
   let combat_attackers t =
     if not (in_combat_phase t.phase)

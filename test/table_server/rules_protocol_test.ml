@@ -1731,3 +1731,251 @@ let%test_unit "Shared public_rules_snapshot matches independent projections acro
     Rules_session.close session;
     return ())
 ;;
+
+let%test_unit "VTT Disguise hides physical IDs in public logs (P1 #2), matches stack \
+               arrows per viewer (P2 #7), and flags Turn_face_up as special action (Nit \
+               #4)"
+  =
+  Async.Thread_safe.block_on_async_exn (fun () ->
+    let open Async in
+    let playgroup =
+      Quadrille_rules.Deck.load_pod_json "../../data/playgroup_pod.json"
+      |> Result.ok_or_failwith
+    in
+    let find_card name =
+      List.concat_map playgroup ~f:(fun (_, (d : Quadrille_rules.Deck.t)) ->
+        d.commander :: d.mainboard)
+      |> List.find_exn ~f:(fun c -> String.equal c.name name)
+    in
+    let commander0 = (List.nth_exn playgroup 0 |> snd).commander in
+    let falcon = find_card "Coveted Falcon" in
+    let island = find_card "Island" in
+    let sol_ring = find_card "Sol Ring" in
+    let plains = find_card "Plains" in
+    let swords = find_card "Swords to Plowshares" in
+    let mk_prepared ~name ~commander mainboard : Rules_deck.prepared_deck =
+      { deck =
+          { name
+          ; commander
+          ; partner = None
+          ; mainboard
+          ; attractions = []
+          ; wishboard = []
+          ; primer = ""
+          }
+      ; card_art = String.Map.empty
+      ; commander_name = commander.name
+      ; deck_name = name
+      }
+    in
+    let deck0 =
+      mk_prepared
+        ~name:"DisguiseSeat"
+        ~commander:commander0
+        (List.init 35 ~f:(fun _ -> island)
+         @ List.init 32 ~f:(fun _ -> sol_ring)
+         @ List.init 32 ~f:(fun _ -> falcon))
+    in
+    let deck1 =
+      mk_prepared
+        ~name:"RemovalSeat"
+        ~commander:commander0
+        (List.init 55 ~f:(fun _ -> plains) @ List.init 44 ~f:(fun _ -> swords))
+    in
+    let seats =
+      [ { Rules_session.Seat_setup.seat = 0; deck = deck0; name = "Seat_0"; bot = None }
+      ; { Rules_session.Seat_setup.seat = 1; deck = deck1; name = "Seat_1"; bot = None }
+      ]
+    in
+    let on_update ~new_logs:_ = ()
+    and on_bots_changed () = () in
+    let%bind session =
+      Rules_session.create
+        ~room_code:"vtt-disguise-review2"
+        ~seed:11
+        ~max_turns:6
+        ~seats
+        ~bot_think_delay:Time_ns.Span.zero
+        ~on_update
+        ~on_bots_changed
+        ()
+      >>| Result.ok_or_failwith
+    in
+    let%bind () = Rules_session.advance_until_human_or_done session in
+    let state_of seat =
+      Rules_session.project_rules_state ~viewer:(Viewer.Seat seat) ~seats_readiness:[] session
+    in
+    let submit seat action =
+      let st = state_of seat in
+      let decision_id = Option.value_exn st.decision_id in
+      Rules_session.apply_human_action session ~seat ~decision_id action
+      |> Result.ok_or_failwith;
+      Rules_session.advance_until_human_or_done session
+    in
+    (* Both humans keep opening hands. *)
+    let%bind () = submit 0 (Choose_option_indices { indices = [ 0 ] }) in
+    let%bind () = submit 1 (Choose_option_indices { indices = [ 0 ] }) in
+    let find_choice (choices : Protocol.Rules_legal_choice.t list) ~f =
+      List.find_map choices ~f:(fun c -> Option.some_if (f c.kind) c.index)
+    in
+    let find_cast_substr choices sub =
+      find_choice choices ~f:(function
+        | Protocol.Rules_legal_choice.Cast_spell { card_name; _ } ->
+          String.is_substring card_name ~substring:sub
+        | _ -> false)
+    in
+    let find_land choices name =
+      find_choice choices ~f:(function
+        | Protocol.Rules_legal_choice.Play_land { card_name; _ } ->
+          String.equal card_name name
+        | _ -> false)
+    in
+    let checked_turn_up_preview = ref false in
+    let checked_stack_arrows = ref false in
+    let checked_attack_log = ref false in
+    let rec loop steps =
+      if steps > 120 || (!checked_turn_up_preview && !checked_stack_arrows && !checked_attack_log)
+      then return ()
+      else (
+        let st0 = state_of 0 in
+        let st1 = state_of 1 in
+        let acting_seat, st =
+          if Option.is_some st0.pending_prompt then 0, st0 else 1, st1
+        in
+        match st.pending_prompt with
+        | None -> return ()
+        | Some (Priority { choices }) ->
+          if acting_seat = 0
+          then (
+            (* Check Nit #4: Payment_preview for Turn_face_up sets is_special_action=true *)
+            (match find_cast_substr choices "Turn face up" with
+             | Some idx when not !checked_turn_up_preview ->
+               let decision_id = Option.value_exn st.decision_id in
+               let preview =
+                 Rules_session.preview_payment
+                   session
+                   ~seat:0
+                   ~decision_id
+                   { index = idx; leave_open = [] }
+                 |> Result.ok_or_failwith
+               in
+               assert preview.is_special_action;
+               assert (not preview.is_activation);
+               checked_turn_up_preview := true
+             | _ -> ());
+            let action =
+              match find_land choices "Island" with
+              | Some idx -> Protocol.Rules_action.Choose_legal_index { index = idx }
+              | None ->
+                (match find_cast_substr choices "Sol Ring" with
+                 | Some idx -> Choose_legal_index { index = idx }
+                 | None ->
+                   (match find_cast_substr choices "Disguise" with
+                    | Some idx -> Choose_legal_index { index = idx }
+                    | None -> Pass { standing_yield = None }))
+            in
+            let%bind () = submit 0 action in
+            loop (steps + 1))
+          else (
+            Rules_session.set_hold_priority session ~seat:1 true |> Result.ok_or_failwith;
+            let action =
+              match find_land choices "Plains" with
+              | Some idx -> Protocol.Rules_action.Choose_legal_index { index = idx }
+              | None ->
+                (match
+                   find_choice choices ~f:(function
+                     | Cast_spell { card_name; target = Some (Permanent tid); _ } ->
+                       String.is_substring card_name ~substring:"Swords to Plowshares"
+                       && tid >= 1_000_000
+                     | _ -> false)
+                 with
+                 | Some idx when !checked_attack_log && not !checked_stack_arrows ->
+                   Choose_legal_index { index = idx }
+                 | _ -> Pass { standing_yield = None })
+            in
+            let%bind () = submit 1 action in
+            (* Right after Swords is put on the stack targeting face-down Falcon, verify
+               owner vs opponent/spectator stack arrow target IDs match battlefield IDs! *)
+            let cat0 = View.Card_catalog.create () in
+            let v0, _ =
+              Rules_session.project_view_interned ~catalog:cat0 ~viewer:(Viewer.Seat 0) session
+            in
+            if !checked_attack_log
+               && (not !checked_stack_arrows)
+               && List.exists v0.stack ~f:(fun s ->
+                 String.is_substring s.label ~substring:"Swords to Plowshares")
+            then (
+              let cat1 = View.Card_catalog.create () in
+              let v1, _ =
+                Rules_session.project_view_interned ~catalog:cat1 ~viewer:(Viewer.Seat 1) session
+              in
+              let cat_s = View.Card_catalog.create () in
+              let vs, _ =
+                Rules_session.project_view_interned ~catalog:cat_s ~viewer:Viewer.Spectator session
+              in
+              let bf_fd (v : View.t) =
+                List.find_exn
+                  (List.hd_exn v.players).battlefield
+                  ~f:(fun o -> o.face_down)
+              in
+              let f0 = bf_fd v0 in
+              let f1 = bf_fd v1 in
+              let fs = bf_fd vs in
+              assert (f0.id < 1_000_000);
+              assert (f1.id >= 1_000_000);
+              [%test_eq: int] f1.id fs.id;
+              let swords_target (v : View.t) =
+                let item =
+                  List.find_exn v.stack ~f:(fun s ->
+                    String.is_substring s.label ~substring:"Swords to Plowshares")
+                in
+                match item.targets with
+                | [ Types.Target.Object id ] -> id
+                | other ->
+                  raise_s
+                    [%message "Expected single Object target" (other : Types.Target.t list)]
+              in
+              [%test_eq: int] f0.id (swords_target v0);
+              [%test_eq: int] f1.id (swords_target v1);
+              [%test_eq: int] fs.id (swords_target vs);
+              checked_stack_arrows := true);
+            loop (steps + 1))
+        | Some (Declare_attackers { eligible_attackers; _ }) ->
+          let%bind () =
+            submit
+              acting_seat
+              (Declare_attackers
+                 { assignments =
+                     List.map eligible_attackers ~f:(fun attacker ->
+                       { Protocol.Rules_attack_assignment.attacker; defender = 1 })
+                 })
+          in
+          if not (List.is_empty eligible_attackers)
+          then (
+            let logs = Rules_session.full_log_for_viewer session Viewer.Spectator in
+            let log_texts = List.map logs ~f:(fun l -> l.text) in
+            assert (
+              List.exists log_texts ~f:(fun txt ->
+                String.is_substring txt ~substring:"Face-down creature (#100000"));
+            assert (
+              not
+                (List.exists log_texts ~f:(fun txt ->
+                   String.is_substring txt ~substring:"permanent #")));
+            checked_attack_log := true);
+          loop (steps + 1)
+        | Some (Declare_blockers _) ->
+          let%bind () = submit acting_seat (Declare_blockers { assignments = [] }) in
+          loop (steps + 1)
+        | Some (Choose_options _) ->
+          let%bind () = submit acting_seat (Choose_option_indices { indices = [ 0 ] }) in
+          loop (steps + 1)
+        | Some (Opening_hand _) ->
+          let%bind () = submit acting_seat (Choose_option_indices { indices = [ 0 ] }) in
+          loop (steps + 1))
+    in
+    let%map () = loop 0 in
+    assert !checked_turn_up_preview;
+    assert !checked_attack_log;
+    assert !checked_stack_arrows;
+    Rules_session.close session)
+;;

@@ -214,6 +214,7 @@ module Payment_preview : sig
     ; open_sources : int
     ; needs_choice : bool
     ; is_activation : bool
+    ; is_special_action : bool
     }
   [@@deriving sexp_of, compare, equal, yojson]
 end

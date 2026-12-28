@@ -109,7 +109,7 @@ let select game bottomed ledger counts seat (tier : Rpc_protocol.Decision_tier.t
   | Some info ->
     counts.opening <- counts.opening + 1;
     let view = E.project_for_seat game seat in
-    opening_action bottomed seat view info
+    opening_action bottomed seat view info, false
   | None ->
     (match tier with
      | Tier_2_strategic ->
@@ -129,16 +129,17 @@ let select game bottomed ledger counts seat (tier : Rpc_protocol.Decision_tier.t
        let result = Search.finish session in
        if result.used_search then counts.searches <- counts.searches + 1;
        counts.iterations <- counts.iterations + result.iterations_run;
-       result.action
+       result.action, result.used_search
      | Tier_1_routine ->
        let view = E.project_for_seat game seat in
-       Heuristic_agent.decide_sync
-         ~persona
-         ~ledger:social
-         ~view
-         ~prompt
-         ~retry_error:None
-         ())
+       ( Heuristic_agent.decide_sync
+           ~persona
+           ~ledger:social
+           ~view
+           ~prompt
+           ~retry_error:None
+           ()
+       , false ))
 ;;
 
 let outcome = function
@@ -246,7 +247,12 @@ let run seed trace mode =
       if counts.decisions >= 30000 then failwith "decision watchdog";
       let action, search_actions =
         if not fixed
-        then select game bottomed ledger counts seat tier prompt, search_actions
+        then (
+          let chosen, used_search = select game bottomed ledger counts seat tier prompt in
+          let search_actions =
+            if used_search then (seat, chosen) :: search_actions else search_actions
+          in
+          chosen, search_actions)
         else (
           let a = scripted counts.decisions prompt in
           let search_actions =
@@ -257,7 +263,9 @@ let run seed trace mode =
                 | Priority _ -> Rpc_protocol.Decision_tier.Tier_2_strategic
                 | Declare_attackers _ | Declare_blockers _ | Choose_options _ -> tier
               in
-              let chosen = select game bottomed ledger counts seat tier prompt in
+              let chosen, _used_search =
+                select game bottomed ledger counts seat tier prompt
+              in
               if Option.is_some (I.opening_prompt game seat)
                  && not (Action.equal chosen a)
               then failwith "fixed opening changed";

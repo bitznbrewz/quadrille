@@ -91,6 +91,7 @@ type stack_choice =
 type target_version =
   { stamp : Timestamp.t
   ; controller_at_choice : Seat.t
+  ; public_id_at_choice : Ids.Card_instance_id.t option
   }
 [@@deriving sexp]
 
@@ -1030,6 +1031,7 @@ type t =
   ; mutable commanders_pending_cz_sba : Ids.Card_instance_id.t list
   ; mutable departed_tokens : Ids.Card_instance_id.t list
   ; mutable public_id_aliases : (Ids.Card_instance_id.t * Timestamp.t) Ids.Card_instance_id.Map.t
+  ; mutable next_public_id : int
   ; mutable extra_turns : Seat.t list
   ; mutable combats_started : int
   ; mutable extra_combats : pending_trigger option list
@@ -1134,6 +1136,12 @@ val resolve_viewer_card_id
   -> Ids.Card_instance_id.t
   -> (Ids.Card_instance_id.t, string) Result.t
 val resolve_any_public_id : t -> Ids.Card_instance_id.t -> Ids.Card_instance_id.t
+val format_object_for_viewer
+  :  t
+  -> viewer:Seat.t option
+  -> ?name:string
+  -> Ids.Card_instance_id.t
+  -> string
 val lookup_def : t -> Card.Oracle_card.t -> Dsl.Card_def.t
 val prune_effect_provenance : t -> unit
 val emit : t -> Event.Payload.t -> Ids.Event_seq.t

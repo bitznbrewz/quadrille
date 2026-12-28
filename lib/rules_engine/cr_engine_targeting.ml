@@ -1253,10 +1253,10 @@ let legal_priority_choices_with_internal t seat
       (ab : Dsl.Activated_ability_def.t) =
     let id = obj.id in
     let ab =
-      match ev with
-      | None -> ab
-      | Some _ when ab.cost.mana.generic = 0 || List.is_empty (force discounts) -> ab
-      | Some source ->
+      match ev, kind with
+      | None, _ | _, Turn_face_up -> ab
+      | Some _, _ when ab.cost.mana.generic = 0 || List.is_empty (force discounts) -> ab
+      | Some source, _ ->
         let mana =
           List.fold (force discounts) ~init:ab.cost.mana ~f:(fun mana (ctx, filter, reduction, minimum) ->
             if Eval_filter.matches ctx filter obj source then
@@ -1328,7 +1328,7 @@ let legal_priority_choices_with_internal t seat
           in
           push
             (Cast_spell
-               { card_id = id
+               { card_id = projected_id t ~viewer:(Some seat) id
                ; card_name = sprintf "Activate: %s — %s" (Cr_object.name obj) display_label
                ; from_command_zone = false
                ; effective_mana_value =
@@ -1344,21 +1344,28 @@ let legal_priority_choices_with_internal t seat
     List.iteri (lookup_def t (off_battlefield_face obj)).activated ~f:(fun i -> offer obj None (Printed i)));
   List.iter t.battlefield ~f:(fun id ->
     match find_obj t id, Map.find eval id with
-    | Some obj, Some ev when not obj.phased_out && Seat.equal ev.controller seat
-                            && not (Evaluated_characteristics.restricted ev Activate) ->
-      let abilities =
-        if obj.face_down then (
-          match turn_up_rules t obj with
-          | Disguisable { turn_up_cost; _ } -> [ Dsl.turn_face_up turn_up_cost ]
-          | Single | Split _ | Modal_spell _ | Adventure _ | Prepare _ | Modal_land _ | Transforming _ -> [])
-        else (active_rules t ev).activated
-      in
-      if not ev.abilities_removed then List.iteri abilities ~f:(fun i -> offer obj (Some ev) (if obj.face_down then Turn_face_up else Printed i));
-      List.filter_map ev.granted_abilities ~f:Dsl.granted_activation
-      |> List.stable_dedup ~compare:Dsl.Activated_ability_def.compare
-      |> List.iter ~f:(fun ab ->
-        if not (List.mem abilities ab ~equal:Dsl.Activated_ability_def.equal)
-        then offer obj (Some ev) Granted ab)
+    | Some obj, Some ev when not obj.phased_out && Seat.equal ev.controller seat ->
+      (* CR 708.2 / 116.2b: Turning a disguised permanent face up is a special action,
+         not an activated ability — activation-only restrictions (e.g. Hold for
+         Questioning) do not suppress it, while genuine ability loss (Darksteel
+         Mutation / Imprisoned in the Moon) still does. *)
+      if obj.face_down && not ev.abilities_removed
+      then (
+        match turn_up_rules t obj with
+        | Disguisable { turn_up_cost; _ } ->
+          offer obj (Some ev) Turn_face_up (Dsl.turn_face_up turn_up_cost)
+        | Single | Split _ | Modal_spell _ | Adventure _ | Prepare _ | Modal_land _
+        | Transforming _ -> ());
+      if not (Evaluated_characteristics.restricted ev Activate)
+      then (
+        let abilities = if obj.face_down then [] else (active_rules t ev).activated in
+        if not ev.abilities_removed
+        then List.iteri abilities ~f:(fun i -> offer obj (Some ev) (Printed i));
+        List.filter_map ev.granted_abilities ~f:Dsl.granted_activation
+        |> List.stable_dedup ~compare:Dsl.Activated_ability_def.compare
+        |> List.iter ~f:(fun ab ->
+          if not (List.mem abilities ab ~equal:Dsl.Activated_ability_def.equal)
+          then offer obj (Some ev) Granted ab))
     | _ -> ());
   List.iter p.hand ~f:(fun id ->
     let obj = obj_exn t id in
