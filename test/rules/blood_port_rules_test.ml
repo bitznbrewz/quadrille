@@ -1285,5 +1285,241 @@ let%test_unit "Astra Review #3 regressions: P1 #1 (Abrade/Gearhulk/Nelly disclos
       match ev.payload with
       | Stack_resolved { effect_summary; _ } ->
         String.equal effect_summary "Suspected and goaded Bazaar Trader"
-      | _ -> false))
+      | _ -> false));
+  (* Review #5 P1 #1: Viscera Seer activation sacrifice prompt for Seat_1 controlling
+     Seat_0's disguised Coveted Falcon MUST display public alias (#1000000), NOT physical
+     ID! *)
+  let t_vs = engine () in
+  Cr_engine.set_check_invariants t_vs true;
+  let f_vs = I.put_in_hand t_vs ~owner:Seat_0 (find_playgroup "Coveted Falcon") in
+  I.add_mana t_vs Seat_0 Colorless 3;
+  A.activate t_vs f_vs "Disguise";
+  settle t_vs;
+  let seer = I.put_on_battlefield t_vs ~owner:Seat_1 (from_catalog "Viscera Seer") in
+  I.add_continuous_effect
+    t_vs
+    { id = 99920
+    ; source_id = None
+    ; source_controller = Seat_1
+    ; timestamp = 99920
+    ; duration = Permanent_indefinite
+    ; filter = Specific f_vs.id
+    ; modification = Set_controller Seat_1
+    ; from_static_ability = false
+    };
+  let pub_vs = I.public_id_for_viewer t_vs ~viewer:(Some Seat_1) f_vs.id in
+  let phys_vs = Ids.Card_instance_id.to_int f_vs.id in
+  let pub_vs_n = Ids.Card_instance_id.to_int pub_vs in
+  assert (pub_vs_n >= 1_000_000);
+  I.set_phase t_vs ~active:Seat_1 Precombat_main;
+  let c_vs = priority t_vs Seat_1 in
+  let seer_idx =
+    Cr_rules_test.find_choice_idx c_vs ~f:(function
+      | Cast_spell { card_id; card_name; _ } ->
+        Ids.Card_instance_id.equal card_id seer.id
+        && String.is_substring card_name ~substring:"Viscera Seer"
+      | _ -> false)
+    |> Option.value_exn
+  in
+  act t_vs Seat_1 (Choose_legal_index { index = seer_idx; mana_constraint = None });
+  (match decision t_vs with
+   | Seat_1, Choose_options { options; _ } ->
+     assert (
+       List.exists options ~f:(fun o ->
+         String.is_substring o ~substring:(sprintf "Face-down creature (#%d)" pub_vs_n)));
+     assert (
+       not
+         (List.exists options ~f:(fun o ->
+            String.is_substring o ~substring:(sprintf "#%d" phys_vs))))
+   | _, p ->
+     raise_s
+       [%message "Expected Viscera Seer sacrifice prompt" (p : Action.Prompt_kind.t)]);
+  (* Review #5 P1 #2: Suspended Psychic Frog discard activation determinized for Seat_1
+     with sampled Plains MUST rebuild both candidates and labels from sampled hand! *)
+  let t_frog = engine () in
+  Cr_engine.set_check_invariants t_frog true;
+  let frog = I.put_on_battlefield t_frog ~owner:Seat_0 (find_playgroup "Psychic Frog") in
+  ignore
+    (I.put_in_hand t_frog ~owner:Seat_0 (find_playgroup "Coveted Falcon") : Cr_object.t);
+  I.set_phase t_frog ~active:Seat_0 Precombat_main;
+  let c_frog = priority t_frog Seat_0 in
+  let frog_idx =
+    Cr_rules_test.find_choice_idx c_frog ~f:(function
+      | Cast_spell { card_id; card_name; _ } ->
+        Ids.Card_instance_id.equal card_id frog.id
+        && String.is_substring (String.lowercase card_name) ~substring:"discard"
+      | _ -> false)
+    |> Option.value_exn
+  in
+  act t_frog Seat_0 (Choose_legal_index { index = frog_idx; mana_constraint = None });
+  ignore (decision t_frog : Seat.t * Action.Prompt_kind.t);
+  let det_frog =
+    Cr_engine.determinize_for_seat
+      t_frog
+      ~observer:Seat_1
+      ~seed:23
+      ~sample_opponent_cards:
+        (fun
+          ~seat:_ ~unknown_hand_count ~unknown_library_count ~rng:_ ->
+        ( List.init unknown_hand_count ~f:(fun _ -> card "Plains")
+        , List.init unknown_library_count ~f:(fun _ -> card "Plains") ))
+  in
+  Cr_engine.invariant det_frog;
+  (match I.pending_prompt det_frog with
+   | Some (Seat_0, Choose_options { options; _ }) ->
+     assert (not (List.is_empty options));
+     assert (
+       not
+         (List.exists options ~f:(fun o ->
+            String.is_substring o ~substring:"Coveted Falcon")));
+     assert (List.for_all options ~f:(fun o -> String.is_substring o ~substring:"Plains"))
+   | other ->
+     raise_s
+       [%message
+         "Expected rebuilt Psychic Frog prompt"
+           (other : (Seat.t * Action.Prompt_kind.t) option)]);
+  assert (
+    Result.is_ok (Cr_engine.apply_action det_frog Seat_0 (Choose_option_indices [ 0 ])));
+  (* Review #5 P1 #3: Loop history canonicalization (Falcon slot 4 vs slot 62 with Island
+     + Phyrexian Arena upkeep trigger) produces bit-identical determinized snapshots! *)
+  let arena = from_catalog "Phyrexian Arena" in
+  let decks_loop ~slot =
+    let base_main = List.init 99 ~f:(fun _ -> card "Plains") in
+    let with_falcon =
+      List.mapi base_main ~f:(fun i c ->
+        if i = slot then find_playgroup "Coveted Falcon" else c)
+    in
+    let d0 =
+      { (snd (List.hd_exn Sample_decks.default_pod)) with mainboard = with_falcon }
+    in
+    List.map Sample_decks.default_pod ~f:(fun (s, d) ->
+      if Seat.equal s Seat_0 then s, d0 else s, d)
+  in
+  let has_falcon eng =
+    List.exists (I.hand eng Seat_0) ~f:(fun o ->
+      String.equal (Cr_object.physical_name o) "Coveted Falcon")
+  in
+  let dl4 = decks_loop ~slot:3 in
+  let dl62 = decks_loop ~slot:61 in
+  let rec find_loop_seed seed =
+    let e4 =
+      Cr_engine.create
+        ~game_id:(Ids.Game_id.of_int 708)
+        ~seed
+        ~opening_mulligans:false
+        ~decks:dl4
+        ()
+      |> Result.ok_or_failwith
+    in
+    if has_falcon e4
+    then (
+      let e62 =
+        Cr_engine.create
+          ~game_id:(Ids.Game_id.of_int 708)
+          ~seed
+          ~opening_mulligans:false
+          ~decks:dl62
+          ()
+        |> Result.ok_or_failwith
+      in
+      if has_falcon e62 then e4, e62 else find_loop_seed (seed + 1))
+    else find_loop_seed (seed + 1)
+  in
+  let run_loop_eng eng =
+    Cr_engine.set_check_invariants eng true;
+    let f_obj =
+      List.find_exn (I.hand eng Seat_0) ~f:(fun o ->
+        String.equal (Cr_object.physical_name o) "Coveted Falcon")
+    in
+    ignore (I.put_on_battlefield eng ~owner:Seat_0 (card "Island") : Cr_object.t);
+    ignore (I.put_on_battlefield eng ~owner:Seat_0 arena : Cr_object.t);
+    I.set_phase eng ~active:Seat_0 Precombat_main;
+    I.add_mana eng Seat_0 Colorless 3;
+    A.activate eng f_obj "Disguise";
+    settle eng;
+    I.set_phase eng ~active:Seat_0 Upkeep;
+    ignore (decision eng : Seat.t * Action.Prompt_kind.t);
+    let det =
+      Cr_engine.determinize_for_seat
+        eng
+        ~observer:Seat_1
+        ~seed:41
+        ~sample_opponent_cards:
+          (fun
+            ~seat:_ ~unknown_hand_count ~unknown_library_count ~rng:_ ->
+          ( List.init unknown_hand_count ~f:(fun _ -> card "Plains")
+          , List.init unknown_library_count ~f:(fun _ -> card "Plains") ))
+    in
+    Cr_engine.invariant det;
+    I.gameplay_snapshot det
+  in
+  let e_l4, e_l62 = find_loop_seed 1 in
+  let snap_loop_4 = run_loop_eng e_l4 in
+  let snap_loop_62 = run_loop_eng e_l62 in
+  [%test_eq: Sexp.t] snap_loop_4 snap_loop_62;
+  (* Review #5 P1 #4: Restored legacy session ([`Disjoint_no_foretell]) foretelling live
+     assigns an opaque alias (>= 2_000_000) without shifting Disguise's 1_000_000! *)
+  let t_leg_ft = engine () in
+  Cr_engine.set_check_invariants t_leg_ft true;
+  I.set_public_id_allocator t_leg_ft `Disjoint_no_foretell;
+  let dbf_leg =
+    I.put_in_hand t_leg_ft ~owner:Seat_0 (from_catalog "Delayed Blast Fireball")
+  in
+  let fal_leg = I.put_in_hand t_leg_ft ~owner:Seat_0 (find_playgroup "Coveted Falcon") in
+  I.set_phase t_leg_ft ~active:Seat_0 Precombat_main;
+  I.add_mana t_leg_ft Seat_0 Colorless 5;
+  let c_lft = priority t_leg_ft Seat_0 in
+  let lft_idx =
+    Cr_rules_test.find_choice_idx c_lft ~f:(function
+      | Special_action { card_id; action = `Foretell; _ } ->
+        Ids.Card_instance_id.equal card_id dbf_leg.id
+      | _ -> false)
+    |> Option.value_exn
+  in
+  act t_leg_ft Seat_0 (Choose_legal_index { index = lft_idx; mana_constraint = None });
+  let ft_pub = I.public_id_for_viewer t_leg_ft ~viewer:(Some Seat_1) dbf_leg.id in
+  assert (Ids.Card_instance_id.to_int ft_pub >= 2_000_000);
+  A.activate t_leg_ft fal_leg "Disguise";
+  settle t_leg_ft;
+  let dis_pub = I.public_id_for_viewer t_leg_ft ~viewer:(Some Seat_1) fal_leg.id in
+  [%test_eq: int] 1_000_000 (Ids.Card_instance_id.to_int dis_pub);
+  (* Review #5 P2 #3 & #4: Acyclic graveyard CDA (Psychosis Crawler with 7 cards in hand
+     + graveyard fixture counting Power >= 1) evaluates to 1 both directly AND via
+       battlefield reader, and 128 copies evaluate in O(N)! *)
+  let t_acyc =
+    Cr_engine.create
+      ~game_id:(Ids.Game_id.of_int 709)
+      ~seed:1
+      ~opening_mulligans:false
+      ~extra_defs:
+        (String.Map.of_alist_exn
+           [ "GY Self Power", self_pow_def
+           ; "GY Nested Reader", reader_def
+           ; "GY Self-Counter", gy_cda_def
+           ])
+      ~decks:Sample_decks.default_pod
+      ()
+    |> Result.ok_or_failwith
+  in
+  ignore
+    (I.put_in_graveyard t_acyc ~owner:Seat_0 (find_playgroup "Psychosis Crawler")
+     : Cr_object.t);
+  let acyc_gy = I.put_in_graveyard t_acyc ~owner:Seat_0 self_pow_oracle in
+  let acyc_reader = I.put_on_battlefield t_acyc ~owner:Seat_0 reader_oracle in
+  assert (
+    I.matches_filter
+      t_acyc
+      ~controller:Seat_0
+      (And [ Has_type Creature; Power (Ge, Const 1) ])
+      acyc_gy.id);
+  (* Reader sees BOTH Psychosis Crawler (power=7) AND acyc_gy (power=1) => base 1 + 2 = 3! *)
+  [%test_eq: int]
+    3
+    (I.evaluated_object t_acyc acyc_reader.id |> Option.value_exn |> E.effective_power);
+  for _ = 1 to 128 do
+    ignore (I.put_in_graveyard t_acyc ~owner:Seat_0 gy_cda_oracle : Cr_object.t)
+  done;
+  [%test_eq: int]
+    131
+    (I.evaluated_object t_acyc acyc_reader.id |> Option.value_exn |> E.effective_power)
 ;;

@@ -2840,12 +2840,22 @@ let restore
         session.engine
         (match encoding with
          | Shared_card_allocator -> `Shared_card_no_foretell
-         | Physical_legacy | Disjoint_public_ids -> `Disjoint_no_foretell
-         | Disjoint_public_ids_v2 -> `Disjoint_all);
+         | Physical_legacy | Disjoint_public_ids_v1 -> `Disjoint_no_foretell
+         | Disjoint_public_ids | Disjoint_public_ids_v2 -> `Disjoint_all);
+      Cr_engine.Inspect.set_legacy_nelly_mode
+        session.engine
+        (match encoding with
+         | Physical_legacy | Shared_card_allocator | Disjoint_public_ids_v1 ->
+           `Pre_redacted
+         | Disjoint_public_ids -> `Ba0d59a_suffixed
+         | Disjoint_public_ids_v2 -> `Current);
       let public_face_down_ids =
         match encoding with
         | Physical_legacy -> false
-        | Shared_card_allocator | Disjoint_public_ids | Disjoint_public_ids_v2 -> true
+        | Shared_card_allocator
+        | Disjoint_public_ids_v1
+        | Disjoint_public_ids
+        | Disjoint_public_ids_v2 -> true
       in
       (match%map
          replay_recorded_steps_into_session
@@ -2864,6 +2874,9 @@ let restore
          session.closed <- true;
          err
        | Ok () ->
+         (* Replay of historical steps is complete: always restore live redaction so new
+            turns played after restore never emit unredacted face-down names. *)
+         Cr_engine.Inspect.set_legacy_nelly_mode session.engine `Current;
          let floor_version =
            persisted.initial_version
            + List.length persisted.steps
@@ -2897,17 +2910,27 @@ let restore
          Ok session)
   in
   match persisted.face_down_id_encoding with
-  | Some encoding -> restore_with_encoding encoding
-  | None ->
+  | Some Disjoint_public_ids ->
     (match%bind restore_with_encoding Disjoint_public_ids with
      | Ok _ as ok -> return ok
      | Error first_err ->
-       (match%bind restore_with_encoding Physical_legacy with
+       (match%map restore_with_encoding Disjoint_public_ids_v1 with
+        | Ok _ as ok -> ok
+        | Error _ -> Error first_err))
+  | Some encoding -> restore_with_encoding encoding
+  | None ->
+    (match%bind restore_with_encoding Disjoint_public_ids_v2 with
+     | Ok _ as ok -> return ok
+     | Error first_err ->
+       (match%bind restore_with_encoding Disjoint_public_ids_v1 with
         | Ok _ as ok -> return ok
         | Error _ ->
-          (match%map restore_with_encoding Shared_card_allocator with
-           | Ok _ as ok -> ok
-           | Error _ -> Error first_err)))
+          (match%bind restore_with_encoding Physical_legacy with
+           | Ok _ as ok -> return ok
+           | Error _ ->
+             (match%map restore_with_encoding Shared_card_allocator with
+              | Ok _ as ok -> ok
+              | Error _ -> Error first_err))))
 ;;
 
 let verify_replay_journal ?check_invariants journal =

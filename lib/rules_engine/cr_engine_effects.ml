@@ -2132,10 +2132,16 @@ let rec resolve t (ctx : F.context) (eff : Dsl.Effect.t) : string =
       let options =
         List.map ids ~f:(fun id ->
           let obj = obj_exn t id in
+          let shown_id = projected_id t ~viewer:(Some controller) id in
+          let name =
+            if obj.face_down && not (Card.Visibility.is_visible_to obj.visibility controller)
+            then Cr_object.name obj
+            else Cr_object.physical_name obj
+          in
           sprintf
             "%s (#%d, %s)"
-            (Cr_object.physical_name obj)
-            (Ids.Card_instance_id.to_int id)
+            name
+            (Ids.Card_instance_id.to_int shown_id)
             (Sexp.to_string (Zone.sexp_of_t obj.zone)))
       in
       if not (List.is_empty ids)
@@ -2318,7 +2324,13 @@ let rec resolve t (ctx : F.context) (eff : Dsl.Effect.t) : string =
                  && (not suspected.phased_out)
                  && Option.exists (Map.find eval id) ~f:Evaluated_characteristics.is_creature
               then suspected.goaded_by <- Set.add suspected.goaded_by controller);
-            sprintf "Suspected and goaded %s" (public_object_label t o)
+            let summary_target =
+              match t.legacy_nelly_mode with
+              | `Current -> public_object_label t o
+              | `Pre_redacted -> Cr_object.physical_name o
+              | `Ba0d59a_suffixed -> public_permanent t o.id
+            in
+            sprintf "Suspected and goaded %s" summary_target
           | None -> "Target gone")
        | _ -> "No target")
     | Torrential_gearhulk_etb -> failwith "Gearhulk casts through the stack"
@@ -2493,10 +2505,16 @@ and effect_step t (ctx : F.context) (step : F.step) =
                  match task.from_zone with
                  | `Hand | `Wishboard -> Cr_object.physical_name obj
                  | `Battlefield | `Hand_or_graveyard ->
+                   let shown_id = projected_id t ~viewer:(Some seat) id in
+                   let name =
+                     if obj.face_down && not (Card.Visibility.is_visible_to obj.visibility seat)
+                     then Cr_object.name obj
+                     else Cr_object.physical_name obj
+                   in
                    sprintf
                      "%s (#%d, %s)"
-                     (Cr_object.physical_name obj)
-                     (Ids.Card_instance_id.to_int id)
+                     name
+                     (Ids.Card_instance_id.to_int shown_id)
                      (Sexp.to_string (Zone.sexp_of_t obj.zone)))
              in
              choose_one t seat task.prompt (options @ [ label ]) decision

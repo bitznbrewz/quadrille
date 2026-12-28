@@ -827,9 +827,7 @@ let apply_action_inner t seat (action : Action.t) =
              | `Foretell cost ->
                obj.face_down <- true;
                obj.visibility <- Only [ seat ];
-               (match t.public_id_allocator with
-                | `Disjoint_all -> assign_public_id t obj
-                | `Disjoint_no_foretell | `Shared_card_no_foretell -> ());
+               assign_foretell_public_id t obj;
                ignore (emit t (Card_foretold { seat }) : Ids.Event_seq.t);
                grant_card
                  ~mode:(Foretold cost)

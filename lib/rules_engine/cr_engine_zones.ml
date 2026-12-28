@@ -1118,9 +1118,12 @@ let place_entries t entries =
   entered_together t (List.map entries ~f:(fun entry -> object_of entry, entry.request.was_cast))
 ;;
 
-let describe_entry t (entry : Z.entry) =
+let describe_entry t ~viewer (entry : Z.entry) =
   let id = entry.request.card in
-  sprintf "%s (#%d)" (Cr_object.name (obj_exn t id)) (Ids.Card_instance_id.to_int id)
+  sprintf
+    "%s (#%d)"
+    (Cr_object.name (obj_exn t id))
+    (Ids.Card_instance_id.to_int (projected_id t ~viewer id))
 ;;
 
 let rec order_entries t (order : Z.entry_order) =
@@ -1140,7 +1143,7 @@ let rec order_entries t (order : Z.entry_order) =
          seat
          (question_with_prior order.announced question)
          group
-         ~describe:(describe_entry t)
+         ~describe:(describe_entry t ~viewer:(Some seat))
          (Zone_choice (Order_entries (order, seat, group))))
 ;;
 
@@ -3244,13 +3247,13 @@ let add_graveyard_tasks t (round : Z.sba_round) =
   { round with pending }
 ;;
 
-let legend_labels t name options =
+let legend_labels t ~viewer name options =
   List.map options ~f:(fun id ->
     let obj = obj_exn t id in
     sprintf
       "%s (#%d) — %s, owned by %s"
       name
-      (Ids.Card_instance_id.to_int id)
+      (Ids.Card_instance_id.to_int (projected_id t ~viewer id))
       (if obj.tapped then "tapped" else "untapped")
       (Seat.to_string obj.owner))
 ;;
@@ -3279,7 +3282,7 @@ let ask_state_task t (round : Z.sba_round) seat = function
          t
          seat
          (question_with_prior round.announced question)
-         (legend_labels t name options)
+         (legend_labels t ~viewer:(Some seat) name options)
          (Zone_choice decision))
 ;;
 
@@ -3334,7 +3337,7 @@ let answer_state_task t seat (round : Z.sba_round) task indices =
       let i = List.hd_exn indices in
       let losing = List.filteri options ~f:(fun j _ -> i <> j) in
       let losers = List.rev_append losing round.losers in
-      let label = List.nth_exn (legend_labels t name options) i in
+      let label = List.nth_exn (legend_labels t ~viewer:None name options) i in
       let notice = sprintf "%s chose to keep %s." (Seat.to_string seat) label in
       add_graveyard_tasks t { round with announced = notice :: round.announced; losers }
   in
@@ -3913,7 +3916,7 @@ let resume_zone_choice t seat (choice : Z.choice) indices =
       sprintf
         "%s ordered %s."
         (Seat.to_string seat)
-        (String.concat ~sep:", " (List.map chosen ~f:(describe_entry t)))
+        (String.concat ~sep:", " (List.map chosen ~f:(describe_entry t ~viewer:None)))
     in
     order_entries
       t

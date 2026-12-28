@@ -922,7 +922,11 @@ let create
   let ledger_ref = ref None in
   let priority_history_ref = ref (View.Seat_view.Prompt_history.create ()) in
   let priority_thread : (string * string) Queue.t = Queue.create () in
+  let latest_decision_seq = ref 0 in
+  let game_ended = ref false in
   let on_seat_assigned ~game_id ~seat ~deck_name ~deck_primer =
+    incr latest_decision_seq;
+    game_ended := false;
     my_seat_ref := seat;
     ledger_ref := Some (Table_talk.Social_ledger.empty ~self:seat);
     priority_history_ref := View.Seat_view.Prompt_history.create ();
@@ -1023,8 +1027,6 @@ let create
         ~prompt
         ~retry_error
   in
-  let latest_decision_seq = ref 0 in
-  let game_ended = ref false in
   let decide ~decision_id ~tier ~view ~prompt ~retry_error =
     incr latest_decision_seq;
     let my_decision_seq = !latest_decision_seq in
@@ -1357,6 +1359,7 @@ let create
               ~retry_error))
   in
   let speak ~window_id ~trigger ~view ~max_chars =
+    incr latest_decision_seq;
     let base_cfg = endpoint_for_tier Tier_2_strategic in
     (* Keep table-talk snappy: cap thinking budget at 48 tokens and use compact stateless board *)
     let cfg =
@@ -1508,6 +1511,7 @@ let create
          fallback.speak ~window_id ~trigger ~view ~max_chars)
   in
   let on_game_over ~game_id ~outcome =
+    incr latest_decision_seq;
     game_ended := true;
     fallback.on_game_over ~game_id ~outcome
   in

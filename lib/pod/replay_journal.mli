@@ -66,6 +66,7 @@ module Face_down_id_encoding : sig
   type t =
     | Physical_legacy
     | Shared_card_allocator
+    | Disjoint_public_ids_v1
     | Disjoint_public_ids
     | Disjoint_public_ids_v2
   [@@deriving sexp, compare, equal, yojson]

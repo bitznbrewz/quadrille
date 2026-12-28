@@ -635,7 +635,11 @@ let activation_options t seat (obj : Cr_object.t) (ab : Dsl.Activated_ability_de
   in
   let other id = not (Ids.Card_instance_id.equal id obj.id) in
   let untapped id = not (obj_exn t id).tapped in
-  let label id = sprintf "%s (#%d)" (Cr_object.name (obj_exn t id)) (Ids.Card_instance_id.to_int id) in
+  let label id =
+    let o = obj_exn t id in
+    let shown_id = projected_id t ~viewer:(Some seat) id in
+    sprintf "%s (#%d)" (Cr_object.name o) (Ids.Card_instance_id.to_int shown_id)
+  in
   let ctx = filter_context ~source:obj t ~eval ~controller:seat in
   match Dsl.Effect.recipient_choice ab.body, ab.body, ab.cost.crew with
   | Some (_, who), _, _ ->

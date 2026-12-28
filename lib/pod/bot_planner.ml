@@ -275,25 +275,31 @@ let colored_pips_of_cr_cost (cost : Quadrille_rules.Cr_types.Cr_mana_cost.t)
 (* Resolve the colored mana pips for the ACTUAL selected casting mode/face indicated by
    [card_name] (e.g. "Damn [Overload]" needs {W}{W}, not printed {B}{B}; "[Disguise]"
    needs zero colored pips; "[Turn face up]" needs the disguise turn-up cost; "[Kicked]"
-   adds kicker pips; split/adventure/MDFC faces use their alternate face's cost). *)
+   adds kicker pips; split/adventure/MDFC faces use their alternate face's cost).
+   Returns [None] when the actual cost cannot be determined (for example, a projected
+   face-down permanent's "Activate: Face-down creature — Turn face up" choice whose
+   hidden turn-up colored pips are not exposed in [Seat_view.t]) so callers never attach
+   an unsatisfiable [leave_open] constraint. *)
 let casting_colored_pips ~(oracle : Card.Oracle_card.t) ~(card_name : string)
-  : Card.Color.t list
+  : Card.Color.t list option
   =
   let nl = String.lowercase card_name in
   if contains_sub nl ~sub:"[disguise]"
-  then []
+  then Some []
+  else if contains_sub nl ~sub:"turn face up"
+  then (
+    match Quadrille_rules.Cr_card_dsl.lookup_by_name oracle.name with
+    | Some { faces = Disguisable { turn_up_cost; _ }; _ } ->
+      Some (colored_pips_of_cr_cost turn_up_cost)
+    | _ -> None)
+  else if String.is_prefix nl ~prefix:"activate:"
+  then None
   else (
     match Quadrille_rules.Cr_card_dsl.lookup_by_name oracle.name with
-    | None -> oracle.mana_cost.colored
+    | None -> Some oracle.mana_cost.colored
     | Some def ->
       let base_pips =
-        if contains_sub nl ~sub:"turn face up"
-        then (
-          match def.faces with
-          | Disguisable { turn_up_cost; _ } -> colored_pips_of_cr_cost turn_up_cost
-          | Single | Transforming _ | Split _ | Modal_spell _ | Adventure _ | Prepare _
-          | Modal_land _ -> oracle.mana_cost.colored)
-        else if contains_sub nl ~sub:"[overload]"
+        if contains_sub nl ~sub:"[overload]"
         then
           List.find_map def.alt_costs ~f:(function
             | Quadrille_rules.Cr_card_dsl.Alt_cost.Overload { cost; _ } ->
@@ -364,7 +370,7 @@ let casting_colored_pips ~(oracle : Card.Oracle_card.t) ~(card_name : string)
             | Retrace_discard_land | Sacrifice_for_reduction _ -> [])
         else []
       in
-      base_pips @ extra_pips)
+      Some (base_pips @ extra_pips))
 ;;
 
 let can_afford_with_reservation
@@ -378,19 +384,19 @@ let can_afford_with_reservation
   if List.is_empty reserve_colors
   then false
   else (
-    let sources = Array.of_list (simple_untapped_mana_sources view) in
-    let spell_pips =
-      List.map (casting_colored_pips ~oracle:spell_oracle ~card_name) ~f:(fun c ->
-        c, false)
-    in
-    let res_pips = List.map reserve_colors ~f:(fun c -> c, true) in
-    let pips = Array.of_list (spell_pips @ res_pips) in
-    let total_needed =
-      effective_mana_value + Int.max reserve_mv (List.length reserve_colors)
-    in
-    (* Each physical source matched to a pip is wholly assigned to either the spell or the
-       reservation (never split across both). *)
-    can_match_pips_to_sources sources pips ~total_mana_needed:total_needed)
+    match casting_colored_pips ~oracle:spell_oracle ~card_name with
+    | None -> false
+    | Some pips_list ->
+      let sources = Array.of_list (simple_untapped_mana_sources view) in
+      let spell_pips = List.map pips_list ~f:(fun c -> c, false) in
+      let res_pips = List.map reserve_colors ~f:(fun c -> c, true) in
+      let pips = Array.of_list (spell_pips @ res_pips) in
+      let total_needed =
+        effective_mana_value + Int.max reserve_mv (List.length reserve_colors)
+      in
+      (* Each physical source matched to a pip is wholly assigned to either the spell or
+         the reservation (never split across both). *)
+      can_match_pips_to_sources sources pips ~total_mana_needed:total_needed)
 ;;
 
 let is_dominated_priority_choice
@@ -953,8 +959,9 @@ let best_main_phase_plan_first_action
               when Float.(sc > 0.0) && effective_mana_value <= open_mana + 2 ->
               let oracle_opt = oracle_for_choice view card_id in
               let colored_pips =
-                Option.value_map oracle_opt ~default:[] ~f:(fun o ->
+                Option.bind oracle_opt ~f:(fun o ->
                   casting_colored_pips ~oracle:o ~card_name)
+                |> Option.value ~default:[]
               in
               let immediate_ramp =
                 match oracle_opt with

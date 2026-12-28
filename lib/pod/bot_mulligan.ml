@@ -96,7 +96,8 @@ let max_mana_out_of_modes (modes : Cr_mana.Mana_mode.t list) : int =
 ;;
 
 type fetch_target_info =
-  { colors : Card.Color.t list
+  { name : string
+  ; colors : Card.Color.t list
   ; basic_types : Cr_types.Basic_land_type.t list
   ; etb_rule : Cr_card_dsl.Land_etb_condition.t
   ; is_basic : bool
@@ -241,7 +242,8 @@ let fetch_land_modes_from_deck
                   else Always_untapped
               in
               Some
-                { colors =
+                { name = land_o.name
+                ; colors =
                     colors_of_mana_modes src.modes
                     |> List.dedup_and_sort ~compare:Card.Color.compare
                 ; basic_types
@@ -734,17 +736,35 @@ let apply_payment_plan
     List.iter plan.leftover_to_pool ~f:(fun sym -> Cr_types.Mana_pool.add pool sym 1)
 ;;
 
+let land_counts_of_cards (cards : card_info list) : int String.Map.t =
+  List.fold cards ~init:String.Map.empty ~f:(fun acc c ->
+    if c.is_land
+    then Map.update acc c.oracle.name ~f:(fun prev -> Option.value prev ~default:0 + 1)
+    else acc)
+;;
+
 let simulate_hand_4_turns
   ~(skip_turn1_draw : bool)
   ~(num_alive_opponents : int)
   ~(kept_hand : card_info list)
   ~(commanders : card_info list)
   ~(draws : card_info list)
+  ~(initial_library_land_counts : int String.Map.t)
   : float
   =
   let hand = ref kept_hand in
   let cmd_zone = ref commanders in
   let draw_pile = ref draws in
+  let lib_land_counts = ref initial_library_land_counts in
+  let decrement_lib_land name =
+    match Map.find !lib_land_counts name with
+    | Some n when n > 1 -> lib_land_counts := Map.set !lib_land_counts ~key:name ~data:(n - 1)
+    | Some _ -> lib_land_counts := Map.remove !lib_land_counts name
+    | None -> ()
+  in
+  let available_fetch_targets (targets : fetch_target_info list) =
+    List.filter targets ~f:(fun ft -> Map.mem !lib_land_counts ft.name)
+  in
   let sources : sim_source list ref = ref [] in
   let lands_played = ref 0 in
   let basic_types_in_play : Cr_types.Basic_land_type.t list ref = ref [] in
@@ -755,6 +775,7 @@ let simulate_hand_4_turns
     | [] -> ()
     | c :: rest ->
       draw_pile := rest;
+      if c.is_land then decrement_lib_land c.oracle.name;
       hand := c :: !hand
   in
   let score = ref 0.0 in
@@ -774,13 +795,28 @@ let simulate_hand_4_turns
        Commander everyone draws on Turn 1. *)
     if turn > 1 || not skip_turn1_draw then draw_one ();
     let land_etb_tapped l =
-      land_enters_tapped_fast
-        ~controlled_lands:!lands_played
-        ~controlled_basic_types:!basic_types_in_play
-        ~controlled_basic_land_count:!basic_lands_in_play
-        ~num_alive_opponents
-        ~turn
-        l
+      match l.fetch_targets with
+      | Some (search_tapped, targets) ->
+        let live_targets = available_fetch_targets targets in
+        if search_tapped || List.is_empty live_targets
+        then true
+        else
+          List.for_all live_targets ~f:(fun ft ->
+            etb_rule_enters_tapped
+              ~controlled_lands:!lands_played
+              ~controlled_basic_types:!basic_types_in_play
+              ~controlled_basic_land_count:!basic_lands_in_play
+              ~num_alive_opponents
+              ~turn
+              ft.etb_rule)
+      | None ->
+        land_enters_tapped_fast
+          ~controlled_lands:!lands_played
+          ~controlled_basic_types:!basic_types_in_play
+          ~controlled_basic_land_count:!basic_lands_in_play
+          ~num_alive_opponents
+          ~turn
+          l
     in
     (* 1. Choose best land to play this turn: prioritize missing colors required by hand /
           commander, then untapped vs tapped sequencing. *)
@@ -819,8 +855,19 @@ let simulate_hand_4_turns
        in
        let score_land (l : card_info) =
          let et = land_etb_tapped l in
-         let cols = l.mana_colors in
-         let dead_penalty = if List.is_empty l.mana_modes then -50 else 0 in
+         let cols, is_dead =
+           match l.fetch_targets with
+           | Some (_, targets) ->
+             let live = available_fetch_targets targets in
+             if List.is_empty live
+             then [], true
+             else
+               ( List.concat_map live ~f:(fun ft -> ft.colors)
+                 |> List.dedup_and_sort ~compare:Card.Color.compare
+               , false )
+           | None -> l.mana_colors, List.is_empty l.mana_modes
+         in
+         let dead_penalty = if is_dead then -50 else 0 in
          let missing_hits =
            List.count cols ~f:(fun col ->
              let req = Map.find max_needed_per_color col |> Option.value ~default:0 in
@@ -858,12 +905,13 @@ let simulate_hand_4_turns
          match best_land.fetch_targets with
          | None -> None
          | Some (search_tapped, targets) ->
+           let live_targets = available_fetch_targets targets in
            let pool =
              if search_tapped || et
-             then targets
+             then live_targets
              else (
                let untapped =
-                 List.filter targets ~f:(fun ft ->
+                 List.filter live_targets ~f:(fun ft ->
                    not
                      (etb_rule_enters_tapped
                         ~controlled_lands:!lands_played
@@ -873,7 +921,7 @@ let simulate_hand_4_turns
                         ~turn
                         ft.etb_rule))
                in
-               if List.is_empty untapped then targets else untapped)
+               if List.is_empty untapped then live_targets else untapped)
            in
            List.max_elt pool ~compare:(fun a b ->
              let score_ft (ft : fetch_target_info) =
@@ -892,9 +940,19 @@ let simulate_hand_4_turns
              Int.compare (score_ft a) (score_ft b))
        in
        let resolved_land =
-         match chosen_fetch_target with
-         | None -> best_land
-         | Some ft ->
+         match best_land.fetch_targets, chosen_fetch_target with
+         | None, _ -> best_land
+         | Some _, None ->
+           (* Depleted fetch land: no eligible targets left in library. *)
+           { best_land with
+             mana_modes = []
+           ; mana_colors = []
+           ; simple_opts = None
+           ; basic_land_types = []
+           ; is_basic_land = false
+           }
+         | Some _, Some ft ->
+           decrement_lib_land ft.name;
            let modes =
              if List.is_empty ft.colors
              then []
@@ -1268,16 +1326,27 @@ let eval_bottom_combo
   ~(hand : card_info array)
   ~(commanders : card_info list)
   ~(rollout_draws : card_info list array)
+  ~(library_land_counts : int String.Map.t)
   (bottom_idxs : int list)
   : float
   =
   let n = Array.length hand in
   let bottom_set = Int.Set.of_list bottom_idxs in
   let kept = ref [] in
+  let initial_library_land_counts = ref library_land_counts in
   for i = 0 to n - 1 do
-    if not (Set.mem bottom_set i) then kept := hand.(i) :: !kept
+    if Set.mem bottom_set i
+    then (
+      let c = hand.(i) in
+      if c.is_land
+      then
+        initial_library_land_counts
+        := Map.update !initial_library_land_counts c.oracle.name ~f:(fun prev ->
+             Option.value prev ~default:0 + 1))
+    else kept := hand.(i) :: !kept
   done;
   let kept_hand = List.rev !kept in
+  let initial_library_land_counts = !initial_library_land_counts in
   let n_rollouts = Array.length rollout_draws in
   if n_rollouts = 0
   then
@@ -1287,6 +1356,7 @@ let eval_bottom_combo
       ~kept_hand
       ~commanders
       ~draws:[]
+      ~initial_library_land_counts
   else (
     let sum = ref 0.0 in
     for r = 0 to n_rollouts - 1 do
@@ -1298,6 +1368,7 @@ let eval_bottom_combo
               ~kept_hand
               ~commanders
               ~draws:rollout_draws.(r)
+              ~initial_library_land_counts
     done;
     !sum /. Float.of_int n_rollouts)
 ;;
@@ -1309,6 +1380,7 @@ let best_bottom_for_hand
   ~(commanders : card_info list)
   ~(bottom_count : int)
   ~(rollout_draws : card_info list array)
+  ~(library_land_counts : int String.Map.t)
   : int list * float
   =
   let combos = deduped_bottom_combos ~hand ~bottom_count in
@@ -1322,6 +1394,7 @@ let best_bottom_for_hand
         ~hand
         ~commanders
         ~rollout_draws
+        ~library_land_counts
         idxs
     in
     if Float.(ev > !best_ev)
@@ -1368,6 +1441,7 @@ module Session = struct
     ; full_deck : card_info list
     ; full_arr : card_info array
     ; hand_arr : card_info array
+    ; keep_library_land_counts : int String.Map.t
     ; keep_draws : card_info list array
     ; keep_combos : int list array
     ; next_bottom : int
@@ -1462,21 +1536,9 @@ module Session = struct
         full, rem
     in
     let deck_lands = List.filter full_deck_raw ~f:Card.Oracle_card.is_land in
-    let library_lands = List.filter remaining_library_raw ~f:Card.Oracle_card.is_land in
-    (* Precompute card_info once per distinct oracle card in this mulligan session.
-       For the current opening hand & keep rollouts, fetch targets are restricted to
-       lands STILL IN THE LIBRARY (excluding lands already held in hand). *)
-    let keep_info_cache = Hashtbl.Poly.create ~size:128 () in
-    let keep_info_of (o : Card.Oracle_card.t) : card_info =
-      match Hashtbl.find keep_info_cache o with
-      | Some ci -> ci
-      | None ->
-        let ci =
-          build_card_info ~commander_identity ~has_commander ~deck_lands:library_lands o
-        in
-        Hashtbl.set keep_info_cache ~key:o ~data:ci;
-        ci
-    in
+    (* Precompute card_info once per distinct oracle card in this mulligan session;
+       per-rollout fetch availability and depletion are tracked accurately via
+       [library_land_counts] (for both keep rollouts and fresh mulligan samples). *)
     let info_cache = Hashtbl.Poly.create ~size:128 () in
     let info_of (o : Card.Oracle_card.t) : card_info =
       match Hashtbl.find info_cache o with
@@ -1486,10 +1548,12 @@ module Session = struct
         Hashtbl.set info_cache ~key:o ~data:ci;
         ci
     in
-    let hand_arr = Array.of_list_map hand_list ~f:keep_info_of in
+    let hand_arr = Array.of_list_map hand_list ~f:info_of in
     let commanders = List.map commanders_raw ~f:info_of in
     let full_deck = List.map full_deck_raw ~f:info_of in
-    let rem_arr = Array.of_list_map remaining_library_raw ~f:keep_info_of in
+    let rem_list = List.map remaining_library_raw ~f:info_of in
+    let keep_library_land_counts = land_counts_of_cards rem_list in
+    let rem_arr = Array.of_list rem_list in
     let full_arr = Array.of_list full_deck in
     let seed = deterministic_seed view ~mulligans_taken ~hand_card_ids in
     let rng = Splittable_random.of_int seed in
@@ -1523,6 +1587,7 @@ module Session = struct
     ; full_deck
     ; full_arr
     ; hand_arr
+    ; keep_library_land_counts
     ; keep_draws
     ; keep_combos
     ; next_bottom
@@ -1559,6 +1624,7 @@ module Session = struct
             ~hand:r.hand_arr
             ~commanders:r.commanders
             ~rollout_draws:r.keep_draws
+            ~library_land_counts:r.keep_library_land_counts
             idxs
         in
         if Float.(ev > r.keep_ev)
@@ -1577,13 +1643,14 @@ module Session = struct
         let sampled =
           sample_k_without_replacement r.mull_rng r.full_arr ~k:(7 + draw_prefix_len)
         in
-        let fresh_hand = Array.of_list (List.take sampled 7) in
+        let fresh_hand_list = List.take sampled 7 in
+        let fresh_hand = Array.of_list fresh_hand_list in
         let tail = List.drop sampled 7 in
+        let fresh_rem_list = subtract_card_infos_by_name r.full_deck fresh_hand_list in
+        let fresh_library_land_counts = land_counts_of_cards fresh_rem_list in
         let fresh_rem =
           if r.config.rollouts_per_mull_sample > 1
-          then
-            subtract_card_infos_by_name r.full_deck (Array.to_list fresh_hand)
-            |> Array.of_list
+          then Array.of_list fresh_rem_list
           else [||]
         in
         let sample_draws =
@@ -1600,6 +1667,7 @@ module Session = struct
             ~commanders:r.commanders
             ~bottom_count:r.next_bottom
             ~rollout_draws:sample_draws
+            ~library_land_counts:fresh_library_land_counts
         in
         r.mull_ev_sum <- r.mull_ev_sum +. ev;
         r.mull_samples_done <- r.mull_samples_done + 1

@@ -995,6 +995,12 @@ let%test_unit "Astra Review #3 bot & replay regressions: P1 #5 (Shared_card_allo
       ~unversioned_public_flag:true
       ~encoding_opt:None
   in
+  let j_ba0d59a =
+    record_disguise_combat
+      ~allocator:`Disjoint_all
+      ~unversioned_public_flag:true
+      ~encoding_opt:(Some Replay_journal.Face_down_id_encoding.Disjoint_public_ids)
+  in
   let j_v2 =
     record_disguise_combat
       ~allocator:`Disjoint_all
@@ -1003,6 +1009,7 @@ let%test_unit "Astra Review #3 bot & replay regressions: P1 #5 (Shared_card_allo
   in
   assert (Result.is_ok (Replay_journal.verify ~check_invariants:true j_9751750));
   assert (Result.is_ok (Replay_journal.verify ~check_invariants:true j_57281db));
+  assert (Result.is_ok (Replay_journal.verify ~check_invariants:true j_ba0d59a));
   assert (Result.is_ok (Replay_journal.verify ~check_invariants:true j_v2));
   (* 2. P1 #6: Two Plains, three Swamps, Damn + Swords in hand, 6 opposing creatures, and
      NO land drop left -> planner MUST select Damn [Overload] with mana_constraint = None,
@@ -1144,7 +1151,106 @@ let%test_unit "Astra Review #3 bot & replay regressions: P1 #5 (Shared_card_allo
      let view = Cr_engine.project_for_seat eng_extus Seat_0 in
      let ledger = Table_talk.Social_ledger.empty ~self:Seat_0 in
      let chosen = Bot_planner.choose_priority_action view ~ledger ~choices in
+     (match chosen with
+      | Choose_legal_index { index; mana_constraint } ->
+        (match List.nth_exn choices index with
+         | Cast_spell { card_name; _ } ->
+           assert (String.is_substring card_name ~substring:"Extus");
+           [%test_eq: Action.Mana_constraint.t option] None mana_constraint
+         | other ->
+           raise_s
+             [%message "Expected Extus front-face cast" (other : Action.Legal_choice.t)])
+      | other -> raise_s [%message "Expected Choose_legal_index" (other : Action.t)]);
      assert (Result.is_ok (Cr_engine.apply_action eng_extus Seat_0 chosen))
+   | _, p -> raise_s [%message "Expected Seat_0 Priority" (p : Action.Prompt_kind.t)]);
+  (* Review #5 P1 #6: Spent land drop, 1 Island + 2 Plains, disguised Coveted Falcon, and
+     Swan Song in hand -> planner MUST NOT attach leave_open=[U] to Turn face up, and the
+     chosen action MUST be accepted by Cr_engine! *)
+  let swan_song = find_playgroup "Swan Song" in
+  let eng_tu =
+    Cr_engine.create
+      ~game_id:(Ids.Game_id.of_int 805)
+      ~seed:1
+      ~opening_mulligans:false
+      ~enable_talk:false
+      ~decks:
+        (List.map pod ~f:(fun (s, (d : Deck.t)) ->
+           if Seat.equal s Seat_0
+           then s, { d with mainboard = List.init 99 ~f:(fun _ -> plains) }
+           else s, d))
+      ()
+    |> Result.ok_or_failwith
+  in
+  Cr_engine.Inspect.set_phase eng_tu ~active:Seat_0 Precombat_main;
+  let f_tu = Cr_engine.Inspect.put_in_hand eng_tu ~owner:Seat_0 falcon in
+  Cr_engine.Inspect.add_mana eng_tu Seat_0 Colorless 3;
+  (match advance_to_decision eng_tu with
+   | Seat_0, Priority choices ->
+     let dis_i =
+       List.find_mapi choices ~f:(fun i -> function
+         | Action.Legal_choice.Cast_spell { card_id; card_name; _ }
+           when Ids.Card_instance_id.equal card_id f_tu.id
+                && String.is_substring card_name ~substring:"Disguise" -> Some i
+         | _ -> None)
+       |> Option.value_exn
+     in
+     Cr_engine.apply_action
+       eng_tu
+       Seat_0
+       (Choose_legal_index { index = dis_i; mana_constraint = None })
+     |> Result.ok_or_failwith
+   | _, p -> raise_s [%message "Expected Disguise choice" (p : Action.Prompt_kind.t)]);
+  let rec settle_tu guard =
+    if guard <= 0 || Cr_types.Zone.equal f_tu.zone Battlefield
+    then ()
+    else (
+      match Cr_engine.advance eng_tu with
+      | Finished _ | Needs_talk _ -> ()
+      | Needs_decision { seat; prompt; _ } ->
+        Cr_engine.apply_action eng_tu seat (Cr_engine.fallback_action eng_tu prompt)
+        |> Result.ok_or_failwith;
+        settle_tu (guard - 1))
+  in
+  settle_tu 20;
+  assert (Cr_types.Zone.equal f_tu.zone Battlefield && f_tu.face_down);
+  (* Spend land drop (1 Plains), then add 1 Plains + 1 Island and Swan Song in hand. *)
+  (match advance_to_decision eng_tu with
+   | Seat_0, Priority choices ->
+     let land_i =
+       List.find_mapi choices ~f:(fun i -> function
+         | Action.Legal_choice.Play_land _ -> Some i
+         | _ -> None)
+       |> Option.value_exn
+     in
+     Cr_engine.apply_action
+       eng_tu
+       Seat_0
+       (Choose_legal_index { index = land_i; mana_constraint = None })
+     |> Result.ok_or_failwith
+   | _, p -> raise_s [%message "Expected Seat_0 land play" (p : Action.Prompt_kind.t)]);
+  ignore
+    (Cr_engine.Inspect.put_on_battlefield eng_tu ~owner:Seat_0 plains
+     : Cr_types.Cr_object.t);
+  ignore
+    (Cr_engine.Inspect.put_on_battlefield eng_tu ~owner:Seat_0 island
+     : Cr_types.Cr_object.t);
+  ignore
+    (Cr_engine.Inspect.put_in_hand eng_tu ~owner:Seat_0 swan_song : Cr_types.Cr_object.t);
+  (match advance_to_decision eng_tu with
+   | Seat_0, Priority choices ->
+     let view = Cr_engine.project_for_seat eng_tu Seat_0 in
+     let ledger = Table_talk.Social_ledger.empty ~self:Seat_0 in
+     let chosen = Bot_planner.choose_priority_action view ~ledger ~choices in
+     (match chosen with
+      | Choose_legal_index { index; mana_constraint } ->
+        (match List.nth_exn choices index with
+         | Cast_spell { card_name; _ } ->
+           assert (String.is_substring card_name ~substring:"Turn face up");
+           [%test_eq: Action.Mana_constraint.t option] None mana_constraint
+         | other ->
+           raise_s [%message "Expected Turn face up" (other : Action.Legal_choice.t)])
+      | other -> raise_s [%message "Expected Choose_legal_index" (other : Action.t)]);
+     assert (Result.is_ok (Cr_engine.apply_action eng_tu Seat_0 chosen))
    | _, p -> raise_s [%message "Expected Seat_0 Priority" (p : Action.Prompt_kind.t)]);
   (* 3. P2 #3: Creature spells on stack classify as Creature_threat (matching hand!). *)
   List.iter
@@ -1491,5 +1597,50 @@ let%test_unit "Astra Review #3 bot & replay regressions: P1 #5 (Shared_card_allo
       ~can_mulligan:true
       ~hand_card_ids:ids7
   in
-  assert (Float.(eval_tarn.keep_ev < eval_two_islands.keep_ev))
+  assert (Float.(eval_tarn.keep_ev < eval_two_islands.keep_ev));
+  (* Review #5 P2 #2: Fetch target depletion — Scalding Tarn + Flooded Strand with only
+     ONE Island remaining in library (zero rollout draws) MUST score strictly lower than
+     two actual Islands (cannot fetch the sole Island twice)! *)
+  let strand : Card.Oracle_card.t =
+    { tarn with
+      name = "Flooded Strand"
+    ; oracle_text =
+        "{T}, Pay 1 life, Sacrifice Flooded Strand: Search your library for a Plains or \
+         Island card, put it onto the battlefield, then shuffle."
+    }
+  in
+  let hand_two_fetches =
+    [ tarn; strand; counterspell; counterspell; counterspell; counterspell; counterspell ]
+  in
+  let deck_two_fetches_one_island =
+    [ tarn; strand; island ] @ List.init 96 ~f:(fun _ -> counterspell)
+  in
+  let no_draw_cfg =
+    { Bot_mulligan.Config.keep_rollouts = 0
+    ; mull_samples = 0
+    ; rollouts_per_mull_sample = 0
+    ; max_mulligans = 0
+    }
+  in
+  let eval_two_fetches =
+    Bot_mulligan.evaluate_opening_hand
+      ~config:no_draw_cfg
+      ~known_deck:deck_two_fetches_one_island
+      (make_mull_view hand_two_fetches)
+      ~mulligans_taken:0
+      ~bottom_if_keep:0
+      ~can_mulligan:false
+      ~hand_card_ids:ids7
+  in
+  let eval_two_actual_islands =
+    Bot_mulligan.evaluate_opening_hand
+      ~config:no_draw_cfg
+      ~known_deck:known_deck_two_islands
+      (make_mull_view hand_two_islands)
+      ~mulligans_taken:0
+      ~bottom_if_keep:0
+      ~can_mulligan:false
+      ~hand_card_ids:ids7
+  in
+  assert (Float.(eval_two_fetches.keep_ev < eval_two_actual_islands.keep_ev))
 ;;

@@ -1757,17 +1757,30 @@ let determinize_for_seat
       det.loop_history
       <- { positions =
              List.map det.loop_history.positions ~f:(fun (k, prog) ->
+               let cmp_desc a b = Ids.Card_instance_id.compare b a in
+               let permanents =
+                 List.map k.permanents ~f:(fun (id, ev, tapped, c1, c2) ->
+                   f id, ev, tapped, c1, c2)
+                 |> List.sort ~compare:(fun (id1, _, _, _, _) (id2, _, _, _, _) ->
+                   cmp_desc id1 id2)
+               in
+               let permanent_minima =
+                 List.map prog.permanent_minima ~f:(fun (id, mins) -> f id, mins)
+                 |> List.sort ~compare:(fun (id1, _) (id2, _) -> cmp_desc id1 id2)
+               in
                ( { k with
                    source = f k.source
                  ; target = f_target_opt k.target
-                 ; permanents =
-                     List.map k.permanents ~f:(fun (id, ev, tapped, c1, c2) ->
-                       f id, ev, tapped, c1, c2)
+                 ; permanents
                  }
-               , prog ))
+               , { prog with permanent_minima } ))
          ; closest =
              List.map det.loop_history.closest ~f:(fun ((id, cond), n) ->
                (f id, cond), n)
+             |> List.sort ~compare:(fun ((id1, c1), _) ((id2, c2), _) ->
+               match Ids.Card_instance_id.compare id1 id2 with
+               | 0 -> Static_condition.compare c1 c2
+               | cmp -> cmp)
          };
       det.source_history
       <- Map.map det.source_history ~f:(fun snap ->
@@ -2291,7 +2304,33 @@ let determinize_for_seat
              in
              update_choose_options prompt_seat ~header ~min:min_s ~max:count opts)
          | _ -> ())
-      | Some _ -> ())
+      | Some (Choose_activation_payment { plan; candidates = _ }) ->
+        let header =
+          match prompt with
+          | Choose_options { header; _ } -> header
+          | _ -> ""
+        in
+        (match find_obj det plan.obj_id with
+         | Some obj ->
+           det.eval_cache <- None;
+           (match Cr_engine_targeting.activation_options det prompt_seat obj plan.ability with
+            | Some (min_c, max_c, options) ->
+              det.pending_continuation
+              <- Some
+                   (Choose_activation_payment
+                      { plan; candidates = List.map options ~f:snd });
+              update_choose_options
+                prompt_seat
+                ~header
+                ~min:min_c
+                ~max:max_c
+                (List.map options ~f:fst)
+            | None -> ())
+         | None -> ())
+      | Some
+          ( Trigger_payment_prompt _
+          | Choose_x _
+          | Choose_trigger_target _ ) -> ())
    | _ -> ());
   (* Prune any retained Turn_face_up choice whose underlying object was scrubbed to a
      non-disguisable face so every retained pending choice stays executable (#09 / P1 #1). *)
@@ -2637,7 +2676,9 @@ let create
           ; departed_tokens = []
           ; public_id_aliases = Ids.Card_instance_id.Map.empty
           ; next_public_id = 1_000_000
+          ; next_foretell_public_id = 2_000_000
           ; public_id_allocator = `Disjoint_all
+          ; legacy_nelly_mode = `Current
           ; extra_turns = []
           ; combats_started = 0
           ; extra_combats = []
@@ -2857,6 +2898,7 @@ module Inspect = struct
   let event_revision t = Ids.Event_seq.to_int t.next_seq
 
   let set_public_id_allocator t allocator = t.public_id_allocator <- allocator
+  let set_legacy_nelly_mode t mode = t.legacy_nelly_mode <- mode
 
   let combat_attackers t =
     if not (in_combat_phase t.phase)

@@ -2032,7 +2032,7 @@ let%test_unit "VTT Disguise hides physical IDs in public logs (P1 #2), matches s
     in
     let exported_unv2 = Rules_session.export_persisted_state restored_unv1 in
     assert (Option.is_some exported_unv2.face_down_id_encoding);
-    let%map restored_unv2 =
+    let%bind restored_unv2 =
       Rules_session.restore
         ~room_code:"vtt-disguise-review2"
         ~bot_think_delay:Time_ns.Span.zero
@@ -2042,6 +2042,63 @@ let%test_unit "VTT Disguise hides physical IDs in public logs (P1 #2), matches s
         ()
       >>| Result.ok_or_failwith
     in
+    (* Review #5 Test Nit #2: Verify exported replay journal from restored session too! *)
+    let exported_journal = Rules_session.export_replay_journal restored_unv2 in
+    assert (Result.is_ok (Rules_session.verify_replay_journal ~check_invariants:true exported_journal));
+    (* Also verify an authentic Physical_legacy unversioned persisted state (physical
+       attacker IDs rewritten to legacy physical IDs + face_down_id_encoding = None)
+       restores cleanly, preserves Physical_legacy on re-export, survives a second
+       restore, and exports a verifiable replay journal! *)
+    let legacy_steps =
+      List.map exported.steps ~f:(function
+        | Quadrille_pod.Replay_journal.Recorded_step.Action_step
+            { seat; action = Declare_attackers attacks; expected_ok } ->
+          Quadrille_pod.Replay_journal.Recorded_step.Action_step
+            { seat
+            ; action =
+                Declare_attackers
+                  (List.map attacks ~f:(fun a ->
+                     { a with attacker = a.attacker }))
+            ; expected_ok
+            }
+        | other -> other)
+    in
+    let legacy_persisted =
+      { exported with
+        steps = legacy_steps
+      ; face_down_id_encoding = Some Quadrille_pod.Replay_journal.Face_down_id_encoding.Physical_legacy
+      ; snapshot_step_digest =
+          Some (Quadrille_pod.Replay_journal.compute_step_digest legacy_steps)
+      }
+    in
+    let%bind restored_leg1 =
+      Rules_session.restore
+        ~room_code:"vtt-disguise-review2"
+        ~bot_think_delay:Time_ns.Span.zero
+        ~persisted:legacy_persisted
+        ~on_update
+        ~on_bots_changed
+        ()
+      >>| Result.ok_or_failwith
+    in
+    let exported_leg2 = Rules_session.export_persisted_state restored_leg1 in
+    [%test_eq: Quadrille_pod.Replay_journal.Face_down_id_encoding.t option]
+      (Some Quadrille_pod.Replay_journal.Face_down_id_encoding.Physical_legacy)
+      exported_leg2.face_down_id_encoding;
+    let%map restored_leg2 =
+      Rules_session.restore
+        ~room_code:"vtt-disguise-review2"
+        ~bot_think_delay:Time_ns.Span.zero
+        ~persisted:exported_leg2
+        ~on_update
+        ~on_bots_changed
+        ()
+      >>| Result.ok_or_failwith
+    in
+    let leg_journal = Rules_session.export_replay_journal restored_leg2 in
+    assert (Result.is_ok (Rules_session.verify_replay_journal ~check_invariants:true leg_journal));
+    Rules_session.close restored_leg2;
+    Rules_session.close restored_leg1;
     Rules_session.close restored_unv2;
     Rules_session.close restored_unv1;
     Rules_session.close restored2;

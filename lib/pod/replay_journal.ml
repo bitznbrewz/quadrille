@@ -118,6 +118,7 @@ module Face_down_id_encoding = struct
   type t =
     | Physical_legacy
     | Shared_card_allocator
+    | Disjoint_public_ids_v1
     | Disjoint_public_ids
     | Disjoint_public_ids_v2
   [@@deriving sexp, compare, equal, yojson]
@@ -594,12 +595,21 @@ let verify_with_encoding
       engine
       (match encoding with
        | Shared_card_allocator -> `Shared_card_no_foretell
-       | Physical_legacy | Disjoint_public_ids -> `Disjoint_no_foretell
-       | Disjoint_public_ids_v2 -> `Disjoint_all);
+       | Physical_legacy | Disjoint_public_ids_v1 -> `Disjoint_no_foretell
+       | Disjoint_public_ids | Disjoint_public_ids_v2 -> `Disjoint_all);
+    Cr_engine.Inspect.set_legacy_nelly_mode
+      engine
+      (match encoding with
+       | Physical_legacy | Shared_card_allocator | Disjoint_public_ids_v1 -> `Pre_redacted
+       | Disjoint_public_ids -> `Ba0d59a_suffixed
+       | Disjoint_public_ids_v2 -> `Current);
     let public_face_down_ids =
       match encoding with
       | Physical_legacy -> false
-      | Shared_card_allocator | Disjoint_public_ids | Disjoint_public_ids_v2 -> true
+      | Shared_card_allocator
+      | Disjoint_public_ids_v1
+      | Disjoint_public_ids
+      | Disjoint_public_ids_v2 -> true
     in
     if check_invariants then Cr_engine.set_check_invariants engine true;
     let in_talk_window = ref false in
@@ -721,10 +731,17 @@ let verify_with_encoding
 
 let verify ?(check_invariants = true) (journal : t) : (Verify_report.t, string) Result.t =
   match journal.face_down_id_encoding with
+  | Some Disjoint_public_ids ->
+    (match verify_with_encoding ~check_invariants Disjoint_public_ids journal with
+     | Ok _ as ok -> ok
+     | Error first_err ->
+       (match verify_with_encoding ~check_invariants Disjoint_public_ids_v1 journal with
+        | Ok _ as ok -> ok
+        | Error _ -> Error first_err))
   | Some encoding -> verify_with_encoding ~check_invariants encoding journal
   | None ->
     if journal.public_face_down_ids
-    then verify_with_encoding ~check_invariants Disjoint_public_ids journal
+    then verify_with_encoding ~check_invariants Disjoint_public_ids_v1 journal
     else (
       (* Unversioned journals may come from pre-#09 physical combat IDs OR from the
          intermediate shared next_card_id public-alias allocator. Try physical-legacy

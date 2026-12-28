@@ -964,7 +964,9 @@ module Loop = struct
 
   type progress =
     { repetitions : int
-    ; minima : int list
+    ; player_minima : int list
+    ; permanent_minima : (card_id * int list) list
+    ; token_minima : int list
     }
   [@@deriving sexp_of]
 
@@ -1083,12 +1085,19 @@ type t =
       (Ids.Card_instance_id.t * Timestamp.t) Ids.Card_instance_id.Map.t
       [@sexp_drop_if Map.is_empty]
   ; mutable next_public_id : int [@sexp_drop_if fun n -> n = 1_000_000]
+  ; mutable next_foretell_public_id : int [@sexp_drop_if fun n -> n = 2_000_000]
   ; mutable public_id_allocator :
       [ `Disjoint_all | `Disjoint_no_foretell | `Shared_card_no_foretell ]
       [@sexp_drop_if
         function
         | `Disjoint_all -> true
         | `Disjoint_no_foretell | `Shared_card_no_foretell -> false]
+  ; mutable legacy_nelly_mode :
+      [ `Current | `Pre_redacted | `Ba0d59a_suffixed ]
+      [@sexp_drop_if
+        function
+        | `Current -> true
+        | `Pre_redacted | `Ba0d59a_suffixed -> false]
   ; mutable extra_turns : Seat.t list
   ; mutable combats_started : int
   ; mutable extra_combats : pending_trigger option list
@@ -1252,6 +1261,21 @@ let assign_public_id t (obj : Cr_object.t) =
   in
   obj.public_id <- Some pid;
   t.public_id_aliases <- Map.set t.public_id_aliases ~key:pid ~data:(obj.id, obj.timestamp)
+;;
+
+(* Under legacy replay allocators ([`Disjoint_no_foretell] / [`Shared_card_no_foretell]),
+   Foretell must still receive an opaque public ID so restored legacy sessions never leak
+   physical deck-slot IDs on live Foretells, while leaving [next_public_id] and
+   [next_card_id] untouched so historical Disguise alias numbering stays bit-identical. *)
+let assign_foretell_public_id t (obj : Cr_object.t) =
+  match t.public_id_allocator with
+  | `Disjoint_all -> assign_public_id t obj
+  | `Disjoint_no_foretell | `Shared_card_no_foretell ->
+    let pid = Ids.Card_instance_id.of_int t.next_foretell_public_id in
+    t.next_foretell_public_id <- t.next_foretell_public_id + 1;
+    obj.public_id <- Some pid;
+    t.public_id_aliases
+    <- Map.set t.public_id_aliases ~key:pid ~data:(obj.id, obj.timestamp)
 ;;
 
 let refresh_public_id_timestamp t (obj : Cr_object.t) =

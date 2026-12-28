@@ -958,7 +958,9 @@ module Loop : sig
 
   type progress =
     { repetitions : int
-    ; minima : int list
+    ; player_minima : int list
+    ; permanent_minima : (card_id * int list) list
+    ; token_minima : int list
     }
   [@@deriving sexp_of]
 
@@ -1032,8 +1034,10 @@ type t =
   ; mutable departed_tokens : Ids.Card_instance_id.t list
   ; mutable public_id_aliases : (Ids.Card_instance_id.t * Timestamp.t) Ids.Card_instance_id.Map.t
   ; mutable next_public_id : int
+  ; mutable next_foretell_public_id : int
   ; mutable public_id_allocator :
       [ `Disjoint_all | `Disjoint_no_foretell | `Shared_card_no_foretell ]
+  ; mutable legacy_nelly_mode : [ `Current | `Pre_redacted | `Ba0d59a_suffixed ]
   ; mutable extra_turns : Seat.t list
   ; mutable combats_started : int
   ; mutable extra_combats : pending_trigger option list
@@ -1128,6 +1132,7 @@ val same_target_object : t -> stack_item -> Action.Target.t -> bool
 val retarget : t -> stack_item -> Action.Target.t option -> stack_item
 val find_obj : t -> Ids.Card_instance_id.t -> Cr_object.t option
 val assign_public_id : t -> Cr_object.t -> unit
+val assign_foretell_public_id : t -> Cr_object.t -> unit
 val refresh_public_id_timestamp : t -> Cr_object.t -> unit
 val retire_public_id : t -> Cr_object.t -> unit
 val projected_id : t -> viewer:Seat.t option -> Ids.Card_instance_id.t -> Ids.Card_instance_id.t

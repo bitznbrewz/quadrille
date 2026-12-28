@@ -30,7 +30,8 @@ let base_pt t id =
 let finish t (r : Z.roll) value =
   let r = { r with remaining_results = [ value ] } in
   let label id =
-    sprintf "%s (#%d)" (Cr_object.name (obj_exn t id)) (Ids.Card_instance_id.to_int id)
+    let shown_id = projected_id t ~viewer:(Some r.roller) id in
+    sprintf "%s (#%d)" (Cr_object.name (obj_exn t id)) (Ids.Card_instance_id.to_int shown_id)
   in
   let rerolls =
     List.filter_map r.rerolls ~f:(fun (id, cost) ->

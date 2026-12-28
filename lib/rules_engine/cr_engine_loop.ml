@@ -60,7 +60,7 @@ let interchangeable (obj : Cr_object.t) (def : Dsl.Card_def.t) =
 
 let position t (top : stack_item) (tr : pending_trigger) =
   let eval = evaluate_battlefield t in
-  let players, remaining =
+  let players, player_rem =
     Array.fold t.players ~init:([], []) ~f:(fun (players, remaining) p ->
       let mana = p.mana_pool in
       ( (p.alive, List.length p.hand, List.length p.graveyard) :: players
@@ -79,15 +79,15 @@ let position t (top : stack_item) (tr : pending_trigger) =
         :: p.rad_counters
         :: remaining ))
   in
-  let permanents, tokens, remaining =
+  let permanents, perm_rems, tokens =
     Map.fold
       eval
-      ~init:([], [], remaining)
-      ~f:(fun ~key:id ~data:ev (permanents, tokens, remaining) ->
+      ~init:([], [], [])
+      ~f:(fun ~key:id ~data:ev (permanents, perm_rems, tokens) ->
         let obj = obj_exn t id in
         let def = active_rules t ev in
         if interchangeable obj def
-        then permanents, (ev, obj.tapped) :: tokens, remaining
+        then permanents, perm_rems, (ev, obj.tapped) :: tokens
         else (
           (* Power belongs to the evaluated creature, not necessarily the trigger source.
              A team-wide -1/-0 can run out of creatures with power four while leaving
@@ -98,7 +98,7 @@ let position t (top : stack_item) (tr : pending_trigger) =
             then Evaluated_characteristics.effective_toughness ev - obj.damage_marked
             else Cr_object.counter_count obj Loyalty
           in
-          let remaining = Int.max 0 power :: Int.max 0 health :: remaining in
+          let remaining = [ Int.max 0 power; Int.max 0 health ] in
           let remaining =
             match tr.intervening_if with
             | Self_power_below_mana_spent
@@ -125,15 +125,15 @@ let position t (top : stack_item) (tr : pending_trigger) =
             , Set.to_list obj.triggered_this_turn
             , Map.keys obj.counters )
           in
-          permanent :: permanents, tokens, remaining))
+          permanent :: permanents, (id, remaining) :: perm_rems, tokens))
   in
   (* Falling counts can signal resource depletion. Growing counts matter when a rule
      observes a bound, which [observe_condition] tracks separately. *)
   let groups =
     List.sort_and_group tokens ~compare:[%compare: Evaluated_characteristics.t * bool]
   in
-  let tokens, remaining =
-    List.fold groups ~init:([], remaining) ~f:(fun (tokens, remaining) group ->
+  let tokens, token_rem =
+    List.fold groups ~init:([], []) ~f:(fun (tokens, remaining) group ->
       List.hd_exn group :: tokens, List.length group :: remaining)
   in
   ( { Loop.round = t.turn, t.active_seat, t.phase
@@ -148,7 +148,9 @@ let position t (top : stack_item) (tr : pending_trigger) =
     ; permanents
     ; tokens
     }
-  , remaining )
+  , player_rem
+  , perm_rems
+  , token_rem )
 ;;
 
 (* Retain each low-water mark so oscillation does not count as progress every other round.
@@ -157,21 +159,52 @@ let position t (top : stack_item) (tr : pending_trigger) =
 let observe t =
   match t.stack with
   | ({ kind = Triggered tr; _ } as top) :: _ when t.consecutive_passes = 0 ->
-    let key, remaining = position t top tr in
+    let key, player_rem, perm_rems, token_rem = position t top tr in
     let history = t.loop_history in
-    let repetitions, minima =
+    let repetitions, player_minima, permanent_minima, token_minima =
       match List.Assoc.find history.positions key ~equal:Loop.equal_key with
-      | None -> 0, remaining
+      | None -> 0, player_rem, perm_rems, token_rem
       | Some previous ->
-        (match List.map2 previous.minima remaining ~f:Int.min with
-         | Unequal_lengths -> 0, remaining
-         | Ok minima ->
-           ( (if List.equal Int.equal previous.minima minima
-              then previous.repetitions
-              else 0)
-           , minima ))
+        let merge_ints prev cur =
+          match List.map2 prev cur ~f:Int.min with
+          | Unequal_lengths -> None
+          | Ok mins -> Some (mins, List.equal Int.equal prev mins)
+        in
+        let merge_perms prev cur =
+          match
+            List.map2 prev cur ~f:(fun (id1, l1) (id2, l2) ->
+              if not (Ids.Card_instance_id.equal id1 id2)
+              then None
+              else
+                Option.map (merge_ints l1 l2) ~f:(fun (mins, unchanged) ->
+                  (id1, mins), unchanged))
+          with
+          | Unequal_lengths -> None
+          | Ok entries ->
+            let pairs = List.filter_opt entries in
+            if List.length pairs = List.length cur
+            then Some (List.map pairs ~f:fst, List.for_all pairs ~f:snd)
+            else None
+        in
+        (match
+           ( merge_ints previous.player_minima player_rem
+           , merge_perms previous.permanent_minima perm_rems
+           , merge_ints previous.token_minima token_rem )
+         with
+         | Some (pm, pu), Some (prm, pru), Some (tm, tu) ->
+           ( (if pu && pru && tu then previous.repetitions else 0)
+           , pm
+           , prm
+           , tm )
+         | _ -> 0, player_rem, perm_rems, token_rem)
     in
-    let progress = { Loop.repetitions = repetitions + 1; minima } in
+    let progress =
+      { Loop.repetitions = repetitions + 1
+      ; player_minima
+      ; permanent_minima
+      ; token_minima
+      }
+    in
     let positions = List.Assoc.add history.positions ~equal:Loop.equal_key key progress in
     t.loop_history <- { history with positions };
     if repetitions >= 48 then Some (Hashtbl.hash (Loop.sexp_of_key key)) else None

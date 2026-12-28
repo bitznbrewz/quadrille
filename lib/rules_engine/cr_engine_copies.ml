@@ -297,11 +297,12 @@ let cast_options t ~controller ~cost ~copy ~matches (card : Cr_object.t) =
                 | Some target -> " targeting " ^ describe t ~viewer:(Some controller) target
               in
               let label =
+                let shown_id = projected_id t ~viewer:(Some controller) id in
                 sprintf
                   "Cast %s%s (#%d)%s%s"
                   (if copy then "a copy of " else "")
                   face.oracle.name
-                  (Ids.Card_instance_id.to_int id)
+                  (Ids.Card_instance_id.to_int shown_id)
                   tag
                   suffix
               in
