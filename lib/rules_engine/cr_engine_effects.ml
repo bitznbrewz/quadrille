@@ -48,7 +48,7 @@ let rec discard_together ?(filter = Object_filter.Any) t ctx chosen requests =
   | (seat, n, ids) :: rest ->
     let count = Int.min (List.length ids) n in
     if count <= 0
-    then discard_together ~filter t ctx chosen rest
+    then discard_together ~filter t ctx ((seat, n, []) :: chosen) rest
     else if List.length ids = 1
     then discard_together ~filter t ctx ((seat, n, ids) :: chosen) rest
     else (
@@ -913,7 +913,8 @@ let rec resolve t (ctx : F.context) (eff : Dsl.Effect.t) : string =
          (match quantity, chosen_x with
           | Scale (_, X), Some x -> sprintf "%s (X=%d): drained %d total life" source_name x lost
           | _ -> sprintf "Drained %d total life" lost)
-       | Lose_life (Each Affected_player, Const n), [ Gain_life (Controller, Previous_count) ] ->
+       | ( Lose_life (Each Affected_player, Const n)
+         , [ Gain_life (Controller, (Previous_count | Const _)) ] ) ->
          set_returned_legacy_summary t None;
          Option.value_map affected_seat ~default:source_name ~f:(fun seat ->
            sprintf "Drained %s for %d" (Seat.to_string seat) n)

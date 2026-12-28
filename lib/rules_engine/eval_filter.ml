@@ -24,7 +24,7 @@ type world =
   ; graveyard_size : Seat.t -> int
   ; graveyard : Seat.t -> (Cr_object.t * Evaluated_characteristics.t) list
   ; graveyard_entry : Seat.t -> Ids.Card_instance_id.t -> (Cr_object.t * Evaluated_characteristics.t) option
-  ; count_graveyard_cache : (Seat.t * Seat.t * Object_filter.t, int) Hashtbl.t
+  ; count_graveyard_cache : (Seat.t * Seat.t option * Seat.t * Object_filter.t, int) Hashtbl.t
   ; commander_casts : Seat.t -> int
   ; creatures_died : int
   ; noncombat_damage : Seat.t -> int
@@ -237,8 +237,9 @@ and quantity ?previous ?target_player ?recipient ctx ~controller (expr : Quantit
   | Count_graveyard filter ->
     let rec player_rel_is_static (r : Player_rel.t) =
       match r with
-      | Any | You | Opponent | Seat _ | Active_player | Dealt_damage_this_turn -> true
-      | Owner | Affected_player -> false
+      | Any | You | Opponent | Owner | Seat _ | Active_player | Dealt_damage_this_turn ->
+        true
+      | Affected_player -> false
     and filter_is_cacheable (f : Object_filter.t) =
       match f with
       | Any
@@ -370,7 +371,8 @@ and quantity ?previous ?target_player ?recipient ctx ~controller (expr : Quantit
     in
     let filter = fold_quantities filter in
     let count_cached f =
-      let key = ctx.controller, controller, f in
+      let source_owner = Option.map ctx.source ~f:(fun src -> src.owner) in
+      let key = ctx.controller, source_owner, controller, f in
       match Hashtbl.find ctx.world.count_graveyard_cache key with
       | Some n -> n
       | None ->
