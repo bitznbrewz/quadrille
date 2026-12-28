@@ -117,7 +117,8 @@ module Inspect : sig
     -> f:(Stack_item_info.t -> kind:[ `Spell | `Ability ] -> face:Card.Oracle_card.t option -> 'a)
     -> 'a list
 
-  val event_count : t -> int
+  val event_revision : t -> int
+  val set_public_id_allocator : t -> [ `Disjoint | `Shared_card_id ] -> unit
 
   val combat_attackers : t -> (Ids.Card_instance_id.t * Seat.t) list
   val combat_blockers : t -> (Ids.Card_instance_id.t * Ids.Card_instance_id.t) list

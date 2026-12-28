@@ -1023,6 +1023,8 @@ let create
         ~prompt
         ~retry_error
   in
+  let latest_priority_seq = ref 0 in
+  let game_ended = ref false in
   let decide ~decision_id ~tier ~view ~prompt ~retry_error =
     let cfg = endpoint_for_tier tier in
     let retry_note =
@@ -1038,6 +1040,8 @@ let create
     in
     match prompt with
     | Action.Prompt_kind.Priority choices ->
+      incr latest_priority_seq;
+      let my_priority_seq = !latest_priority_seq in
       let max_index = Int.max 0 (List.length choices - 1) in
       let allow_plan =
         Seat.equal view.for_seat view.active_seat
@@ -1157,9 +1161,12 @@ let create
                     | None -> failwith "Missing integer choice_index field")
                  | [] -> failwith "Missing integer choice_index field")
             in
-            (* Commit delta history and enqueue turn ONLY after full parse & validation succeed *)
-            View.Seat_view.Prompt_history.commit !priority_history_ref pending_delta;
-            Queue.enqueue priority_thread (user_prompt, raw_content);
+            (* Commit delta history and enqueue turn ONLY after full parse & validation
+               succeed AND this callback has not been superseded or outlived the match. *)
+            if (not !game_ended) && my_priority_seq = !latest_priority_seq
+            then (
+              View.Seat_view.Prompt_history.commit !priority_history_ref pending_delta;
+              Queue.enqueue priority_thread (user_prompt, raw_content));
             return (act, llm_meta ~queued_plan usage latency_ms)
           with
           | exn ->
@@ -1500,7 +1507,10 @@ let create
            Telemetry.downgrade_ok_to_fallback tel ~latency_ms (Exn.to_string exn));
          fallback.speak ~window_id ~trigger ~view ~max_chars)
   in
-  let on_game_over ~game_id ~outcome = fallback.on_game_over ~game_id ~outcome in
+  let on_game_over ~game_id ~outcome =
+    game_ended := true;
+    fallback.on_game_over ~game_id ~outcome
+  in
   { name = agent_name
   ; on_seat_assigned
   ; decide

@@ -115,6 +115,7 @@ module Persisted_state : sig
     ; chat_messages : Chat_message.t list
     ; expected_outcome : Quadrille_protocol.Event.Game_outcome.t option
     ; round_mulligans : bool
+    ; face_down_id_encoding : Quadrille_pod.Replay_journal.Face_down_id_encoding.t option
     ; snapshot_step_count : int option
     ; snapshot_step_digest : string option
     ; snapshot_engine_event_count : int option

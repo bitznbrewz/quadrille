@@ -114,6 +114,14 @@ let compute_step_digest steps =
   |> Md5.to_hex
 ;;
 
+module Face_down_id_encoding = struct
+  type t =
+    | Physical_legacy
+    | Shared_card_allocator
+    | Disjoint_public_ids
+  [@@deriving sexp, compare, equal, yojson]
+end
+
 type t =
   { game_id : Ids.Game_id.t
   ; seed : int
@@ -123,6 +131,8 @@ type t =
   ; round_mulligans : bool [@default false] [@sexp_drop_default.equal] [@yojson.default false]
   ; public_face_down_ids : bool
       [@default false] [@sexp_drop_default.equal] [@yojson.default false]
+  ; face_down_id_encoding : Face_down_id_encoding.t option
+      [@sexp.default None] [@yojson.default None]
   ; extra_defs : (string * Cr_card_dsl.Card_def.t) list
       [@sexp.default []] [@yojson.default []]
   ; decks : (Seat.t * Deck.t) list
@@ -208,6 +218,7 @@ module Recorder = struct
     ; opening_mulligans = t.opening_mulligans
     ; round_mulligans = t.opening_mulligans
     ; public_face_down_ids = true
+    ; face_down_id_encoding = Some Face_down_id_encoding.Disjoint_public_ids
     ; extra_defs = Option.value extra_defs ~default:t.extra_defs
     ; decks = t.decks
     ; steps
@@ -549,7 +560,12 @@ let apply_recorded_step
     Error (sprintf "Step %d raised exception during replay: %s" idx (Exn.to_string exn))
 ;;
 
-let verify ?(check_invariants = true) (journal : t) : (Verify_report.t, string) Result.t =
+let verify_with_encoding
+      ?(check_invariants = true)
+      (encoding : Face_down_id_encoding.t)
+      (journal : t)
+  : (Verify_report.t, string) Result.t
+  =
   let extra_defs =
     List.fold journal.extra_defs ~init:String.Map.empty ~f:(fun acc (k, def) ->
       Map.set acc ~key:k ~data:def)
@@ -567,6 +583,16 @@ let verify ?(check_invariants = true) (journal : t) : (Verify_report.t, string) 
   with
   | Error err -> Error (sprintf "Failed to initialize Cr_engine for replay: %s" err)
   | Ok engine ->
+    Cr_engine.Inspect.set_public_id_allocator
+      engine
+      (match encoding with
+       | Shared_card_allocator -> `Shared_card_id
+       | Physical_legacy | Disjoint_public_ids -> `Disjoint);
+    let public_face_down_ids =
+      match encoding with
+      | Physical_legacy -> false
+      | Shared_card_allocator | Disjoint_public_ids -> true
+    in
     if check_invariants then Cr_engine.set_check_invariants engine true;
     let in_talk_window = ref false in
     let rec run_steps idx = function
@@ -575,7 +601,7 @@ let verify ?(check_invariants = true) (journal : t) : (Verify_report.t, string) 
         (match
            apply_recorded_step
              ~round_mulligans:journal.round_mulligans
-             ~public_face_down_ids:journal.public_face_down_ids
+             ~public_face_down_ids
              engine
              ~in_talk_window
              ~idx
@@ -683,6 +709,24 @@ let verify ?(check_invariants = true) (journal : t) : (Verify_report.t, string) 
                | exn ->
                  Error
                    (sprintf "Final Cr_engine invariant failed: %s" (Exn.to_string exn))))))
+;;
+
+let verify ?(check_invariants = true) (journal : t) : (Verify_report.t, string) Result.t =
+  match journal.face_down_id_encoding with
+  | Some encoding -> verify_with_encoding ~check_invariants encoding journal
+  | None ->
+    if journal.public_face_down_ids
+    then verify_with_encoding ~check_invariants Disjoint_public_ids journal
+    else (
+      (* Unversioned journals may come from pre-#09 physical combat IDs OR from the
+         intermediate shared next_card_id public-alias allocator. Try physical-legacy
+         first, and fall back to Shared_card_allocator if needed. *)
+      match verify_with_encoding ~check_invariants Physical_legacy journal with
+      | Ok _ as ok -> ok
+      | Error first_err ->
+        (match verify_with_encoding ~check_invariants Shared_card_allocator journal with
+         | Ok _ as ok -> ok
+         | Error _ -> Error first_err))
 ;;
 
 module Loaded_file = struct

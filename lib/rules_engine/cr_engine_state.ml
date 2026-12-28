@@ -1083,6 +1083,8 @@ type t =
       (Ids.Card_instance_id.t * Timestamp.t) Ids.Card_instance_id.Map.t
       [@sexp_drop_if Map.is_empty]
   ; mutable next_public_id : int [@sexp_drop_if fun n -> n = 1_000_000]
+  ; mutable public_id_allocator : [ `Disjoint | `Shared_card_id ]
+      [@sexp_drop_if function `Disjoint -> true | `Shared_card_id -> false]
   ; mutable extra_turns : Seat.t list
   ; mutable combats_started : int
   ; mutable extra_combats : pending_trigger option list
@@ -1233,8 +1235,17 @@ let obj_exn t id = Hashtbl.find_exn t.objects id
 let find_obj t id = Hashtbl.find t.objects id
 
 let assign_public_id t (obj : Cr_object.t) =
-  let pid = Ids.Card_instance_id.of_int t.next_public_id in
-  t.next_public_id <- t.next_public_id + 1;
+  let pid =
+    match t.public_id_allocator with
+    | `Disjoint ->
+      let id = Ids.Card_instance_id.of_int t.next_public_id in
+      t.next_public_id <- t.next_public_id + 1;
+      id
+    | `Shared_card_id ->
+      let id = t.next_card_id in
+      t.next_card_id <- Ids.Card_instance_id.succ id;
+      id
+  in
   obj.public_id <- Some pid;
   t.public_id_aliases <- Map.set t.public_id_aliases ~key:pid ~data:(obj.id, obj.timestamp)
 ;;
@@ -1295,7 +1306,10 @@ let format_object_for_viewer t ~viewer ?name id =
       (match find_obj t id with
        | Some obj ->
          if obj.face_down
-         then "Face-down creature"
+         then
+           if Zone.equal obj.zone Exile
+           then "Face-down card"
+           else "Face-down creature"
          else Cr_object.name obj
        | None -> "Permanent")
   in

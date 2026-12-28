@@ -152,7 +152,8 @@ module Inspect : sig
     -> 'a list
 
   (** O(1) monotonic revision count of emitted engine events. *)
-  val event_count : t -> int
+  val event_revision : t -> int
+  val set_public_id_allocator : t -> [ `Disjoint | `Shared_card_id ] -> unit
 
   val combat_attackers : t -> (Ids.Card_instance_id.t * Seat.t) list
   val combat_blockers : t -> (Ids.Card_instance_id.t * Ids.Card_instance_id.t) list

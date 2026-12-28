@@ -340,12 +340,11 @@ let pact_policy_bias_for_priority
                  && not (Set.mem coalitions s.controller) -> -0.45
           | _ -> 0.0)
        | None ->
-         (* Check board-wipe impact on protected allies *)
+         (* Check board-wipe impact on protected allies, including overloaded wipes. *)
          let is_wipe =
-           Option.exists oracle_opt ~f:(fun o ->
-             Bot_state_eval.Card_role.equal
-               (Bot_state_eval.Card_role.classify_oracle o)
-               Board_wipe)
+           Bot_state_eval.Card_role.equal
+             (Bot_state_eval.Card_role.classify_cast_choice ~oracle:oracle_opt ~card_name)
+             Board_wipe
          in
          if is_wipe
          then (

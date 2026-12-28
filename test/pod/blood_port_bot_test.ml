@@ -808,5 +808,365 @@ let%test_unit "#25: Shockland life-for-entry depends on castable play and forced
        ~header:"Steam Vents"
        ~min_choices:1
        ~max_choices:1
-       ~options:opts_forced)
+       ~options:opts_forced);
+  (* P2 #7: Steam Vents ([{U}]/[{R}]) with 0 existing mana and only Swords to Plowshares
+     ([{W}]) in hand cannot cast Swords — must choose "Enter tapped", NOT pay 2 life! *)
+  let swords = find_playgroup "Swords to Plowshares" in
+  let v_off_color = mk_hand_view [ swords ] in
+  [%test_eq: int list]
+    [ 0 ]
+    (Bot_planner.choose_options
+       v_off_color
+       ~header:"Steam Vents"
+       ~min_choices:1
+       ~max_choices:1
+       ~options:opts_normal)
+;;
+
+let%test_unit "Astra Review #3 bot & replay regressions: P1 #5 (Shared_card_allocator \
+               journal), P1 #6 (Damn Overload reservation), P2 #3 (stack creature \
+               roles), P2 #4 (fetch conditional target), P2 #5 (Vandalblast vs \
+               non-artifact), P2 #6 (projected shockland + pain life)"
+  =
+  let pod = playgroup_pod () in
+  (* 1. P1 #5: Unversioned Shared_card_allocator journal (9751750 generation) verifies
+        cleanly even with face-down Disguise combat blockers. *)
+  let eng_rec =
+    Cr_engine.create
+      ~game_id:(Ids.Game_id.of_int 801)
+      ~seed:79000
+      ~max_turns:4
+      ~enable_talk:false
+      ~opening_mulligans:false
+      ~decks:pod
+      ()
+    |> Result.ok_or_failwith
+  in
+  Cr_engine.Inspect.set_public_id_allocator eng_rec `Shared_card_id;
+  let recorder =
+    Replay_journal.Recorder.create
+      ~game_id:(Ids.Game_id.of_int 801)
+      ~seed:79000
+      ~max_turns:4
+      ~enable_talk:false
+      ~opening_mulligans:false
+      ~decks:pod
+      ()
+  in
+  let rec_act seat action =
+    let ok = Result.is_ok (Cr_engine.apply_action eng_rec seat action) in
+    Replay_journal.Recorder.record_action recorder ~seat ~action ~expected_ok:ok;
+    assert ok
+  in
+  let rec drive_to_end steps =
+    if steps >= 12
+    then ()
+    else (
+      match Cr_engine.advance eng_rec with
+      | Finished _ | Needs_talk _ -> ()
+      | Needs_decision { seat; prompt; _ } ->
+        let a = Cr_engine.fallback_action eng_rec prompt in
+        rec_act seat a;
+        drive_to_end (steps + 1))
+  in
+  drive_to_end 0;
+  let j_shared =
+    let base =
+      Replay_journal.Recorder.finalize ~events:(Cr_engine.events eng_rec) recorder
+    in
+    { base with public_face_down_ids = false; face_down_id_encoding = None }
+  in
+  assert (Result.is_ok (Replay_journal.verify ~check_invariants:true j_shared));
+  (* 2. P1 #6: Two Plains, three Swamps, Damn + Swords in hand, 6 opposing creatures ->
+     Damn [Overload] must NOT attach leave_open=[W] (which needs 3 white sources), so
+     engine accepts the chosen action cleanly! *)
+  let eng_damn =
+    Cr_engine.create
+      ~game_id:(Ids.Game_id.of_int 802)
+      ~seed:1
+      ~opening_mulligans:false
+      ~enable_talk:false
+      ~decks:pod
+      ()
+    |> Result.ok_or_failwith
+  in
+  let plains = find_playgroup "Plains" in
+  let swamp = find_playgroup "Swamp" in
+  let damn = find_playgroup "Damn" in
+  let swords = find_playgroup "Swords to Plowshares" in
+  let bears = find_playgroup "Bazaar Trader" in
+  Cr_engine.Inspect.set_phase eng_damn ~active:Seat_0 Precombat_main;
+  (* Clear Seat_0's hand and place only Damn + Swords, plus 2 Plains + 3 Swamps on board *)
+  List.iter (Cr_engine.Inspect.hand eng_damn Seat_0) ~f:(fun o ->
+    ignore
+      (Cr_engine.Inspect.put_in_graveyard
+         eng_damn
+         ~owner:Seat_0
+         (Cr_types.Cr_object.For_view.oracle o)
+       : Cr_types.Cr_object.t);
+    ignore o);
+  let eng_damn2 =
+    Cr_engine.create
+      ~game_id:(Ids.Game_id.of_int 803)
+      ~seed:1
+      ~opening_mulligans:false
+      ~enable_talk:false
+      ~decks:
+        (List.map pod ~f:(fun (s, (d : Deck.t)) ->
+           if Seat.equal s Seat_0
+           then s, { d with mainboard = List.init 99 ~f:(fun _ -> plains) }
+           else s, d))
+      ()
+    |> Result.ok_or_failwith
+  in
+  Cr_engine.Inspect.set_phase eng_damn2 ~active:Seat_0 Precombat_main;
+  ignore
+    (Cr_engine.Inspect.put_on_battlefield eng_damn2 ~owner:Seat_0 plains
+     : Cr_types.Cr_object.t);
+  ignore
+    (Cr_engine.Inspect.put_on_battlefield eng_damn2 ~owner:Seat_0 plains
+     : Cr_types.Cr_object.t);
+  ignore
+    (Cr_engine.Inspect.put_on_battlefield eng_damn2 ~owner:Seat_0 swamp
+     : Cr_types.Cr_object.t);
+  ignore
+    (Cr_engine.Inspect.put_on_battlefield eng_damn2 ~owner:Seat_0 swamp
+     : Cr_types.Cr_object.t);
+  ignore
+    (Cr_engine.Inspect.put_on_battlefield eng_damn2 ~owner:Seat_0 swamp
+     : Cr_types.Cr_object.t);
+  for _ = 1 to 6 do
+    ignore
+      (Cr_engine.Inspect.put_on_battlefield eng_damn2 ~owner:Seat_1 bears
+       : Cr_types.Cr_object.t)
+  done;
+  ignore
+    (Cr_engine.Inspect.put_in_hand eng_damn2 ~owner:Seat_0 damn : Cr_types.Cr_object.t);
+  ignore
+    (Cr_engine.Inspect.put_in_hand eng_damn2 ~owner:Seat_0 swords : Cr_types.Cr_object.t);
+  (* Mark land already played this turn so planner evaluates spells directly *)
+  (match advance_to_decision eng_damn2 with
+   | Seat_0, Priority choices ->
+     let view = Cr_engine.project_for_seat eng_damn2 Seat_0 in
+     let ledger = Table_talk.Social_ledger.empty ~self:Seat_0 in
+     let chosen = Bot_planner.choose_priority_action view ~ledger ~choices in
+     assert (Result.is_ok (Cr_engine.apply_action eng_damn2 Seat_0 chosen))
+   | _, p -> raise_s [%message "Expected Seat_0 Priority" (p : Action.Prompt_kind.t)]);
+  (* 3. P2 #3: Creature spells on stack classify as Creature_threat (matching hand!). *)
+  List.iter
+    [ "Bazaar Trader"
+    ; "Torrential Gearhulk"
+    ; "Coveted Falcon"
+    ; "Nelly Borca, Impulsive Accuser"
+    ; "Psychosis Crawler"
+    ]
+    ~f:(fun name ->
+      let def = Cr_card_dsl.lookup_by_name name |> Option.value_exn in
+      [%test_eq: Bot_state_eval.Card_role.t]
+        Creature_threat
+        (Bot_belief.For_testing.role_of_stack_spell def));
+  (* 4. P2 #4: Scalding Tarn with Mystic Sanctuary as sole target enters tapped on T1! *)
+  let tarn = find_playgroup "Scalding Tarn" in
+  let sanctuary = find_playgroup "Mystic Sanctuary" in
+  assert (
+    Bot_mulligan.For_testing.land_enters_tapped
+      ~deck_lands:[ sanctuary ]
+      ~controlled_lands:0
+      ~controlled_basic_types:[]
+      ~controlled_basic_land_count:0
+      ~num_alive_opponents:3
+      ~turn:1
+      tarn);
+  (* 5. P2 #5: Dawn's Truce with only Bazaar Trader (non-artifact) declines gift against
+     overloaded Vandalblast! *)
+  let v_vandal : View.Seat_view.t =
+    { game_id = Ids.Game_id.of_int 1
+    ; for_seat = Seat_0
+    ; turn = 4
+    ; active_seat = Seat_1
+    ; priority_seat = Seat_0
+    ; phase = Precombat_main
+    ; players =
+        List.map Seat.all ~f:(fun s ->
+          { View.Public_player_summary.seat = s
+          ; deck_name = "Test"
+          ; alive = true
+          ; life = 40
+          ; hand_count = 3
+          ; library_count = 60
+          ; graveyard_top = []
+          ; graveyard_top_cards = []
+          ; command_zone = []
+          ; commander_color_identity = [ W ]
+          ; has_commander_identity = true
+          ; commander_casts = []
+          ; emblems = []
+          ; rules_status = None
+          ; commander_damage_taken = []
+          ; open_mana_sources = 0
+          ; floating_mana = []
+          })
+    ; battlefield =
+        [ { instance_id = Ids.Card_instance_id.of_int 10
+          ; oracle = bears
+          ; owner = Seat_0
+          ; controller = Seat_0
+          ; tapped = false
+          ; prepared_spell = None
+          ; rules_status = None
+          ; summoning_sick = false
+          ; plus_one_counters = 0
+          ; damage_marked = 0
+          ; is_commander = false
+          ; is_token = false
+          ; evaluated_mana = None
+          }
+        ]
+    ; stack =
+        [ { stack_id = Ids.Stack_item_id.of_int 2
+          ; source_card_id = Ids.Card_instance_id.of_int 20
+          ; controller = Seat_0
+          ; owner = Some Seat_0
+          ; is_copy = false
+          ; is_commander = false
+          ; card_name = "Dawn's Truce"
+          ; oracle_text = ""
+          ; target = None
+          ; additional_targets = []
+          ; announcements = []
+          }
+        ; { stack_id = Ids.Stack_item_id.of_int 1
+          ; source_card_id = Ids.Card_instance_id.of_int 21
+          ; controller = Seat_1
+          ; owner = Some Seat_1
+          ; is_copy = false
+          ; is_commander = false
+          ; card_name = "Vandalblast"
+          ; oracle_text = ""
+          ; target = None
+          ; additional_targets = []
+          ; announcements = [ "Overload" ]
+          }
+        ]
+    ; my_hand = []
+    ; privately_revealed_to_me = []
+    ; revealed_card_zones = []
+    ; recent_talk = []
+    ; recent_public_log = []
+    }
+  in
+  [%test_eq: int list]
+    [ 0 ]
+    (Bot_planner.choose_options
+       v_vandal
+       ~header:"Promise a gift to an opponent?"
+       ~min_choices:1
+       ~max_choices:1
+       ~options:[ "No gift"; "Seat_1"; "Seat_2"; "Seat_3" ]);
+  (* 6. P2 #6: At 3 life, 2 colorless lands + 2 pay-1-life white sources + revealed Steam
+     Vents (2 life to enter untapped) + Fumigate needs 4 life -> wipe prob < 1.0! *)
+  let steam_vents = find_playgroup "Steam Vents" in
+  let fumigate = find_playgroup "Fumigate" in
+  let wastes : Card.Oracle_card.t =
+    { name = "Wastes"
+    ; mana_cost = Card.Mana_cost.zero
+    ; types = [ Land ]
+    ; is_legendary = false
+    ; color_identity = []
+    ; oracle_text = "{T}: Add {C}."
+    ; power = None
+    ; toughness = None
+    ; keywords = []
+    ; effect_spec = Basic_or_dual_land []
+    }
+  in
+  let pay_w_cap =
+    [ Card.Mana_capability.Choice
+        { colors = [ W ]
+        ; colorless = false
+        ; amount = 1
+        ; activation_generic = 0
+        ; life_cost = 1
+        ; sacrifice_self = false
+        }
+    ]
+  in
+  let colorless_cap =
+    [ Card.Mana_capability.Choice
+        { colors = []
+        ; colorless = true
+        ; amount = 1
+        ; activation_generic = 0
+        ; life_cost = 0
+        ; sacrifice_self = false
+        }
+    ]
+  in
+  let mk_perm id oracle caps =
+    { Card.Permanent_view.instance_id = Ids.Card_instance_id.of_int id
+    ; oracle
+    ; owner = Seat_1
+    ; controller = Seat_1
+    ; tapped = false
+    ; prepared_spell = None
+    ; rules_status = None
+    ; summoning_sick = false
+    ; plus_one_counters = 0
+    ; damage_marked = 0
+    ; is_commander = false
+    ; is_token = false
+    ; evaluated_mana = Some caps
+    }
+  in
+  let mk_life_view life : View.Seat_view.t =
+    { game_id = Ids.Game_id.of_int 1
+    ; for_seat = Seat_0
+    ; turn = 5
+    ; active_seat = Seat_0
+    ; priority_seat = Seat_0
+    ; phase = Precombat_main
+    ; players =
+        List.map Seat.all ~f:(fun s ->
+          { View.Public_player_summary.seat = s
+          ; deck_name = "Test"
+          ; alive = true
+          ; life = (if Seat.equal s Seat_1 then life else 40)
+          ; hand_count = (if Seat.equal s Seat_1 then 2 else 0)
+          ; library_count = (if Seat.equal s Seat_1 then 0 else 60)
+          ; graveyard_top = []
+          ; graveyard_top_cards = []
+          ; command_zone = []
+          ; commander_color_identity = [ W; U; R ]
+          ; has_commander_identity = true
+          ; commander_casts = []
+          ; emblems = []
+          ; rules_status = None
+          ; commander_damage_taken = []
+          ; open_mana_sources = (if Seat.equal s Seat_1 then 4 else 0)
+          ; floating_mana = []
+          })
+    ; battlefield =
+        [ mk_perm 1 wastes colorless_cap
+        ; mk_perm 2 wastes colorless_cap
+        ; mk_perm 3 wastes pay_w_cap
+        ; mk_perm 4 wastes pay_w_cap
+        ]
+    ; stack = []
+    ; my_hand = []
+    ; privately_revealed_to_me =
+        [ Seat_1, { instance_id = Ids.Card_instance_id.of_int 50; oracle = steam_vents }
+        ; Seat_1, { instance_id = Ids.Card_instance_id.of_int 51; oracle = fumigate }
+        ]
+    ; revealed_card_zones =
+        [ Ids.Card_instance_id.of_int 50, View.Revealed_zone.Hand
+        ; Ids.Card_instance_id.of_int 51, View.Revealed_zone.Hand
+        ]
+    ; recent_talk = []
+    ; recent_public_log = []
+    }
+  in
+  let opp_at_3 = Map.find_exn (Bot_belief.infer (mk_life_view 3)).opponents Seat_1 in
+  let opp_at_4 = Map.find_exn (Bot_belief.infer (mk_life_view 4)).opponents Seat_1 in
+  assert (Float.(opp_at_3.p_board_wipe_next_turn = 0.0));
+  assert (Float.(opp_at_4.p_board_wipe_next_turn = 1.0))
 ;;

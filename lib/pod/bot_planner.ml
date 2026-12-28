@@ -266,9 +266,99 @@ let can_match_pips_to_sources
     !all_matched)
 ;;
 
+let colored_pips_of_cr_cost (cost : Quadrille_rules.Cr_types.Cr_mana_cost.t)
+  : Card.Color.t list
+  =
+  cost.colored @ List.map cost.hybrid ~f:fst
+;;
+
+(* Resolve the colored mana pips for the ACTUAL selected casting mode/face indicated by
+   [card_name] (e.g. "Damn [Overload]" needs {W}{W}, not printed {B}{B}; "[Disguise]"
+   needs zero colored pips; "[Turn face up]" needs the disguise turn-up cost; "[Kicked]"
+   adds kicker pips; split/adventure/MDFC faces use their alternate face's cost). *)
+let casting_colored_pips ~(oracle : Card.Oracle_card.t) ~(card_name : string)
+  : Card.Color.t list
+  =
+  let nl = String.lowercase card_name in
+  if contains_sub nl ~sub:"[disguise]"
+  then []
+  else (
+    match Quadrille_rules.Cr_card_dsl.lookup_by_name oracle.name with
+    | None -> oracle.mana_cost.colored
+    | Some def ->
+      let base_pips =
+        if contains_sub nl ~sub:"turn face up"
+        then (
+          match def.faces with
+          | Disguisable { turn_up_cost; _ } -> colored_pips_of_cr_cost turn_up_cost
+          | Single | Transforming _ | Split _ | Modal_spell _ | Adventure _ | Prepare _
+          | Modal_land _ -> oracle.mana_cost.colored)
+        else if contains_sub nl ~sub:"[overload]"
+        then
+          List.find_map def.alt_costs ~f:(function
+            | Quadrille_rules.Cr_card_dsl.Alt_cost.Overload { cost; _ } ->
+              Some (colored_pips_of_cr_cost cost)
+            | Flashback _ | Suspend _ | Foretell _ | Warp _ | Disguise _
+            | Free_if_commander | Without_paying_mana_cost | For_mana _
+            | Bolas_citadel_life -> None)
+          |> Option.value ~default:oracle.mana_cost.colored
+        else if contains_sub nl ~sub:"[flashback]"
+        then
+          List.find_map def.alt_costs ~f:(function
+            | Quadrille_rules.Cr_card_dsl.Alt_cost.Flashback cost ->
+              Some (colored_pips_of_cr_cost cost)
+            | Overload _ | Suspend _ | Foretell _ | Warp _ | Disguise _
+            | Free_if_commander | Without_paying_mana_cost | For_mana _
+            | Bolas_citadel_life -> None)
+          |> Option.value ~default:oracle.mana_cost.colored
+        else if contains_sub nl ~sub:"[foretold]"
+        then
+          List.find_map def.alt_costs ~f:(function
+            | Quadrille_rules.Cr_card_dsl.Alt_cost.Foretell cost ->
+              Some (colored_pips_of_cr_cost cost)
+            | Overload _ | Flashback _ | Suspend _ | Warp _ | Disguise _
+            | Free_if_commander | Without_paying_mana_cost | For_mana _
+            | Bolas_citadel_life -> None)
+          |> Option.value ~default:oracle.mana_cost.colored
+        else if contains_sub nl ~sub:"[warp]"
+        then
+          List.find_map def.alt_costs ~f:(function
+            | Quadrille_rules.Cr_card_dsl.Alt_cost.Warp cost ->
+              Some (colored_pips_of_cr_cost cost)
+            | Overload _ | Flashback _ | Suspend _ | Foretell _ | Disguise _
+            | Free_if_commander | Without_paying_mana_cost | For_mana _
+            | Bolas_citadel_life -> None)
+          |> Option.value ~default:oracle.mana_cost.colored
+        else (
+          match Quadrille_rules.Cr_card_dsl.Face_def.back_spell def.faces with
+          | Some sp when contains_sub nl ~sub:(String.lowercase sp.name) ->
+            colored_pips_of_cr_cost sp.mana_cost
+          | _ -> oracle.mana_cost.colored)
+      in
+      let extra_pips =
+        if contains_sub nl ~sub:"[kicked]"
+        then
+          List.concat_map def.additional_costs ~f:(function
+            | Quadrille_rules.Cr_card_dsl.Additional_cost.Kicker cost ->
+              colored_pips_of_cr_cost cost
+            | Offspring _ | Pay_life_or_discard _ | Discard_card | Pay_x_life
+            | Retrace_discard_land | Sacrifice_for_reduction _ -> [])
+        else if contains_sub nl ~sub:"[offspring]"
+        then
+          List.concat_map def.additional_costs ~f:(function
+            | Quadrille_rules.Cr_card_dsl.Additional_cost.Offspring cost ->
+              colored_pips_of_cr_cost cost
+            | Kicker _ | Pay_life_or_discard _ | Discard_card | Pay_x_life
+            | Retrace_discard_land | Sacrifice_for_reduction _ -> [])
+        else []
+      in
+      base_pips @ extra_pips)
+;;
+
 let can_afford_with_reservation
   (view : View.Seat_view.t)
   ~(spell_oracle : Card.Oracle_card.t)
+  ~(card_name : string)
   ~effective_mana_value
   ~(reserve_colors : Card.Color.t list)
   ~reserve_mv
@@ -277,7 +367,10 @@ let can_afford_with_reservation
   then false
   else (
     let sources = Array.of_list (simple_untapped_mana_sources view) in
-    let spell_pips = List.map spell_oracle.mana_cost.colored ~f:(fun c -> c, false) in
+    let spell_pips =
+      List.map (casting_colored_pips ~oracle:spell_oracle ~card_name) ~f:(fun c ->
+        c, false)
+    in
     let res_pips = List.map reserve_colors ~f:(fun c -> c, true) in
     let pips = Array.of_list (spell_pips @ res_pips) in
     let total_needed =
@@ -844,11 +937,12 @@ let best_main_phase_plan_first_action
           ~init:Ids.Card_instance_id.Map.empty
           ~f:(fun acc (idx, choice, sc) ->
             match choice with
-            | Cast_spell { card_id; effective_mana_value; _ }
+            | Cast_spell { card_id; card_name; effective_mana_value; _ }
               when Float.(sc > 0.0) && effective_mana_value <= open_mana + 2 ->
               let oracle_opt = oracle_for_choice view card_id in
               let colored_pips =
-                Option.value_map oracle_opt ~default:[] ~f:(fun o -> o.mana_cost.colored)
+                Option.value_map oracle_opt ~default:[] ~f:(fun o ->
+                  casting_colored_pips ~oracle:o ~card_name)
               in
               let immediate_ramp =
                 match oracle_opt with
@@ -1022,6 +1116,7 @@ let choose_priority_action
                 && can_afford_with_reservation
                      view
                      ~spell_oracle:o
+                     ~card_name
                      ~effective_mana_value
                      ~reserve_colors
                      ~reserve_mv
@@ -1164,80 +1259,214 @@ let score_card_keep_value (view : View.Seat_view.t) (o : Card.Oracle_card.t) =
 ;;
 
 let dawns_truce_needs_indestructible (view : View.Seat_view.t) : bool =
-  let my_bf =
-    List.filter view.battlefield ~f:(fun p -> Seat.equal p.controller view.for_seat)
-  in
-  let my_vulnerable_creatures =
-    List.exists my_bf ~f:(fun p ->
-      Card.Oracle_card.is_creature p.oracle
+  let my_vulnerable =
+    List.filter view.battlefield ~f:(fun p ->
+      Seat.equal p.controller view.for_seat
       && not (Bot_state_eval.Combat_abilities.of_permanent p).indestructible)
   in
-  let my_vulnerable_nonlands =
-    List.exists my_bf ~f:(fun p ->
-      (not (Card.Oracle_card.is_land p.oracle))
-      && not (Bot_state_eval.Combat_abilities.of_permanent p).indestructible)
-  in
-  if not my_vulnerable_nonlands
+  if List.is_empty my_vulnerable
   then false
   else (
-    let filter_hits_my_board (f : Quadrille_rules.Cr_types.Object_filter.t) =
-      match f with
-      | Has_type Creature -> my_vulnerable_creatures
-      | And fs
-        when List.exists fs ~f:(function
-               | Quadrille_rules.Cr_types.Object_filter.Has_type Creature -> true
-               | _ -> false) -> my_vulnerable_creatures
-      | _ -> my_vulnerable_nonlands
+    let my_vulnerable_nonlands =
+      List.filter my_vulnerable ~f:(fun p -> not (Card.Oracle_card.is_land p.oracle))
     in
-    let rec core_saved_by_indestructible (ce : Quadrille_rules.Cr_card_dsl.Core_effect.t) =
-      match ce with
-      | Move_matching { from_zone = `Battlefield; destination = Destroy _; filter } ->
-        filter_hits_my_board filter
-      | Deal_damage_each { objects = Some filter; _ } -> filter_hits_my_board filter
-      | Sequence xs -> List.exists xs ~f:core_saved_by_indestructible
-      | May e -> core_saved_by_indestructible e
-      | If { then_; else_; _ } ->
-        core_saved_by_indestructible then_ || core_saved_by_indestructible else_
-      | Modal { modes; _ } ->
-        List.exists modes ~f:(fun (_, e) -> core_saved_by_indestructible e)
-      | Choose_in_turn { choices; _ } ->
-        List.exists choices ~f:(fun (_, e) -> core_saved_by_indestructible e)
-      | _ -> false
-    in
-    let effect_saved_by_indestructible (eff : Quadrille_rules.Cr_card_dsl.Effect.t) =
-      match eff with
-      | Core ce -> core_saved_by_indestructible ce
-      | Special Starfall_invocation -> my_vulnerable_creatures
-      | Special Promise_of_loyalty -> false
-      | Special _ -> false
-    in
-    let underneath =
-      match view.stack with
-      | top :: rest when String.equal top.card_name "Dawn's Truce" -> rest
-      | items -> items
-    in
-    List.exists underneath ~f:(fun (item : View.Stack_entry_view.t) ->
-      let overloaded =
-        contains_sub
-          (String.lowercase (View.Stack_entry_view.label item))
-          ~sub:"overload"
+    if List.is_empty my_vulnerable_nonlands
+    then false
+    else (
+      let rec perm_matches_filter
+        ~spell_controller
+        (p : Card.Permanent_view.t)
+        (f : Quadrille_rules.Cr_types.Object_filter.t)
+        : bool
+        =
+        match f with
+        | Any | Permanent -> true
+        | Has_type typ -> List.mem p.oracle.types typ ~equal:Card.Card_type.equal
+        | Legendary -> p.oracle.is_legendary
+        | Token -> p.is_token
+        | Tapped -> p.tapped
+        | Planeswalker ->
+          Option.exists
+            (Quadrille_rules.Cr_card_dsl.lookup_by_name p.oracle.name)
+            ~f:(fun d -> d.is_planeswalker)
+        | Colorless -> List.is_empty p.oracle.color_identity
+        | Has_color c -> List.mem p.oracle.color_identity c ~equal:Card.Color.equal
+        | Controlled_by You -> Seat.equal spell_controller view.for_seat
+        | Controlled_by Opponent -> not (Seat.equal spell_controller view.for_seat)
+        | Controlled_by (Seat s) -> Seat.equal s view.for_seat
+        | Controlled_by Active_player -> Seat.equal view.active_seat view.for_seat
+        | Controlled_by (Any | Owner | Affected_player | Dealt_damage_this_turn) -> true
+        | Owned_by You -> Seat.equal p.owner spell_controller
+        | Owned_by Opponent -> not (Seat.equal p.owner spell_controller)
+        | Owned_by (Seat s) -> Seat.equal p.owner s
+        | Owned_by (Any | Owner | Active_player | Affected_player | Dealt_damage_this_turn) ->
+          true
+        | Named n -> String.equal p.oracle.name n
+        | Power (cmp, Const n) ->
+          let pw = Card.Permanent_view.effective_power p in
+          (match cmp with
+           | Eq -> pw = n
+           | Ne -> pw <> n
+           | Lt -> pw < n
+           | Le -> pw <= n
+           | Gt -> pw > n
+           | Ge -> pw >= n)
+        | Toughness (cmp, Const n) ->
+          let tg = Card.Permanent_view.effective_toughness p in
+          (match cmp with
+           | Eq -> tg = n
+           | Ne -> tg <> n
+           | Lt -> tg < n
+           | Le -> tg <= n
+           | Gt -> tg > n
+           | Ge -> tg >= n)
+        | Mana_value (cmp, Const n) ->
+          let mv = Card.Oracle_card.mana_value p.oracle in
+          (match cmp with
+           | Eq -> mv = n
+           | Ne -> mv <> n
+           | Lt -> mv < n
+           | Le -> mv <= n
+           | Gt -> mv > n
+           | Ge -> mv >= n)
+        | And fs -> List.for_all fs ~f:(perm_matches_filter ~spell_controller p)
+        | Or fs -> List.exists fs ~f:(perm_matches_filter ~spell_controller p)
+        | Not inner -> not (perm_matches_filter ~spell_controller p inner)
+        | Specific id -> Ids.Card_instance_id.equal p.instance_id id
+        | Resolved_group grp -> Map.mem grp p.instance_id
+        | Self | Attached_to_source | Paired_with_source | In_zone _ | Has_subtype _
+        | Has_basic_land_type _ | Monocolored | Basic | Historic | Attacking
+        | Attacked_this_turn | Prepared | Damaged_by_source_this_turn
+        | Phased_by_source | Dealt_damage_this_turn | Suspected | Has_counter _
+        | Has_keyword _ | Power _ | Toughness _ | Mana_value _ -> true
       in
-      match Quadrille_rules.Cr_card_dsl.lookup_by_name item.card_name with
-      | Some def ->
-        if overloaded
-        then
-          List.exists def.alt_costs ~f:(function
-            | Quadrille_rules.Cr_card_dsl.Alt_cost.Overload { body; _ } ->
-              effect_saved_by_indestructible
-                (Quadrille_rules.Cr_card_dsl.Untargeted_effect.body body)
-            | _ -> false)
-        else (
-          match def.spell with
-          | Resolve eff -> effect_saved_by_indestructible eff
-          | Permanent_aura _ -> false)
-      | None ->
-        let txt = String.lowercase item.oracle_text in
-        contains_sub txt ~sub:"destroy all"))
+      let filter_hits_my_board ~spell_controller filter =
+        List.exists my_vulnerable_nonlands ~f:(fun p ->
+          perm_matches_filter ~spell_controller p filter)
+      in
+      let damage_hits_my_board ~spell_controller filter amount =
+        List.exists my_vulnerable_nonlands ~f:(fun p ->
+          perm_matches_filter ~spell_controller p filter
+          &&
+          match amount with
+          | Quadrille_rules.Cr_types.Object_filter.Const dmg ->
+            Card.Oracle_card.is_creature p.oracle
+            && dmg >= Int.max 1 (Card.Permanent_view.effective_toughness p - p.damage_marked)
+          | _ -> true)
+      in
+      let rec core_saved_by_indestructible
+        ~spell_controller
+        ~announcements
+        (ce : Quadrille_rules.Cr_card_dsl.Core_effect.t)
+        =
+        match ce with
+        | Move_matching { from_zone = `Battlefield; destination = Destroy _; filter } ->
+          filter_hits_my_board ~spell_controller filter
+        | Deal_damage_each { objects = Some filter; amount; _ } ->
+          damage_hits_my_board ~spell_controller filter amount
+        | Sequence xs ->
+          List.exists xs ~f:(core_saved_by_indestructible ~spell_controller ~announcements)
+        | May e -> core_saved_by_indestructible ~spell_controller ~announcements e
+        | Up_to_one_target { chosen; declined; _ } ->
+          core_saved_by_indestructible ~spell_controller ~announcements chosen
+          || core_saved_by_indestructible ~spell_controller ~announcements declined
+        | If { then_; else_; _ } ->
+          core_saved_by_indestructible ~spell_controller ~announcements then_
+          || core_saved_by_indestructible ~spell_controller ~announcements else_
+        | Modal { modes; _ } ->
+          let chosen_modes =
+            if List.is_empty announcements
+            then modes
+            else (
+              let matching =
+                List.filter modes ~f:(fun (lbl, _) ->
+                  List.exists announcements ~f:(fun ann ->
+                    contains_sub (String.lowercase ann) ~sub:(String.lowercase lbl)))
+              in
+              if List.is_empty matching then modes else matching)
+          in
+          List.exists chosen_modes ~f:(fun (_, e) ->
+            core_saved_by_indestructible ~spell_controller ~announcements e)
+        | Choose_in_turn { choices; _ } ->
+          List.exists choices ~f:(fun (_, e) ->
+            core_saved_by_indestructible ~spell_controller ~announcements e)
+        | Nop | Require_target _ | Draw _ | Discard _ | Mill _ | Gain_life _ | Lose_life _
+        | Deal_damage _ | Deal_damage_each { objects = None; _ } | Move_object _
+        | Move_matching _ | Choose_cards _ | Sacrifice_choice _ | Counter_spell _
+        | Create_token _ | Create_copy _ | Search_library _ | Exile_impulse _
+        | Grant_play_permission _ | Schedule_delayed_trigger _ | Counters _ | Set_status _
+        | Apply_continuous _ | Change_control _ | Attach_self _ | Add_mana _
+        | Copy_spell _ | Prevent _ | Reflexive_sacrifice _ | Extra _
+        | Grant_next_cast_keyword _ | Win_game _ | Randomize _ | Player_rule _ | Look_at _
+        | Cast_now _ | Redirect _ | Transform _ | Pair _ -> false
+      in
+      let effect_saved_by_indestructible
+        ~spell_controller
+        ~announcements
+        (eff : Quadrille_rules.Cr_card_dsl.Effect.t)
+        =
+        match eff with
+        | Core ce -> core_saved_by_indestructible ~spell_controller ~announcements ce
+        | Special Starfall_invocation ->
+          List.exists my_vulnerable_nonlands ~f:(fun p ->
+            Card.Oracle_card.is_creature p.oracle)
+        | Special
+            ( Approach_of_the_second_sun
+            | Gifts_ungiven
+            | Chaos_warp
+            | Tunnel_of_love
+            | Reins_of_power
+            | Promise_of_loyalty
+            | Teferis_protection
+            | Minds_aglow
+            | Grasp_of_fate_etb
+            | Falcon_give
+            | Deathmark
+            | Oath_land
+            | Expressive_iteration
+            | Kwain_activate
+            | Nahiri_soldier
+            | Sorin_steal
+            | Clever_concealment
+            | Dawns_truce
+            | Torrential_gearhulk_etb
+            | Tezzeret_ultimate
+            | Nelly_borca_attack ) -> false
+      in
+      let underneath =
+        match view.stack with
+        | top :: rest when String.equal top.card_name "Dawn's Truce" -> rest
+        | items -> items
+      in
+      List.exists underneath ~f:(fun (item : View.Stack_entry_view.t) ->
+        let spell_controller = item.controller in
+        let announcements = item.announcements in
+        let overloaded =
+          contains_sub
+            (String.lowercase (View.Stack_entry_view.label item))
+            ~sub:"overload"
+        in
+        match Quadrille_rules.Cr_card_dsl.lookup_by_name item.card_name with
+        | Some def ->
+          if overloaded
+          then
+            List.exists def.alt_costs ~f:(function
+              | Quadrille_rules.Cr_card_dsl.Alt_cost.Overload { body; _ } ->
+                effect_saved_by_indestructible
+                  ~spell_controller
+                  ~announcements
+                  (Quadrille_rules.Cr_card_dsl.Untargeted_effect.body body)
+              | Flashback _ | Suspend _ | Foretell _ | Warp _ | Disguise _
+              | Free_if_commander | Without_paying_mana_cost | For_mana _
+              | Bolas_citadel_life -> false)
+          else (
+            match def.spell with
+            | Resolve eff ->
+              effect_saved_by_indestructible ~spell_controller ~announcements eff
+            | Permanent_aura _ -> false)
+        | None ->
+          let txt = String.lowercase item.oracle_text in
+          contains_sub txt ~sub:"destroy all")))
 ;;
 
 let parse_seat_from_option (ol : string) : Seat.t option =
@@ -1249,22 +1478,60 @@ let parse_seat_from_option (ol : string) : Seat.t option =
     || contains_sub ol ~sub:(sprintf "player %d" (idx + 1)))
 ;;
 
-let has_immediate_play_for_extra_mana (view : View.Seat_view.t) : bool =
-  let open_mana = my_open_mana view in
-  let target_mana = open_mana + 1 in
+let entering_land_source_from_header (header : string) : simple_mana_source =
+  let candidate_name =
+    match String.substr_index header ~pattern:"—" with
+    | Some idx -> String.strip (String.prefix header idx)
+    | None -> String.strip header
+  in
+  let colors_of_def (def : Quadrille_rules.Cr_card_dsl.Card_def.t) =
+    let from_subtypes =
+      List.filter_map def.subtypes ~f:(function
+        | Quadrille_rules.Cr_types.Subtype.Basic blt ->
+          Some (Quadrille_rules.Cr_types.Basic_land_type.color blt)
+        | _ -> None)
+    in
+    let from_abilities =
+      List.concat_map def.mana_abilities ~f:(function
+        | Quadrille_rules.Cr_card_dsl.Mana_ability_spec.Simple_colors cs -> cs
+        | Pain cs | Horizon cs | Produce_colors { colors = cs; _ } | Tainted { colors = cs; _ }
+        | Colored_amount { colors = cs; _ } -> cs
+        | Signet (a, b) | Fixed_pair (a, b) | Filter (a, b) -> [ a; b ]
+        | Verge { always; conditional; _ } -> [ always; conditional ]
+        | Any_color | Chosen_color | Command_tower | Commander_color_scry _ | Exotic_orchard
+        | Forbidden_orchard | River_of_tears | Spire_of_industry | Treasure_sac
+        | Colors_among _ | Vivi_power_mana -> Card.Color.all
+        | Counted (Color c, _) | Restricted (Color c, _) -> [ c ]
+        | Colorless _ | Counted (Colorless, _) | Restricted (Colorless, _) -> [])
+    in
+    List.dedup_and_sort (from_subtypes @ from_abilities) ~compare:Card.Color.compare
+  in
+  match Quadrille_rules.Cr_card_dsl.lookup_by_name candidate_name with
+  | Some def ->
+    let colors = colors_of_def def in
+    { colors; amount = 1; reservable_standalone = not (List.is_empty colors) }
+  | None ->
+    { colors = Card.Color.all; amount = 1; reservable_standalone = true }
+;;
+
+let has_immediate_play_for_extra_mana ~header (view : View.Seat_view.t) : bool =
+  let base_sources = simple_untapped_mana_sources view in
+  let extra_source = entering_land_source_from_header header in
+  let without_extra = Array.of_list base_sources in
+  let with_extra = Array.of_list (extra_source :: base_sources) in
   let is_my_main =
     Seat.equal view.active_seat view.for_seat && Phase.is_main view.phase
   in
-  let hand_mvs =
+  let hand_plays =
     List.filter_map view.my_hand ~f:(fun c ->
       let o = c.oracle in
       if Card.Oracle_card.is_land o
       then None
       else if is_my_main || Card.Oracle_card.is_instant_speed o
-      then Some (Card.Oracle_card.mana_value o)
+      then Some (Card.Oracle_card.mana_value o, o.mana_cost.colored)
       else None)
   in
-  let cmd_mvs =
+  let cmd_plays =
     if not is_my_main
     then []
     else (
@@ -1276,17 +1543,30 @@ let has_immediate_play_for_extra_mana (view : View.Seat_view.t) : bool =
             List.Assoc.find me.commander_casts c.oracle.name ~equal:String.equal
             |> Option.value ~default:0
           in
-          Card.Oracle_card.mana_value c.oracle + (casts * 2)))
+          Card.Oracle_card.mana_value c.oracle + (casts * 2), c.oracle.mana_cost.colored))
   in
-  let all_mvs = hand_mvs @ cmd_mvs in
-  let single_hit = List.exists all_mvs ~f:(fun mv -> mv = target_mana) in
+  let all_plays = hand_plays @ cmd_plays in
+  let can_cast sources mv colored =
+    let pips = Array.of_list (List.map colored ~f:(fun col -> col, false)) in
+    can_match_pips_to_sources sources pips ~total_mana_needed:mv
+  in
+  let newly_enabled mv colored =
+    mv > 0
+    && can_cast with_extra mv colored
+    && not (can_cast without_extra mv colored)
+  in
+  let single_hit =
+    List.exists all_plays ~f:(fun (mv, cols) -> newly_enabled mv cols)
+  in
   let pair_hit =
     let rec check_pairs = function
       | [] -> false
-      | a :: rest ->
-        List.exists rest ~f:(fun b -> a + b = target_mana) || check_pairs rest
+      | (mv_a, cols_a) :: rest ->
+        List.exists rest ~f:(fun (mv_b, cols_b) ->
+          newly_enabled (mv_a + mv_b) (cols_a @ cols_b))
+        || check_pairs rest
     in
-    check_pairs all_mvs
+    check_pairs all_plays
   in
   single_hit || pair_hit
 ;;
@@ -1392,7 +1672,7 @@ let choose_options (view : View.Seat_view.t) ~header ~min_choices ~max_choices ~
               then
                 if life_cost <= 3
                    && remaining >= 12
-                   && has_immediate_play_for_extra_mana view
+                   && has_immediate_play_for_extra_mana ~header view
                 then [ pay_i ]
                 else [ dec_i ]
               else if life_cost <= 3 && remaining >= 12

@@ -126,7 +126,7 @@ let rec choose_independent_target t (item : stack_item) (modes : S.modes) first 
   | [ target ] -> bind_independent_target t item modes first target
   | _ ->
     choose_one t item.controller ("Choose a target — " ^ label)
-      (List.map candidates ~f:(Cr_engine_copies.describe t))
+      (List.map candidates ~f:(Cr_engine_copies.describe t ~viewer:(Some item.controller)))
       (Stack_choice (Independent_target (item, modes, first, candidates)))
 
 and bind_independent_target t item modes first target =
@@ -185,10 +185,7 @@ let choose_mode_targets t (item : stack_item) (modes : S.modes) presented indice
     then (
       let describe = function
         | Action.Target.Permanent id ->
-          sprintf
-            "%s (#%d)"
-            (Cr_object.name (obj_exn t id))
-            (Ids.Card_instance_id.to_int id)
+          format_object_for_viewer t ~viewer:(Some seat) id
         | Player s -> Seat.to_string s
         | Stack_item sid ->
           let item =
@@ -202,7 +199,9 @@ let choose_mode_targets t (item : stack_item) (modes : S.modes) presented indice
               match item.target with
               | Some (Player seat) -> " targeting " ^ Seat.to_string seat
               | Some (Permanent id) ->
-                sprintf " targeting #%d" (Ids.Card_instance_id.to_int id)
+                sprintf
+                  " targeting #%d"
+                  (Ids.Card_instance_id.to_int (projected_id t ~viewer:(Some seat) id))
               | Some (Stack_item id) ->
                 sprintf " targeting stack #%d" (Ids.Stack_item_id.to_int id)
               | None -> ""
@@ -620,6 +619,7 @@ let finish_cast_spell t ~seat ~(plan : Dsl.Cast_plan.t) ~leave_open ~sacrifices 
           ~data:(casts_from_command p obj.id + 1);
       obj.cast_from_hand <- Zone.equal from_zone Hand;
       remove_from_zone t obj;
+      retire_public_id t obj;
       obj.zone <- Stack;
       obj.face_down <- false;
       obj.counters <- Counter_kind.Map.empty;
@@ -1377,7 +1377,11 @@ let resolve_top_of_stack t =
                           let label =
                             match target with
                             | None -> "Cast " ^ face.oracle.name
-                            | Some (Permanent id) -> Cr_object.physical_name (obj_exn t id)
+                            | Some (Permanent id) ->
+                              let obj = obj_exn t id in
+                              if obj.face_down
+                              then format_object_for_viewer t ~viewer:(Some item.controller) id
+                              else Cr_object.physical_name obj
                             | Some (Player s) -> Seat.to_string s
                             | Some (Stack_item id) -> "Stack #" ^ Ids.Stack_item_id.to_string id
                           in

@@ -1032,6 +1032,7 @@ type t =
   ; mutable departed_tokens : Ids.Card_instance_id.t list
   ; mutable public_id_aliases : (Ids.Card_instance_id.t * Timestamp.t) Ids.Card_instance_id.Map.t
   ; mutable next_public_id : int
+  ; mutable public_id_allocator : [ `Disjoint | `Shared_card_id ]
   ; mutable extra_turns : Seat.t list
   ; mutable combats_started : int
   ; mutable extra_combats : pending_trigger option list

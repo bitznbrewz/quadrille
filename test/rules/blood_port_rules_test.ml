@@ -698,3 +698,374 @@ let%test_unit "Astra Review #2 regressions: transferred disguised Falcon (P1 #1/
   (* Base power 1 + 1 matching Psychosis Crawler (hand size 7 >= 2) in graveyard = 2! *)
   [%test_eq: int] 2 gy_ev_check
 ;;
+
+let%test_unit "Astra Review #3 regressions: P1 #1 (Abrade/Gearhulk/Nelly disclosure), P1 \
+               #2 (Foretell opaque IDs), P1 #3 (suspended continuation & Ward trigger \
+               remapping), P1 #4 (Overrun Resolved_group), and P2 #8 (nested graveyard \
+               CDA)"
+  =
+  (* 1. P1 #1 + P1 #3: Abrade modal target menu shows public ID (#1000000), not physical
+        ID; AND selecting the same modal option in determinized engine targets Falcon and
+        triggers Ward identically to live! *)
+  let t1 = engine () in
+  Cr_engine.set_check_invariants t1 true;
+  let falcon = I.put_in_hand t1 ~owner:Seat_0 (find_playgroup "Coveted Falcon") in
+  let abrade = I.put_in_hand t1 ~owner:Seat_1 (from_catalog "Abrade") in
+  I.add_mana t1 Seat_0 Colorless 3;
+  A.activate t1 falcon "Disguise";
+  settle t1;
+  let pub_id = I.public_id_for_viewer t1 ~viewer:(Some Seat_1) falcon.id in
+  let pub_num = Ids.Card_instance_id.to_int pub_id in
+  let phys_num = Ids.Card_instance_id.to_int falcon.id in
+  assert (pub_num >= 1_000_000);
+  (* Add a second creature so Abrade presents a multi-target modal menu *)
+  ignore
+    (I.put_on_battlefield t1 ~owner:Seat_2 (from_catalog "Grizzly Bears") : Cr_object.t);
+  I.add_mana t1 Seat_1 (Color R) 1;
+  I.add_mana t1 Seat_1 Colorless 1;
+  I.set_hold_priority t1 Seat_1 true;
+  ignore (priority t1 Seat_0 : Action.Legal_choice.t list);
+  act t1 Seat_0 (Pass { standing_yield = None });
+  let c1 = priority t1 Seat_1 in
+  let abrade_idx =
+    Cr_rules_test.find_choice_idx c1 ~f:(function
+      | Cast_spell { card_id; _ } -> Ids.Card_instance_id.equal card_id abrade.id
+      | _ -> false)
+    |> Option.value_exn
+  in
+  act t1 Seat_1 (Choose_legal_index { index = abrade_idx; mana_constraint = None });
+  (* Choose mode 0: "Deal 3 damage to target creature" *)
+  (match decision t1 with
+   | Seat_1, Choose_options _ -> act t1 Seat_1 (Choose_option_indices [ 0 ])
+   | _, p -> raise_s [%message "Expected Abrade mode choice" (p : Action.Prompt_kind.t)]);
+  (* Now at Abrade's target selection prompt! *)
+  let target_opt_idx =
+    match decision t1 with
+    | Seat_1, Choose_options { options; _ } ->
+      let fd_idx =
+        List.find_mapi options ~f:(fun i o ->
+          Option.some_if (String.is_substring o ~substring:"Face-down creature") i)
+        |> Option.value_exn
+      in
+      let fd_label = List.nth_exn options fd_idx in
+      assert (String.is_substring fd_label ~substring:(sprintf "#%d" pub_num));
+      assert (not (String.is_substring fd_label ~substring:(sprintf "#%d" phys_num)));
+      assert (not (String.is_substring fd_label ~substring:"Coveted Falcon"));
+      fd_idx
+    | _, p -> raise_s [%message "Expected Abrade target menu" (p : Action.Prompt_kind.t)]
+  in
+  (* Determinize while suspended at Abrade's target choice, then execute the SAME option
+     in both live and determinized engines: BOTH must target Falcon and put Ward on stack! *)
+  let det1 =
+    Cr_engine.determinize_for_seat
+      t1
+      ~observer:Seat_1
+      ~seed:77
+      ~sample_opponent_cards:
+        (fun
+          ~seat:_ ~unknown_hand_count ~unknown_library_count ~rng:_ ->
+        ( List.init unknown_hand_count ~f:(fun _ -> card "Plains")
+        , List.init unknown_library_count ~f:(fun _ -> card "Plains") ))
+  in
+  Cr_engine.invariant det1;
+  act t1 Seat_1 (Choose_option_indices [ target_opt_idx ]);
+  act det1 Seat_1 (Choose_option_indices [ target_opt_idx ]);
+  Cr_engine.invariant det1;
+  let has_ward eng =
+    List.exists (I.stack_entries ~viewer:(Some Seat_1) eng) ~f:(fun s ->
+      String.is_substring (String.lowercase s.card_name) ~substring:"ward")
+  in
+  assert (has_ward t1);
+  assert (has_ward det1);
+  (* 2. P1 #1b: Opposing Torrential Gearhulk casting Swords from graveyard must NOT expose
+     "Coveted Falcon" by name. *)
+  let t_gh = engine () in
+  Cr_engine.set_check_invariants t_gh true;
+  let f_gh = I.put_in_hand t_gh ~owner:Seat_0 (find_playgroup "Coveted Falcon") in
+  I.add_mana t_gh Seat_0 Colorless 3;
+  A.activate t_gh f_gh "Disguise";
+  settle t_gh;
+  ignore
+    (I.put_in_graveyard t_gh ~owner:Seat_1 (from_catalog "Swords to Plowshares")
+     : Cr_object.t);
+  let gh = I.put_in_hand t_gh ~owner:Seat_1 (find_playgroup "Torrential Gearhulk") in
+  I.add_mana t_gh Seat_1 (Color U) 2;
+  I.add_mana t_gh Seat_1 Colorless 4;
+  I.set_phase t_gh ~active:Seat_1 Precombat_main;
+  let c_gh = priority t_gh Seat_1 in
+  let gh_idx =
+    Cr_rules_test.find_choice_idx c_gh ~f:(function
+      | Cast_spell { card_id; _ } -> Ids.Card_instance_id.equal card_id gh.id
+      | _ -> false)
+    |> Option.value_exn
+  in
+  act t_gh Seat_1 (Choose_legal_index { index = gh_idx; mana_constraint = None });
+  let rec find_gh_menu guard =
+    if guard <= 0
+    then failwith "Did not reach Gearhulk resolution cast menu"
+    else (
+      match decision t_gh with
+      | Seat_1, Choose_options { header; options; _ }
+        when String.is_substring (String.lowercase header) ~substring:"instant" ->
+        assert (
+          List.exists options ~f:(fun o ->
+            String.is_substring o ~substring:"Face-down creature"));
+        assert (
+          not
+            (List.exists options ~f:(fun o ->
+               String.is_substring o ~substring:"Coveted Falcon")))
+      | s, prompt ->
+        act t_gh s (Cr_engine.fallback_action t_gh prompt);
+        find_gh_menu (guard - 1))
+  in
+  find_gh_menu 30;
+  (* 3. P1 #1c: Nelly Borca attack trigger on disguised Falcon must NOT publish "Coveted
+     Falcon" in recent_public_log. *)
+  let t_nelly = engine () in
+  Cr_engine.set_check_invariants t_nelly true;
+  let f_nelly = I.put_in_hand t_nelly ~owner:Seat_0 (find_playgroup "Coveted Falcon") in
+  I.add_mana t_nelly Seat_0 Colorless 3;
+  A.activate t_nelly f_nelly "Disguise";
+  settle t_nelly;
+  let nelly =
+    I.put_on_battlefield
+      t_nelly
+      ~owner:Seat_1
+      (find_playgroup "Nelly Borca, Impulsive Accuser")
+  in
+  nelly.summoning_sick <- false;
+  I.add_mana t_nelly Seat_1 Colorless 2;
+  I.set_phase t_nelly ~active:Seat_1 Declare_attackers;
+  ignore (decision t_nelly : Seat.t * Action.Prompt_kind.t);
+  act t_nelly Seat_1 (Declare_attackers [ { attacker = nelly.id; defender = Seat_0 } ]);
+  let rec settle_nelly guard =
+    if guard <= 0 || f_nelly.suspected
+    then ()
+    else (
+      match Cr_engine.advance t_nelly with
+      | Finished _ -> ()
+      | Needs_talk _ -> settle_nelly (guard - 1)
+      | Needs_decision { seat; prompt; _ } ->
+        (match prompt with
+         | Choose_options { options; _ } ->
+           let idx =
+             List.find_mapi options ~f:(fun i o ->
+               if String.is_substring o ~substring:"Face-down"
+                  || String.is_prefix (String.lowercase o) ~prefix:"pay "
+               then Some i
+               else None)
+             |> Option.value ~default:0
+           in
+           act t_nelly seat (Choose_option_indices [ idx ])
+         | _ -> act t_nelly seat (Cr_engine.fallback_action t_nelly prompt));
+        settle_nelly (guard - 1))
+  in
+  settle_nelly 30;
+  assert f_nelly.suspected;
+  let v_nelly = Cr_engine.project_for_seat t_nelly Seat_1 in
+  assert (
+    List.exists v_nelly.recent_public_log ~f:(fun line ->
+      String.is_substring line ~substring:"Suspected and goaded Face-down creature"));
+  assert (
+    not
+      (List.exists v_nelly.recent_public_log ~f:(fun line ->
+         String.is_substring line ~substring:"Coveted Falcon")));
+  (* 4. P1 #2: Foretell assigns opaque public IDs (>= 1_000_000) and swapping opening deck
+     slots (3 vs 61) produces identical Seat_1 views AND bit-identical determinization
+     snapshots. *)
+  let pod = playgroup_pod () in
+  let dbf_o = from_catalog "Delayed Blast Fireball" in
+  let island_o = card "Island" in
+  let mk_foretell_decks ~slot =
+    List.map pod ~f:(fun (s, (d : Deck.t)) ->
+      if Seat.equal s Seat_0
+      then
+        ( s
+        , { d with
+            mainboard = List.init 99 ~f:(fun i -> if i = slot then dbf_o else island_o)
+          } )
+      else s, d)
+  in
+  let d_ft4 = mk_foretell_decks ~slot:3 in
+  let d_ft62 = mk_foretell_decks ~slot:61 in
+  let has_dbf eng =
+    List.exists (I.hand eng Seat_0) ~f:(fun o ->
+      String.equal (Cr_object.physical_name o) "Delayed Blast Fireball")
+  in
+  let rec find_ft_seed seed =
+    let e4 =
+      Cr_engine.create
+        ~game_id:(Ids.Game_id.of_int 705)
+        ~seed
+        ~opening_mulligans:false
+        ~decks:d_ft4
+        ()
+      |> Result.ok_or_failwith
+    in
+    if has_dbf e4
+    then (
+      let e62 =
+        Cr_engine.create
+          ~game_id:(Ids.Game_id.of_int 705)
+          ~seed
+          ~opening_mulligans:false
+          ~decks:d_ft62
+          ()
+        |> Result.ok_or_failwith
+      in
+      if has_dbf e62 then e4, e62 else find_ft_seed (seed + 1))
+    else find_ft_seed (seed + 1)
+  in
+  let run_foretell eng =
+    Cr_engine.set_check_invariants eng true;
+    I.set_phase eng ~active:Seat_0 Precombat_main;
+    I.add_mana eng Seat_0 Colorless 2;
+    let c0 = priority eng Seat_0 in
+    let ft_idx =
+      Cr_rules_test.find_choice_idx c0 ~f:(function
+        | Special_action { card_name; action = `Foretell; _ } ->
+          String.equal card_name "Delayed Blast Fireball"
+        | _ -> false)
+      |> Option.value_exn
+    in
+    act eng Seat_0 (Choose_legal_index { index = ft_idx; mana_constraint = None });
+    let exiled = List.hd_exn (I.exile eng Seat_0) in
+    let pub = I.public_id_for_viewer eng ~viewer:(Some Seat_1) exiled.id in
+    assert (Ids.Card_instance_id.to_int pub >= 1_000_000);
+    let v1 = Cr_engine.project_for_seat eng Seat_1 in
+    let det =
+      Cr_engine.determinize_for_seat
+        eng
+        ~observer:Seat_1
+        ~seed:55
+        ~sample_opponent_cards:
+          (fun
+            ~seat:_ ~unknown_hand_count ~unknown_library_count ~rng:_ ->
+          ( List.init unknown_hand_count ~f:(fun _ -> card "Plains")
+          , List.init unknown_library_count ~f:(fun _ -> card "Plains") ))
+    in
+    Cr_engine.invariant det;
+    pub, v1, I.gameplay_snapshot det
+  in
+  let e_ft4, e_ft62 = find_ft_seed 1 in
+  let pub4, v_ft4, snap_ft4 = run_foretell e_ft4 in
+  let pub62, v_ft62, snap_ft62 = run_foretell e_ft62 in
+  [%test_eq: Ids.Card_instance_id.t] pub4 pub62;
+  [%test_eq: View.Seat_view.t] v_ft4 v_ft62;
+  [%test_eq: Sexp.t] snap_ft4 snap_ft62;
+  (* 5. P1 #4: Resolved_group continuous effects (Overrun) survive determinization ID
+     canonicalization! Disguised Falcon must have power 5 in BOTH live and det. *)
+  let t_ov = engine () in
+  Cr_engine.set_check_invariants t_ov true;
+  let f_ov = I.put_in_hand t_ov ~owner:Seat_0 (find_playgroup "Coveted Falcon") in
+  let overrun = I.put_in_hand t_ov ~owner:Seat_0 (from_catalog "Overrun") in
+  I.add_mana t_ov Seat_0 Colorless 3;
+  A.activate t_ov f_ov "Disguise";
+  settle t_ov;
+  I.set_phase t_ov ~active:Seat_0 Precombat_main;
+  I.add_mana t_ov Seat_0 (Color G) 3;
+  I.add_mana t_ov Seat_0 Colorless 2;
+  let c_ov = priority t_ov Seat_0 in
+  let ov_idx =
+    Cr_rules_test.find_choice_idx c_ov ~f:(function
+      | Cast_spell { card_id; _ } -> Ids.Card_instance_id.equal card_id overrun.id
+      | _ -> false)
+    |> Option.value_exn
+  in
+  act t_ov Seat_0 (Choose_legal_index { index = ov_idx; mana_constraint = None });
+  settle t_ov;
+  let live_pw =
+    I.evaluated_object t_ov f_ov.id |> Option.value_exn |> E.effective_power
+  in
+  [%test_eq: int] 5 live_pw;
+  let det_ov =
+    Cr_engine.determinize_for_seat
+      t_ov
+      ~observer:Seat_1
+      ~seed:31
+      ~sample_opponent_cards:
+        (fun
+          ~seat:_ ~unknown_hand_count ~unknown_library_count ~rng:_ ->
+        ( List.init unknown_hand_count ~f:(fun _ -> card "Plains")
+        , List.init unknown_library_count ~f:(fun _ -> card "Plains") ))
+  in
+  Cr_engine.invariant det_ov;
+  let det_fd = List.find_exn (I.battlefield det_ov) ~f:(fun o -> o.face_down) in
+  let det_pw =
+    I.evaluated_object det_ov det_fd.id |> Option.value_exn |> E.effective_power
+  in
+  [%test_eq: int] 5 det_pw;
+  (* 6. P2 #8: Nested graveyard CDA creature whose power = Count_graveyard (Has_type
+     Creature) must evaluate to 1 both directly AND when read by a battlefield graveyard
+     reader. *)
+  let gy_cda_oracle : Card.Oracle_card.t =
+    { name = "GY Self-Counter"
+    ; mana_cost = Card.Mana_cost.zero
+    ; types = [ Creature ]
+    ; is_legendary = false
+    ; color_identity = []
+    ; oracle_text = ""
+    ; power = Some 0
+    ; toughness = Some 1
+    ; keywords = []
+    ; effect_spec = External
+    }
+  in
+  let gy_cda_def =
+    { (Dsl.Card_def.default ~name:"GY Self-Counter" ~coverage:Full) with
+      statics =
+        [ Dsl.Static_def.Continuous_grant
+            { cond = Always
+            ; filter = Self
+            ; mods = [ Set_cda_pt (Count_graveyard (Has_type Creature), Const 1) ]
+            }
+        ]
+    }
+  in
+  let reader_oracle : Card.Oracle_card.t =
+    { name = "GY Nested Reader"
+    ; mana_cost = Card.Mana_cost.zero
+    ; types = [ Creature ]
+    ; is_legendary = false
+    ; color_identity = []
+    ; oracle_text = ""
+    ; power = Some 1
+    ; toughness = Some 1
+    ; keywords = []
+    ; effect_spec = External
+    }
+  in
+  let reader_def =
+    { (Dsl.Card_def.default ~name:"GY Nested Reader" ~coverage:Full) with
+      statics =
+        [ Dsl.Static_def.Continuous_grant
+            { cond = Always
+            ; filter = Self
+            ; mods =
+                [ Modify_pt
+                    ( Count_graveyard (And [ Has_type Creature; Power (Ge, Const 1) ])
+                    , Const 0 )
+                ]
+            }
+        ]
+    }
+  in
+  let extra_defs =
+    String.Map.of_alist_exn
+      [ "GY Self-Counter", gy_cda_def; "GY Nested Reader", reader_def ]
+  in
+  let t_ncda =
+    Cr_engine.create
+      ~game_id:(Ids.Game_id.of_int 706)
+      ~seed:1
+      ~opening_mulligans:false
+      ~extra_defs
+      ~decks:Sample_decks.default_pod
+      ()
+    |> Result.ok_or_failwith
+  in
+  ignore (I.put_in_graveyard t_ncda ~owner:Seat_0 gy_cda_oracle : Cr_object.t);
+  let reader = I.put_on_battlefield t_ncda ~owner:Seat_0 reader_oracle in
+  let reader_ev = I.evaluated_object t_ncda reader.id |> Option.value_exn in
+  [%test_eq: int] 2 (E.effective_power reader_ev)
+;;

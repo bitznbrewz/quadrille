@@ -14,10 +14,9 @@ let targets (item : stack_item) =
   Option.to_list item.target @ additional_targets item.choice
 ;;
 
-let describe t = function
+let describe t ~viewer = function
   | Action.Target.Player s -> Seat.to_string s
-  | Permanent id ->
-    sprintf "%s (#%d)" (Cr_object.name (obj_exn t id)) (Ids.Card_instance_id.to_int id)
+  | Permanent id -> format_object_for_viewer t ~viewer id
   | Stack_item id -> sprintf "Stack #%d" (Ids.Stack_item_id.to_int id)
 ;;
 
@@ -147,6 +146,7 @@ let rec advance t (state : S.copying) =
                  not (mem taken other || mem remaining other))
                >= displaced))
       in
+      let chooser = Option.value state.retarget_by ~default:original.controller in
       let choices =
         List.filter_map candidates ~f:(fun target ->
           let keep =
@@ -154,7 +154,7 @@ let rec advance t (state : S.copying) =
           in
           Option.some_if
             (available target)
-            (describe t target, Option.some_if (not keep) target))
+            (describe t ~viewer:(Some chooser) target, Option.some_if (not keep) target))
       in
       let choices =
         if (not (available previous))
@@ -294,7 +294,7 @@ let cast_options t ~controller ~cost ~copy ~matches (card : Cr_object.t) =
                 | None -> ""
                 | Some (Stack_item sid) ->
                   " targeting stack #" ^ Ids.Stack_item_id.to_string sid
-                | Some target -> " targeting " ^ describe t target
+                | Some target -> " targeting " ^ describe t ~viewer:(Some controller) target
               in
               let label =
                 sprintf

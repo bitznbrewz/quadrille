@@ -95,6 +95,13 @@ let max_mana_out_of_modes (modes : Cr_mana.Mana_mode.t list) : int =
       Int.max acc 2)
 ;;
 
+type fetch_target_info =
+  { colors : Card.Color.t list
+  ; basic_types : Cr_types.Basic_land_type.t list
+  ; etb_rule : Cr_card_dsl.Land_etb_condition.t
+  ; is_basic : bool
+  }
+
 type card_info =
   { oracle : Card.Oracle_card.t
   ; is_land : bool
@@ -115,11 +122,13 @@ type card_info =
   ; basic_land_types : Cr_types.Basic_land_type.t list
   ; is_basic_land : bool
   ; land_etb_rule : Cr_card_dsl.Land_etb_condition.t option
+  ; fetch_targets : (bool * fetch_target_info list) option
   }
 
 (* Explicit fetch-land heuristic (#15): inspect registered activated abilities for
-   sacrifice-to-search land abilities and restrict produced colors strictly to eligible
-   targets actually present in [deck_lands] (never inventing 5-color immediate sources). *)
+   sacrifice-to-search land abilities and restrict produced colors and entry conditions
+   strictly to eligible targets actually present in [deck_lands] (never inventing 5-color
+   or unconditionally untapped sources). *)
 let rec filter_matches_deck_land
   ~(basic_types : Cr_types.Basic_land_type.t list)
   ~(is_basic : bool)
@@ -127,7 +136,7 @@ let rec filter_matches_deck_land
   : bool
   =
   match filter with
-  | Any | Has_type Land -> true
+  | Any | Has_type Land | Permanent -> true
   | Basic -> is_basic
   | Has_basic_land_type blt ->
     List.mem basic_types blt ~equal:Cr_types.Basic_land_type.equal
@@ -136,7 +145,13 @@ let rec filter_matches_deck_land
   | Or fs ->
     List.exists fs ~f:(filter_matches_deck_land ~basic_types ~is_basic)
   | Not f -> not (filter_matches_deck_land ~basic_types ~is_basic f)
-  | _ -> false
+  | Self | Attached_to_source | Paired_with_source | Named _ | In_zone _
+  | Has_type _ | Has_subtype _ | Has_color _ | Colorless | Monocolored | Legendary
+  | Token | Historic | Planeswalker | Controlled_by _ | Owned_by _ | Tapped
+  | Attacking | Attacked_this_turn | Prepared | Damaged_by_source_this_turn
+  | Phased_by_source | Dealt_damage_this_turn | Suspected | Has_counter _
+  | Has_keyword _ | Power _ | Toughness _ | Mana_value _ | Specific _
+  | Resolved_group _ -> false
 ;;
 
 let fetch_land_modes_from_deck
@@ -144,7 +159,7 @@ let fetch_land_modes_from_deck
   ~has_commander
   ~(deck_lands : Card.Oracle_card.t list)
   (def : Cr_card_dsl.Card_def.t)
-  : (Cr_mana.Mana_mode.t list * Cr_types.Basic_land_type.t list * bool) option
+  : (Cr_mana.Mana_mode.t list * Cr_types.Basic_land_type.t list * bool * fetch_target_info list) option
   =
   let fetch_spec =
     List.find_map def.activated ~f:(fun ab ->
@@ -157,7 +172,20 @@ let fetch_land_modes_from_deck
             Some (filter, tapped)
           | Sequence xs -> List.find_map xs ~f:find_search
           | May e -> find_search e
-          | _ -> None
+          | Up_to_one_target { chosen; declined; _ } ->
+            Option.first_some (find_search chosen) (find_search declined)
+          | If { then_; else_; _ } ->
+            Option.first_some (find_search then_) (find_search else_)
+          | Nop | Require_target _ | Choose_in_turn _ | Modal _ | Draw _ | Discard _
+          | Mill _ | Gain_life _ | Lose_life _ | Deal_damage _ | Deal_damage_each _
+          | Move_object _ | Move_matching _ | Choose_cards _ | Sacrifice_choice _
+          | Counter_spell _ | Create_token _ | Create_copy _ | Search_library _
+          | Exile_impulse _ | Grant_play_permission _ | Schedule_delayed_trigger _
+          | Counters _ | Set_status _ | Apply_continuous _ | Change_control _
+          | Attach_self _ | Add_mana _ | Copy_spell _ | Prevent _
+          | Reflexive_sacrifice _ | Extra _ | Grant_next_cast_keyword _ | Win_game _
+          | Randomize _ | Player_rule _ | Look_at _ | Cast_now _ | Redirect _
+          | Transform _ | Pair _ -> None
         in
         match ab.body with
         | Core ce -> find_search ce
@@ -203,26 +231,34 @@ let fetch_land_modes_from_deck
             with
             | None -> None
             | Some src ->
-              let always_tapped =
+              let etb_rule =
                 match dsl_opt with
-                | Some { land_etb = Always_tapped; _ } -> true
-                | _ -> false
+                | Some d -> d.land_etb
+                | None ->
+                  let txt = String.lowercase land_o.oracle_text in
+                  if has_pat p_enters_tapped txt || has_pat p_enters_bf_tapped txt
+                  then Always_tapped
+                  else Always_untapped
               in
-              Some (colors_of_mana_modes src.modes, basic_types, always_tapped))))
+              Some
+                { colors =
+                    colors_of_mana_modes src.modes
+                    |> List.dedup_and_sort ~compare:Card.Color.compare
+                ; basic_types
+                ; etb_rule
+                ; is_basic
+                })))
     in
     if List.is_empty eligible
-    then [], [], true
+    then [], [], true, []
     else (
       let cols =
-        List.concat_map eligible ~f:(fun (cs, _, _) -> cs)
+        List.concat_map eligible ~f:(fun ft -> ft.colors)
         |> List.dedup_and_sort ~compare:Card.Color.compare
       in
       let fetched_basics =
-        List.concat_map eligible ~f:(fun (_, bs, _) -> bs)
+        List.concat_map eligible ~f:(fun ft -> ft.basic_types)
         |> List.dedup_and_sort ~compare:Cr_types.Basic_land_type.compare
-      in
-      let all_tapped =
-        search_tapped || List.for_all eligible ~f:(fun (_, _, t) -> t)
       in
       let modes =
         if List.is_empty cols
@@ -238,7 +274,7 @@ let fetch_land_modes_from_deck
               }
           ]
       in
-      modes, fetched_basics, all_tapped))
+      modes, fetched_basics, search_tapped, eligible))
 ;;
 
 let build_card_info
@@ -277,7 +313,7 @@ let build_card_info
   in
   let mana_modes =
     match fetch_opt with
-    | Some (modes, _, _) -> modes
+    | Some (modes, _, _, _) -> modes
     | None -> direct_modes
   in
   let has_mana_ability = not (List.is_empty mana_modes) in
@@ -317,7 +353,7 @@ let build_card_info
   in
   let basic_land_types =
     match fetch_opt with
-    | Some (_, fetched_basics, _) -> List.take fetched_basics 1
+    | Some (_, fetched_basics, _, _) -> List.take fetched_basics 1
     | None ->
       (match dsl_opt with
        | Some def ->
@@ -338,14 +374,11 @@ let build_card_info
     | "plains" | "island" | "swamp" | "mountain" | "forest" | "wastes" -> true
     | _ -> false
   in
-  let land_etb_rule =
+  let land_etb_rule, fetch_targets =
     match fetch_opt with
-    | Some (_, _, fetch_tapped) ->
-      Some
-        (if fetch_tapped
-         then Cr_card_dsl.Land_etb_condition.Always_tapped
-         else Always_untapped)
-    | None -> Option.map dsl_opt ~f:(fun def -> def.land_etb)
+    | Some (_, _, search_tapped, targets) ->
+      None, Some (search_tapped, targets)
+    | None -> Option.map dsl_opt ~f:(fun def -> def.land_etb), None
   in
   { oracle = o
   ; is_land
@@ -366,7 +399,36 @@ let build_card_info
   ; basic_land_types
   ; is_basic_land
   ; land_etb_rule
+  ; fetch_targets
   }
+;;
+
+let etb_rule_enters_tapped
+  ~controlled_lands
+  ~controlled_basic_types
+  ~controlled_basic_land_count
+  ~num_alive_opponents
+  ~turn
+  (rule : Cr_card_dsl.Land_etb_condition.t)
+  =
+  match rule with
+  | Always_untapped -> false
+  | Always_tapped -> true
+  | Shock_pay_2_life | Bolt_pay_3_life -> false
+  | Untapped_first_turns n -> turn > n
+  | Untapped_if_two_or_more_opponents -> num_alive_opponents < 2
+  | Untapped_if_two_or_more_other_lands -> controlled_lands < 2
+  | Untapped_if_two_or_fewer_other_lands -> controlled_lands > 2
+  | Untapped_if_controls_basic_type reqs ->
+    not
+      (List.exists reqs ~f:(fun req ->
+         List.mem controlled_basic_types req ~equal:Cr_types.Basic_land_type.equal))
+  | Untapped_if_reveal _ -> true
+  | Untapped_if_control (Has_basic_land_type req, n) ->
+    List.count controlled_basic_types ~f:(Cr_types.Basic_land_type.equal req) < n
+  | Untapped_if_control (Has_type Land, n) -> controlled_lands < n
+  | Untapped_if_control _ -> true
+  | Untapped_if_two_or_more_basic_lands -> controlled_basic_land_count < 2
 ;;
 
 let land_enters_tapped_fast
@@ -377,25 +439,30 @@ let land_enters_tapped_fast
   ~turn
   (c : card_info)
   =
-  match c.land_etb_rule with
-  | Some Always_untapped -> false
-  | Some Always_tapped -> true
-  | Some (Shock_pay_2_life | Bolt_pay_3_life) -> false
-  | Some (Untapped_first_turns n) -> turn > n
-  | Some Untapped_if_two_or_more_opponents -> num_alive_opponents < 2
-  | Some Untapped_if_two_or_more_other_lands -> controlled_lands < 2
-  | Some Untapped_if_two_or_fewer_other_lands -> controlled_lands > 2
-  | Some (Untapped_if_controls_basic_type reqs) ->
-    not
-      (List.exists reqs ~f:(fun req ->
-         List.mem controlled_basic_types req ~equal:Cr_types.Basic_land_type.equal))
-  | Some (Untapped_if_reveal _) -> true
-  | Some (Untapped_if_control (Has_basic_land_type req, n)) ->
-    List.count controlled_basic_types ~f:(Cr_types.Basic_land_type.equal req) < n
-  | Some (Untapped_if_control (Has_type Land, n)) -> controlled_lands < n
-  | Some (Untapped_if_control _) -> true
-  | Some Untapped_if_two_or_more_basic_lands -> controlled_basic_land_count < 2
-  | None -> c.perm_enters_tapped
+  match c.fetch_targets with
+  | Some (search_tapped, targets) ->
+    if search_tapped || List.is_empty targets
+    then true
+    else
+      List.for_all targets ~f:(fun ft ->
+        etb_rule_enters_tapped
+          ~controlled_lands
+          ~controlled_basic_types
+          ~controlled_basic_land_count
+          ~num_alive_opponents
+          ~turn
+          ft.etb_rule)
+  | None ->
+    (match c.land_etb_rule with
+     | Some rule ->
+       etb_rule_enters_tapped
+         ~controlled_lands
+         ~controlled_basic_types
+         ~controlled_basic_land_count
+         ~num_alive_opponents
+         ~turn
+         rule
+     | None -> c.perm_enters_tapped)
 ;;
 
 let sim_source_of_info ~next_id ~enters_tapped (c : card_info) : sim_source option =
@@ -787,11 +854,76 @@ let simulate_hand_4_turns
               false)
             else true);
        let et = land_etb_tapped best_land in
+       let chosen_fetch_target =
+         match best_land.fetch_targets with
+         | None -> None
+         | Some (search_tapped, targets) ->
+           let pool =
+             if search_tapped || et
+             then targets
+             else (
+               let untapped =
+                 List.filter targets ~f:(fun ft ->
+                   not
+                     (etb_rule_enters_tapped
+                        ~controlled_lands:!lands_played
+                        ~controlled_basic_types:!basic_types_in_play
+                        ~controlled_basic_land_count:!basic_lands_in_play
+                        ~num_alive_opponents
+                        ~turn
+                        ft.etb_rule))
+               in
+               if List.is_empty untapped then targets else untapped)
+           in
+           List.max_elt pool ~compare:(fun a b ->
+             let score_ft (ft : fetch_target_info) =
+               let missing =
+                 List.count ft.colors ~f:(fun col ->
+                   let req = Map.find max_needed_per_color col |> Option.value ~default:0 in
+                   let have = Map.find produced_counts col |> Option.value ~default:0 in
+                   have < req)
+               in
+               let hits =
+                 List.count needed_colors ~f:(fun nc ->
+                   List.mem ft.colors nc ~equal:Card.Color.equal)
+               in
+               (missing * 25) + (hits * 3) + List.length ft.colors
+             in
+             Int.compare (score_ft a) (score_ft b))
+       in
+       let resolved_land =
+         match chosen_fetch_target with
+         | None -> best_land
+         | Some ft ->
+           let modes =
+             if List.is_empty ft.colors
+             then []
+             else
+               [ Cr_mana.Mana_mode.Produce_choice
+                   { options =
+                       List.map ft.colors ~f:(fun c -> Cr_types.Mana_symbol.Color c)
+                   ; amount = 1
+                   ; life_cost = 0
+                   ; self_damage = 0
+                   ; sacrifice_self = false
+                   ; tap_self = true
+                   }
+               ]
+           in
+           { best_land with
+             mana_modes = modes
+           ; mana_colors = ft.colors
+           ; simple_opts = simple_opts_of_modes modes
+           ; basic_land_types = ft.basic_types
+           ; is_basic_land = ft.is_basic
+           }
+       in
        incr lands_played;
-       basic_types_in_play := best_land.basic_land_types @ !basic_types_in_play;
-       if best_land.is_basic_land then incr basic_lands_in_play;
-       Option.iter (sim_source_of_info ~next_id ~enters_tapped:et best_land) ~f:(fun s ->
-         sources := s :: !sources));
+       basic_types_in_play := resolved_land.basic_land_types @ !basic_types_in_play;
+       if resolved_land.is_basic_land then incr basic_lands_in_play;
+       Option.iter
+         (sim_source_of_info ~next_id ~enters_tapped:et resolved_land)
+         ~f:(fun s -> sources := s :: !sources));
     (* 2. Greedily cast playable spells in priority order (ramp -> draw -> commander ->
        threats), preserving leftover floating mana within the turn. Check candidates in
        descending priority order (breaking ties identically to [List.max_elt] on

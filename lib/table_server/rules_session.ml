@@ -159,6 +159,8 @@ module Persisted_state = struct
     ; chat_messages : Chat_message.t list [@yojson.default []]
     ; expected_outcome : P_event.Game_outcome.t option [@yojson.default None]
     ; round_mulligans : bool [@default false] [@sexp_drop_default.equal] [@yojson.default false]
+    ; face_down_id_encoding : Quadrille_pod.Replay_journal.Face_down_id_encoding.t option
+        [@yojson.default None]
     ; snapshot_step_count : int option [@yojson.default None]
     ; snapshot_step_digest : string option [@yojson.default None]
     ; snapshot_engine_event_count : int option [@yojson.default None]
@@ -402,15 +404,25 @@ let flush_events ?on_after_event_seq t : Log_entry.t list =
 
 (* #24: Register public agreements consistently across ALL seated bot ledgers (including
    witnesses so betrayal penalties apply identically to [Match_runner]) and propagate
-   evictions from the 6-deal cap in both live play and replay. *)
+   evictions from the 6-deal cap with identical reputation effects in both live play
+   and replay. *)
 let record_public_deal_in_session (t : t) (deal : P_talk.Deal_entry.t) =
   List.iter t.seats ~f:(fun target_seat ->
     let sidx = P_seat.to_int target_seat in
     Option.iter t.bot_configs.(sidx) ~f:(fun b ->
-      let updated, evicted =
+      let _, evicted =
         P_talk.Social_ledger.record_deal_with_evicted b.social_ledger deal
       in
-      b.social_ledger <- updated;
+      let ledger_after_evict =
+        List.fold evicted ~init:b.social_ledger ~f:(fun acc ev_deal ->
+          P_talk.Social_ledger.apply_deal_verdict
+            acc
+            ~self:b.proto_seat
+            ~deal:ev_deal
+            ~culprit:None
+            ~reason:"Evicted by active-deal cap")
+      in
+      b.social_ledger <- P_talk.Social_ledger.record_deal ledger_after_evict deal;
       List.iter evicted ~f:(fun ev_deal ->
         b.heuristic_agent.on_deal_status_changed
           ~deal:ev_deal
@@ -1950,7 +1962,7 @@ let public_rules_snapshot t : Public_rules_snapshot.t =
   { owner_session = t
   ; version = t.version
   ; last_event_seq = t.last_event_seq
-  ; engine_events_len = Cr_engine.Inspect.event_count t.engine
+  ; engine_events_len = Cr_engine.Inspect.event_revision t.engine
   ; players
   ; raw_attackers
   ; raw_blockers
@@ -1973,7 +1985,7 @@ let project_rules_state
       if (not (phys_equal s.owner_session t))
          || s.version <> t.version
          || s.last_event_seq <> t.last_event_seq
-         || s.engine_events_len <> Cr_engine.Inspect.event_count t.engine
+         || s.engine_events_len <> Cr_engine.Inspect.event_revision t.engine
       then
         invalid_arg
           "Rules_session.project_rules_state: public_snapshot does not match this \
@@ -2454,6 +2466,8 @@ let export_persisted_state t : Persisted_state.t =
   ; chat_messages = List.rev t.chat_messages_rev
   ; expected_outcome
   ; round_mulligans = true
+  ; face_down_id_encoding =
+      Some Quadrille_pod.Replay_journal.Face_down_id_encoding.Disjoint_public_ids
   ; snapshot_step_count = Some (List.length steps)
   ; snapshot_step_digest = Some (Quadrille_pod.Replay_journal.compute_step_digest steps)
   ; snapshot_engine_event_count
@@ -2467,6 +2481,7 @@ let replay_recorded_steps_into_session
       ~(chat_messages : Persisted_state.Chat_message.t list)
       ~(expected_outcome : P_event.Game_outcome.t option)
       ~round_mulligans
+      ~public_face_down_ids
       ~(snapshot_step_count : int option)
       ~(snapshot_step_digest : string option)
       ~(snapshot_engine_event_count : int option)
@@ -2588,7 +2603,12 @@ let replay_recorded_steps_into_session
         | _ -> None
       in
       (match Quadrille_pod.Replay_journal.apply_recorded_step
-               ~round_mulligans t.engine ~in_talk_window ~idx step with
+               ~round_mulligans
+               ~public_face_down_ids
+               t.engine
+               ~in_talk_window
+               ~idx
+               step with
        | Error _ as err -> return err
        | Ok () ->
          (match pre_opening_info, step with
@@ -2790,70 +2810,94 @@ let restore
       ; bot
       })
   in
-  match%bind
-    create
-      ~room_code
-      ~seed:persisted.seed
-      ~max_turns:persisted.max_turns
-      ~initial_version:persisted.initial_version
-      ~initial_log_id:persisted.initial_log_id
-      ~bot_think_delay
-      ~extra_defs
-      ~seats
-      ~on_update
-      ~on_bots_changed
-      ~on_persist_event:(fun _ -> ())
-      ()
-  with
-  | Error _ as err -> return err
-  | Ok session ->
-    (match%map
-       replay_recorded_steps_into_session
-         session
-         ~steps:persisted.steps
-         ~chat_messages:persisted.chat_messages
-         ~expected_outcome:persisted.expected_outcome
-         ~round_mulligans:persisted.round_mulligans
-         ~snapshot_step_count:persisted.snapshot_step_count
-         ~snapshot_step_digest:persisted.snapshot_step_digest
-         ~snapshot_engine_event_count:persisted.snapshot_engine_event_count
-         ~snapshot_event_digest:persisted.snapshot_event_digest
-     with
-     | Error _ as err ->
-       session.closed <- true;
-       err
-     | Ok () ->
-       let floor_version =
-         persisted.initial_version
-         + List.length persisted.steps
-         + List.length persisted.chat_messages
-       in
-       session.version
-       <- Int.max
-            (Option.value persisted.current_version ~default:persisted.initial_version)
-            floor_version;
-       let is_active =
-         Protocol.Rules_game_phase.equal session.phase Protocol.Rules_game_phase.Active
-       in
-       List.iter persisted.seats ~f:(fun s ->
-         match s.bot with
-         | None -> ()
-         | Some b ->
-           if s.seat >= 0 && s.seat < Array.length session.bot_configs
-           then
-             Option.iter session.bot_configs.(s.seat) ~f:(fun bot ->
-               if b.paused
-               then (
-                 bot.paused <- true;
-                 bot.auto_paused <- false;
-                 bot.status <- "Paused")
-               else if start_bots_auto_paused && is_active
-               then (
-                 bot.paused <- true;
-                 bot.auto_paused <- true;
-                 bot.status <- "Paused (Idle)")));
-       session.on_persist_event <- on_persist_event;
-       Ok session)
+  let restore_with_encoding
+        (encoding : Quadrille_pod.Replay_journal.Face_down_id_encoding.t)
+    =
+    match%bind
+      create
+        ~room_code
+        ~seed:persisted.seed
+        ~max_turns:persisted.max_turns
+        ~initial_version:persisted.initial_version
+        ~initial_log_id:persisted.initial_log_id
+        ~bot_think_delay
+        ~extra_defs
+        ~seats
+        ~on_update
+        ~on_bots_changed
+        ~on_persist_event:(fun _ -> ())
+        ()
+    with
+    | Error _ as err -> return err
+    | Ok session ->
+      Cr_engine.Inspect.set_public_id_allocator
+        session.engine
+        (match encoding with
+         | Shared_card_allocator -> `Shared_card_id
+         | Physical_legacy | Disjoint_public_ids -> `Disjoint);
+      let public_face_down_ids =
+        match encoding with
+        | Physical_legacy -> false
+        | Shared_card_allocator | Disjoint_public_ids -> true
+      in
+      (match%map
+         replay_recorded_steps_into_session
+           session
+           ~steps:persisted.steps
+           ~chat_messages:persisted.chat_messages
+           ~expected_outcome:persisted.expected_outcome
+           ~round_mulligans:persisted.round_mulligans
+           ~public_face_down_ids
+           ~snapshot_step_count:persisted.snapshot_step_count
+           ~snapshot_step_digest:persisted.snapshot_step_digest
+           ~snapshot_engine_event_count:persisted.snapshot_engine_event_count
+           ~snapshot_event_digest:persisted.snapshot_event_digest
+       with
+       | Error _ as err ->
+         session.closed <- true;
+         err
+       | Ok () ->
+         let floor_version =
+           persisted.initial_version
+           + List.length persisted.steps
+           + List.length persisted.chat_messages
+         in
+         session.version
+         <- Int.max
+              (Option.value persisted.current_version ~default:persisted.initial_version)
+              floor_version;
+         let is_active =
+           Protocol.Rules_game_phase.equal session.phase Protocol.Rules_game_phase.Active
+         in
+         List.iter persisted.seats ~f:(fun s ->
+           match s.bot with
+           | None -> ()
+           | Some b ->
+             if s.seat >= 0 && s.seat < Array.length session.bot_configs
+             then
+               Option.iter session.bot_configs.(s.seat) ~f:(fun bot ->
+                 if b.paused
+                 then (
+                   bot.paused <- true;
+                   bot.auto_paused <- false;
+                   bot.status <- "Paused")
+                 else if start_bots_auto_paused && is_active
+                 then (
+                   bot.paused <- true;
+                   bot.auto_paused <- true;
+                   bot.status <- "Paused (Idle)")));
+         session.on_persist_event <- on_persist_event;
+         Ok session)
+  in
+  match persisted.face_down_id_encoding with
+  | Some encoding -> restore_with_encoding encoding
+  | None ->
+    (match%bind restore_with_encoding Physical_legacy with
+     | Ok _ as ok -> return ok
+     | Error first_err ->
+       (match%map restore_with_encoding Shared_card_allocator with
+        | Ok _ as ok -> ok
+        | Error _ -> Error first_err))
 ;;
 
 let verify_replay_journal ?check_invariants journal =

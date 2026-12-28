@@ -62,6 +62,14 @@ val compute_event_digest : Event.t list -> string
     checksum. Use [legacy_counters] only for unversioned historical rooms. *)
 val snapshot_digest : legacy_counters:bool -> (int * Event.Payload.t) list -> string
 
+module Face_down_id_encoding : sig
+  type t =
+    | Physical_legacy
+    | Shared_card_allocator
+    | Disjoint_public_ids
+  [@@deriving sexp, compare, equal, yojson]
+end
+
 type t =
   { game_id : Ids.Game_id.t
   ; seed : int
@@ -74,6 +82,10 @@ type t =
   ; public_face_down_ids : bool
       (** Journals recorded after opaque face-down public IDs were introduced
           store projected combat IDs directly. *)
+  ; face_down_id_encoding : Face_down_id_encoding.t option
+      (** Explicit allocator/encoding version for face-down public IDs across
+          journal generations. [None] allows backwards-compatible replay of
+          unversioned physical-legacy and shared-allocator journals. *)
   ; extra_defs : (string * Cr_card_dsl.Card_def.t) list
   ; decks : (Seat.t * Deck.t) list
   ; steps : Recorded_step.t list

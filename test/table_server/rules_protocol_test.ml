@@ -1615,21 +1615,31 @@ let%test_unit "Rules_session restore preserves negotiated bot deals with identic
       P_talk.Social_ledger.trust_of witness_after P_seat.Seat_2
     in
     assert Float.(abs ((trust_before -. trust_after) -. 0.15) < 1e-6);
-    (* Recording 6 more distinct deals (7 total) enforces the 6-active-deal cap across
-       ALL 4 seats, evicting the oldest deal into past_deals. *)
+    (* Recording an Attack_seat deal and evicting it with 6 more distinct deals applies
+       the -0.08 Expired reputation penalty identically to the session ledger (P2 #2). *)
+    let attack_deal =
+      { (mk_deal 10 ~proposer:P_seat.Seat_0 ~counterparty:P_seat.Seat_1) with
+        kind = P_talk.Deal_kind.Attack_seat { target = P_seat.Seat_2 }
+      }
+    in
+    Rules_session.For_testing.record_public_deal fresh attack_deal;
     let extra_deals =
-      [ 2, P_seat.Seat_0, P_seat.Seat_1, P_talk.Deal_kind.Truce
-      ; 3, P_seat.Seat_0, P_seat.Seat_2, P_talk.Deal_kind.Truce
-      ; 4, P_seat.Seat_0, P_seat.Seat_3, P_talk.Deal_kind.Truce
-      ; 5, P_seat.Seat_1, P_seat.Seat_3, P_talk.Deal_kind.Truce
-      ; 6, P_seat.Seat_2, P_seat.Seat_3, P_talk.Deal_kind.Truce
-      ; 7, P_seat.Seat_0, P_seat.Seat_1, P_talk.Deal_kind.Spare_board
+      [ 11, P_seat.Seat_0, P_seat.Seat_1, P_talk.Deal_kind.Truce
+      ; 12, P_seat.Seat_0, P_seat.Seat_2, P_talk.Deal_kind.Truce
+      ; 13, P_seat.Seat_0, P_seat.Seat_3, P_talk.Deal_kind.Truce
+      ; 14, P_seat.Seat_1, P_seat.Seat_3, P_talk.Deal_kind.Truce
+      ; 15, P_seat.Seat_2, P_seat.Seat_3, P_talk.Deal_kind.Truce
+      ; 16, P_seat.Seat_0, P_seat.Seat_1, P_talk.Deal_kind.Spare_board
       ]
     in
     List.iter extra_deals ~f:(fun (i, proposer, counterparty, kind) ->
       Rules_session.For_testing.record_public_deal
         fresh
         { (mk_deal i ~proposer ~counterparty) with kind });
+    let seat0_ledger =
+      Rules_session.For_testing.bot_social_ledger fresh 0 |> Option.value_exn
+    in
+    assert Float.(abs (P_talk.Social_ledger.trust_of seat0_ledger P_seat.Seat_1 -. 0.42) < 1e-6);
     for seat_idx = 0 to 3 do
       let l =
         Rules_session.For_testing.bot_social_ledger fresh seat_idx |> Option.value_exn

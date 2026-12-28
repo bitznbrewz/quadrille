@@ -241,7 +241,16 @@ let run seed trace mode =
         (List.length (E.events game))
         alloc_bytes;
       if trace
-      then verify game seed fixed result (List.rev actions) (List.rev search_actions)
+      then (
+        let rev_search = List.rev search_actions in
+        if List.length rev_search <> counts.searches
+        then
+          failwithf
+            "search digest count mismatch: recorded=%d searches=%d"
+            (List.length rev_search)
+            counts.searches
+            ();
+        verify game seed fixed result (List.rev actions) rev_search)
     | Needs_talk _ -> failwith "table talk was disabled"
     | Needs_decision { seat; tier; prompt } ->
       if counts.decisions >= 30000 then failwith "decision watchdog";
@@ -263,13 +272,13 @@ let run seed trace mode =
                 | Priority _ -> Rpc_protocol.Decision_tier.Tier_2_strategic
                 | Declare_attackers _ | Declare_blockers _ | Choose_options _ -> tier
               in
-              let chosen, _used_search =
+              let chosen, used_search =
                 select game bottomed ledger counts seat tier prompt
               in
               if Option.is_some (I.opening_prompt game seat)
                  && not (Action.equal chosen a)
               then failwith "fixed opening changed";
-              (seat, chosen) :: search_actions)
+              if used_search then (seat, chosen) :: search_actions else search_actions)
             else search_actions
           in
           a, search_actions)

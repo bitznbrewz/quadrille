@@ -615,20 +615,29 @@ let classify_role_bucket (o : Card.Oracle_card.t) : Bot_state_eval.Card_role.t =
 let role_of_stack_spell ?(overloaded = false) (def : Cr_card_dsl.Card_def.t)
   : Bot_state_eval.Card_role.t
   =
+  let has_creature_subtype =
+    List.exists def.subtypes ~f:(function
+      | Cr_types.Subtype.Creature_type _ | Artifact_creature_type _ -> true
+      | Basic _ | Treasure | Equipment | Aura | Vehicle | Planeswalker_type _ | Food
+      | Clue | Adventure | Town | Planet | Cave | Lander | Book | Lesson | Blood | Saga
+      | Attraction | Class -> false)
+  in
   let is_permanent =
     match def.spell with
     | Permanent_aura _ -> true
     | Resolve (Core Nop) ->
-      (not (List.is_empty def.triggers))
+      has_creature_subtype
+      || (not (List.is_empty def.triggers))
       || (not (List.is_empty def.statics))
       || (not (List.is_empty def.activated))
       || not (List.is_empty def.mana_abilities)
     | Resolve _ -> false
   in
+  let is_creature = is_permanent && has_creature_subtype in
   let role =
     Bot_state_eval.Card_role.classify_card_def
       ~overloaded
-      ~is_creature:false
+      ~is_creature
       ~is_land:false
       ~is_permanent
       def
@@ -933,11 +942,20 @@ let infer_opponent (view : View.Seat_view.t) (player : View.Public_player_summar
                    ~life:player.life
                    o)
         then
-          mana_source_of_oracle
-            ~source_id:(Ids.Card_instance_id.of_int (-9000 - i))
-            ~commander_identity:inferred_colors
-            ~has_commander:has_seen_commander
-            o
+          Option.map
+            (mana_source_of_oracle
+               ~source_id:(Ids.Card_instance_id.of_int (-9000 - i))
+               ~commander_identity:inferred_colors
+               ~has_commander:has_seen_commander
+               o)
+            ~f:(fun src ->
+              let etb_life_cost =
+                match Cr_card_dsl.lookup_by_name o.name with
+                | Some { land_etb = Shock_pay_2_life; _ } -> 2
+                | Some { land_etb = Bolt_pay_3_life; _ } -> 3
+                | Some _ | None -> 0
+              in
+              src, etb_life_cost)
         else None)
     in
     let p_hit_unknown_land ~draws ~color_fraction =
@@ -973,17 +991,21 @@ let infer_opponent (view : View.Seat_view.t) (player : View.Public_player_summar
                ~sources:all_mana_sources
                wipe_cost
           then 1.0
-          else if List.exists known_untapped_land_sources ~f:(fun land_src ->
-                    let sources' = land_src :: all_mana_sources in
-                    let total' =
-                      Cr_mana.total_available_mana ~pool:empty_pool ~sources:sources'
-                    in
-                    can_pay_cr_cost_authoritative
-                      ~max_mana:total'
-                      ~life_available
-                      ~pool:empty_pool
-                      ~sources:sources'
-                      wipe_cost)
+          else if List.exists known_untapped_land_sources ~f:(fun (land_src, etb_life_cost) ->
+                    let rem_life = life_available - etb_life_cost in
+                    if rem_life <= 0 && etb_life_cost > 0
+                    then false
+                    else (
+                      let sources' = land_src :: all_mana_sources in
+                      let total' =
+                        Cr_mana.total_available_mana ~pool:empty_pool ~sources:sources'
+                      in
+                      can_pay_cr_cost_authoritative
+                        ~max_mana:total'
+                        ~life_available:(Int.max 0 rem_life)
+                        ~pool:empty_pool
+                        ~sources:sources'
+                        wipe_cost))
           then 1.0
           else if next_turn_unknown_draws <= 0
           then acc
@@ -1027,12 +1049,18 @@ let infer_opponent (view : View.Seat_view.t) (player : View.Public_player_summar
                 (p_hit_unknown_land ~draws:next_turn_unknown_draws ~color_fraction:frac))))
     in
     let max_total_with_known_land =
-      List.fold known_untapped_land_sources ~init:total_mana_sources ~f:(fun acc src ->
-        Int.max
-          acc
-          (Cr_mana.total_available_mana
-             ~pool:empty_pool
-             ~sources:(src :: all_mana_sources)))
+      List.fold
+        known_untapped_land_sources
+        ~init:total_mana_sources
+        ~f:(fun acc (src, etb_life_cost) ->
+          if etb_life_cost > 0 && life_available - etb_life_cost <= 0
+          then acc
+          else
+            Int.max
+              acc
+              (Cr_mana.total_available_mana
+                 ~pool:empty_pool
+                 ~sources:(src :: all_mana_sources)))
     in
     let p_unknown_wipe =
       if Float.(p_known_wipe >= 1.0)

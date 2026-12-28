@@ -1034,96 +1034,672 @@ let determinize_for_seat
   in
   (* Helper to remap canonicalized unrevealed opponent face-down physical IDs across
      all engine state structures so swapping opening deck slots (e.g. slot 4 vs slot 62)
-     produces bit-identical determinizations and snapshots (#09 / P2 #6). *)
+     produces bit-identical determinizations and snapshots (#09 / P1 #3, P1 #4, P2 #6). *)
   let remap_det_ids (remap : Ids.Card_instance_id.t Ids.Card_instance_id.Map.t) =
     if not (Map.is_empty remap)
     then (
       let f id = Map.find remap id |> Option.value ~default:id in
+      let f_opt = Option.map ~f in
+      let f_list = List.map ~f in
+      let f_set = Ids.Card_instance_id.Set.map ~f in
+      let f_map m ~data_f =
+        Map.fold
+          m
+          ~init:Ids.Card_instance_id.Map.empty
+          ~f:(fun ~key ~data acc -> Map.set acc ~key:(f key) ~data:(data_f data))
+      in
       let f_target = function
         | Action.Target.Permanent id -> Action.Target.Permanent (f id)
         | (Player _ | Stack_item _) as other -> other
       in
+      let f_target_opt = Option.map ~f:f_target in
+      let f_target_list = List.map ~f:f_target in
+      let f_src (s : ability_source) : ability_source =
+        { s with source_id = f s.source_id }
+      in
+      let f_act_plan (plan : activation_plan) : activation_plan =
+        { plan with
+          obj_id = f plan.obj_id
+        ; targets = Dsl.Bound_targets.remap_ids plan.targets ~f
+        }
+      in
+      let f_cast_plan (plan : Dsl.Cast_plan.t) : Dsl.Cast_plan.t =
+        Dsl.Cast_plan.remap_ids plan ~f
+      in
+      let f_pay_opt = function
+        | Choose_recipient s -> Choose_recipient s
+        | Pay_card id -> Pay_card (f id)
+        | Pay_mana_mode (id_opt, s, sym) -> Pay_mana_mode (f_opt id_opt, s, sym)
+      in
+      let f_payment_plan (pp : Cr_mana.Payment_plan.t) : Cr_mana.Payment_plan.t =
+        { pp with
+          activations =
+            List.map pp.activations ~f:(fun act ->
+              { act with source_id = f act.source_id })
+        ; delve_exile = f_list pp.delve_exile
+        ; improvise_tap = f_list pp.improvise_tap
+        ; convoke_tap = f_list pp.convoke_tap
+        }
+      in
+      let f_extra_pay (e : additional_payment) : additional_payment =
+        { e with
+          retrace_lands = Option.map e.retrace_lands ~f:f_list
+        ; discardable = f_list e.discardable
+        ; sacrifice_reduction =
+            Option.map e.sacrifice_reduction ~f:(fun (n, ids) -> n, f_list ids)
+        }
+      in
+      let f_gy_orders (orders : graveyard_orders) : graveyard_orders =
+        List.map orders ~f:(fun (s, ids) -> s, f_list ids)
+      in
       let rec f_filter (flt : Object_filter.t) : Object_filter.t =
         match flt with
         | Specific id -> Specific (f id)
+        | Resolved_group grp -> Resolved_group (f_map grp ~data_f:Fn.id)
         | And xs -> And (List.map xs ~f:f_filter)
         | Or xs -> Or (List.map xs ~f:f_filter)
         | Not x -> Not (f_filter x)
-        | other -> other
+        | Power (cmp, q) -> Power (cmp, f_quantity q)
+        | Toughness (cmp, q) -> Toughness (cmp, f_quantity q)
+        | Mana_value (cmp, q) -> Mana_value (cmp, f_quantity q)
+        | ( Any
+          | Self
+          | Attached_to_source
+          | Paired_with_source
+          | Named _
+          | In_zone _
+          | Has_type _
+          | Has_subtype _
+          | Has_basic_land_type _
+          | Has_color _
+          | Colorless
+          | Monocolored
+          | Legendary
+          | Basic
+          | Token
+          | Historic
+          | Planeswalker
+          | Permanent
+          | Controlled_by _
+          | Owned_by _
+          | Tapped
+          | Attacking
+          | Attacked_this_turn
+          | Prepared
+          | Damaged_by_source_this_turn
+          | Phased_by_source
+          | Dealt_damage_this_turn
+          | Suspected
+          | Has_counter _
+          | Has_keyword _ ) as leaf -> leaf
+      and f_quantity (q : Object_filter.quantity) : Object_filter.quantity =
+        match q with
+        | Count_objects flt -> Count_objects (f_filter flt)
+        | Count_colors flt -> Count_colors (f_filter flt)
+        | Count_basic_land_types flt -> Count_basic_land_types (f_filter flt)
+        | Count_distinct_names flt -> Count_distinct_names (f_filter flt)
+        | Count_graveyard flt -> Count_graveyard (f_filter flt)
+        | Sum_power flt -> Sum_power (f_filter flt)
+        | Greatest_power flt -> Greatest_power (f_filter flt)
+        | Least_toughness flt -> Least_toughness (f_filter flt)
+        | Total_mana_value flt -> Total_mana_value (f_filter flt)
+        | Previous_matching flt -> Previous_matching (f_filter flt)
+        | Half_rounded_up q1 -> Half_rounded_up (f_quantity q1)
+        | Scale (n, q1) -> Scale (n, f_quantity q1)
+        | Add (q1, q2) -> Add (f_quantity q1, f_quantity q2)
+        | Max (q1, q2) -> Max (f_quantity q1, f_quantity q2)
+        | ( Const _
+          | X
+          | Trigger_amount
+          | Commander_casts
+          | Creatures_died_this_turn
+          | Smallest_hand_size
+          | Controller_life
+          | Controller_hand_size
+          | Source_level
+          | Visits_this_turn
+          | Controller_library_size
+          | Controller_graveyard_size
+          | Source_counters _
+          | Opponent_noncombat_damage_this_turn
+          | Devotion _
+          | Source_counter_total
+          | Spells_cast_this_turn
+          | Instants_sorceries_cast_this_turn
+          | Life_gained_this_turn
+          | Life_lost_this_turn _
+          | Cards_drawn_this_turn _
+          | Experience_counters
+          | Rad_counters
+          | Recipient_hand_size
+          | Recipient_life_lost_this_turn
+          | Half_recipient_life_rounded_up
+          | Target_hand_size _
+          | Previous_max_count
+          | Previous_count
+          | Previous_power
+          | Previous_mana_value
+          | Attacking_creature_count ) as leaf -> leaf
       in
-      det.battlefield <- List.map det.battlefield ~f;
+      let rec f_stack_item (item : stack_item) : stack_item =
+        let choice =
+          match item.choice with
+          | No_choice | Promised_gift _ -> item.choice
+          | Additional_targets { rule; targets } ->
+            Additional_targets { rule; targets = f_target_list targets }
+        in
+        let kind =
+          match item.kind with
+          | Spell ({ plan; _ } as sp) ->
+            Spell { sp with plan = f_cast_plan plan }
+          | Activated ({ source; _ } as ac) ->
+            Activated { ac with source = f_src source }
+          | Triggered tr -> Triggered (f_trigger tr)
+        in
+        { item with
+          source_card_id = f item.source_card_id
+        ; target = f_target_opt item.target
+        ; choice
+        ; target_versions = List.map item.target_versions ~f:(fun (id, v) -> f id, v)
+        ; kind
+        }
+      and f_trigger_subject = function
+        | Event_permanent src -> Event_permanent (f_src src)
+        | Event_cards srcs -> Event_cards (List.map srcs ~f:f_src)
+        | Event_player s -> Event_player s
+        | Event_stack_item sid -> Event_stack_item sid
+        | Event_spell (item, kw) -> Event_spell (f_stack_item item, kw)
+      and f_trigger (tr : pending_trigger) : pending_trigger =
+        { tr with
+          source = f_src tr.source
+        ; subject = Option.map tr.subject ~f:f_trigger_subject
+        }
+      in
+      let f_cast_frame (c : Stack_frame.cast) : Stack_frame.cast =
+        { c with
+          plan = f_cast_plan c.plan
+        ; payment = f_payment_plan c.payment
+        ; extra = f_extra_pay c.extra
+        ; retrace_land = f_opt c.retrace_land
+        ; discard = f_opt c.discard
+        ; sacrifices = f_list c.sacrifices
+        }
+      in
+      let f_act_frame (a : Stack_frame.activation) : Stack_frame.activation =
+        { a with
+          plan = f_act_plan a.plan
+        ; payment = List.map a.payment ~f:f_pay_opt
+        ; mana = f_payment_plan a.mana
+        }
+      in
+      let f_copying (c : Stack_frame.copying) : Stack_frame.copying =
+        { c with
+          original = f_stack_item c.original
+        ; chosen_rev = List.map c.chosen_rev ~f:f_target_opt
+        }
+      in
+      let f_stack_choice (sc : Stack_frame.choice) : Stack_frame.choice =
+        match sc with
+        | Modes (item, modes, idxs) -> Modes (f_stack_item item, modes, idxs)
+        | Independent_target (item, modes, first, cands) ->
+          Independent_target
+            (f_stack_item item, modes, f_target_opt first, f_target_list cands)
+        | Mode_targets (sid, modes, rule, cands) ->
+          Mode_targets (sid, modes, rule, f_target_list cands)
+        | Gift (item, seats) -> Gift (f_stack_item item, seats)
+        | Other_targets (item, rule, cands) ->
+          Other_targets (f_stack_item item, rule, f_target_list cands)
+        | All_targets (sid, rule, cands) -> All_targets (sid, rule, f_target_list cands)
+        | Activation_target (plan, rule, ids) ->
+          Activation_target (f_act_plan plan, rule, f_list ids)
+        | Divide (item, rule, cands) ->
+          Divide (f_stack_item item, rule, f_target_list cands)
+        | Sacrifice_for_cost (plan, leave, ids) ->
+          Sacrifice_for_cost (f_cast_plan plan, leave, f_list ids)
+        | Pay_casualty (c, counts, ids) -> Pay_casualty (f_cast_frame c, counts, f_list ids)
+        | Delve (c, ids) -> Delve (f_cast_frame c, f_list ids)
+        | Improvise (c, ids) -> Improvise (f_cast_frame c, f_list ids)
+        | Retrace (c, ids) -> Retrace (f_cast_frame c, f_list ids)
+        | Life_or_discard (c, ids, pp) ->
+          Life_or_discard (f_cast_frame c, f_list ids, Option.map pp ~f:f_payment_plan)
+        | Copy_target (cp, opts) ->
+          Copy_target (f_copying cp, List.map opts ~f:f_target_opt)
+        | Order_copies (items, n) -> Order_copies (List.map items ~f:f_stack_item, n)
+        | Cast_during_resolution plans ->
+          Cast_during_resolution (List.map plans ~f:f_cast_plan)
+        | Choose_copy_to_cast (plans, srcs) ->
+          Choose_copy_to_cast (List.map plans ~f:f_cast_plan, List.map srcs ~f:f_src)
+        | Pay_trigger_life (item, n, mode) ->
+          Pay_trigger_life (f_stack_item item, n, mode)
+      in
+      let f_stack_step (st : Stack_frame.step) : Stack_frame.step =
+        match st with
+        | Pay_cast c -> Pay_cast (f_cast_frame c)
+        | Commit_cast (c, ord) -> Commit_cast (f_cast_frame c, f_gy_orders ord)
+        | Announce_cast c -> Announce_cast (f_cast_frame c)
+        | Pay_activation (a, ord) -> Pay_activation (f_act_frame a, f_gy_orders ord)
+        | Permanent_entered (s, id, plan) -> Permanent_entered (s, f id, f_cast_plan plan)
+        | Copy_group (ph, items, n) -> Copy_group (ph, List.map items ~f:f_stack_item, n)
+        | Offer_copies (s, srcs) -> Offer_copies (s, List.map srcs ~f:f_src)
+        | Leave_stack (id, s_opt) -> Leave_stack (f id, s_opt)
+      in
+      let f_entrant (e : Zone_frame.entrant) : Zone_frame.entrant =
+        { e with card = f e.card; attach_to = f_opt e.attach_to }
+      in
+      let f_entry (e : Zone_frame.entry) : Zone_frame.entry =
+        { e with request = f_entrant e.request }
+      in
+      let f_batch (b : Zone_frame.batch) : Zone_frame.batch =
+        { prepared_rev = List.map b.prepared_rev ~f:f_entry
+        ; remaining = List.map b.remaining ~f:f_entrant
+        }
+      in
+      let f_roll (r : Zone_frame.roll) : Zone_frame.roll =
+        let purpose =
+          match r.purpose with
+          | Effect_result | Visit -> r.purpose
+          | Entering (b, e, n) -> Entering (f_batch b, f_entry e, n)
+        in
+        { r with
+          purpose
+        ; rerolls = List.map r.rerolls ~f:(fun (id, c) -> f id, c)
+        ; exchanges = f_list r.exchanges
+        }
+      in
+      let f_entry_order (eo : Zone_frame.entry_order) : Zone_frame.entry_order =
+        { eo with
+          groups = List.map eo.groups ~f:(fun (s, es) -> s, List.map es ~f:f_entry)
+        ; ordered_rev = List.map eo.ordered_rev ~f:f_entry
+        }
+      in
+      let f_moves (m : Zone_frame.moves) : Zone_frame.moves =
+        { m with cards = List.map m.cards ~f:(fun (id, z) -> f id, z) }
+      in
+      let f_sba (s : Zone_frame.sba) : Zone_frame.sba =
+        { s with
+          deaths = List.map s.deaths ~f:(fun (id, c) -> f id, c)
+        ; sacrifices = f_list s.sacrifices
+        ; leaving = f_list s.leaving
+        ; detach = f_list s.detach
+        ; counters = List.map s.counters ~f:(fun (id, n) -> f id, n)
+        }
+      in
+      let f_sba_task = function
+        | Zone_frame.Commander_return id -> Zone_frame.Commander_return (f id)
+        | Legend (nm, ids) -> Legend (nm, f_list ids)
+        | Order_graveyard ids -> Order_graveyard (f_list ids)
+      in
+      let f_sba_round (r : Zone_frame.sba_round) : Zone_frame.sba_round =
+        { r with
+          actions = f_sba r.actions
+        ; returns = f_list r.returns
+        ; losers = f_list r.losers
+        ; orders = f_gy_orders r.orders
+        ; pending = Map.map r.pending ~f:(fun (b, ts) -> b, List.map ts ~f:f_sba_task)
+        }
+      in
+      let f_graveyards (g : Zone_frame.graveyards) : Zone_frame.graveyards =
+        let action =
+          match g.action with
+          | Move m -> Zone_frame.Move (f_moves m)
+          | Bury (bur, pairs) ->
+            let bur =
+              match bur with
+              | To_graveyard | Sacrifice_cost | Sacrifice_effect -> bur
+              | Destroy ds -> Destroy (List.map ds ~f:(fun (id, c) -> f id, c))
+              | State_based (sba, ids) -> State_based (f_sba sba, f_list ids)
+            in
+            Bury (bur, List.map pairs ~f:(fun (id, z) -> f id, z))
+          | Sacrifice_payment (Activation a) -> Sacrifice_payment (Activation (f_act_frame a))
+          | Sacrifice_payment (Spell c) -> Sacrifice_payment (Spell (f_cast_frame c))
+        in
+        { g with
+          action
+        ; orders = f_gy_orders g.orders
+        ; groups = List.map g.groups ~f:(fun (s, ids) -> s, f_list ids)
+        }
+      in
+      let f_commanders (c : Zone_frame.commanders) : Zone_frame.commanders =
+        { c with
+          moves = f_moves c.moves
+        ; selected = f_list c.selected
+        ; candidates = List.map c.candidates ~f:(fun (id, z) -> f id, z)
+        }
+      in
+      let f_transfers (tr : Zone_frame.transfers) : Zone_frame.transfers =
+        { tr with
+          selected = List.map tr.selected ~f:(fun (a, id, b) -> a, f id, b)
+        ; remaining = List.map tr.remaining ~f:(fun (a, id) -> a, f id)
+        }
+      in
+      let f_aura_returns (ar : Zone_frame.aura_returns) : Zone_frame.aura_returns =
+        { ar with
+          cards = f_list ar.cards
+        ; auras = List.map ar.auras ~f:(fun (id, p) -> f id, p)
+        ; attachments = f_map ar.attachments ~data_f:f
+        }
+      in
+      let f_zone_choice (zc : Zone_frame.choice) : Zone_frame.choice =
+        match zc with
+        | Roll_order r -> Roll_order (f_roll r)
+        | Ignore_roll r -> Ignore_roll (f_roll r)
+        | Reroll (r, xs) ->
+          Reroll (f_roll r, List.map xs ~f:(fun (id, pp) -> f id, f_payment_plan pp))
+        | Exchange_roll (r, xs) ->
+          Exchange_roll (f_roll r, List.map xs ~f:(fun (id, k) -> f id, k))
+        | Opening_permanent ids -> Opening_permanent (f_list ids)
+        | Entry_tap_order (b, e) -> Entry_tap_order (f_batch b, f_entry e)
+        | Entry_controller (b, e, ss) -> Entry_controller (f_batch b, f_entrant e, ss)
+        | Entry_mode (b, e, c, s) -> Entry_mode (f_batch b, f_entry e, c, s)
+        | Entry_life (b, e, s, n) -> Entry_life (f_batch b, f_entry e, s, n)
+        | Entry_reveal (b, e, ids) -> Entry_reveal (f_batch b, f_entry e, f_list ids)
+        | Order_entries (eo, s, es) ->
+          Order_entries (f_entry_order eo, s, List.map es ~f:f_entry)
+        | Aura_attachment (ar, id, ids) ->
+          Aura_attachment (f_aura_returns ar, f id, f_list ids)
+        | Commander (cm, id, z, b) -> Commander (f_commanders cm, f id, z, b)
+        | Graveyard (g, ids) -> Graveyard (f_graveyards g, f_list ids)
+        | State_order (sr, ts) -> State_order (f_sba_round sr, List.map ts ~f:f_sba_task)
+        | State_choice (sr, tk) -> State_choice (f_sba_round sr, f_sba_task tk)
+        | Draw_replacement -> Draw_replacement
+        | Transfer_damage (tr, id, ss) -> Transfer_damage (f_transfers tr, f id, ss)
+        | Trigger_permanents (sid, rule, ids, b) ->
+          Trigger_permanents (sid, rule, f_list ids, b)
+        | Trigger_mode (tr, ms, ns) -> Trigger_mode (f_trigger tr, ms, ns)
+        | Per_opponent (sid, a, ss, b) -> Per_opponent (sid, f_list a, ss, f_list b)
+        | Trigger_order trs -> Trigger_order (List.map trs ~f:f_trigger)
+      in
+      let f_zone_step (zs : Zone_frame.step) : Zone_frame.step =
+        match zs with
+        | Opening_actions ss -> Opening_actions ss
+        | Prepare_entries b -> Prepare_entries (f_batch b)
+        | Return_auras ar -> Return_auras (f_aura_returns ar)
+        | Draw_cards (s, n) -> Draw_cards (s, n)
+        | Transfer tr -> Transfer (f_transfers tr)
+        | Draw_step -> Draw_step
+        | Land_played (s, id) -> Land_played (s, f id)
+      in
+      let f_eff_ctx (ctx : Effect_frame.context) : Effect_frame.context =
+        { ctx with
+          item = Option.map ctx.item ~f:f_stack_item
+        ; event_subject = f_target_opt ctx.event_subject
+        ; source_id = f ctx.source_id
+        ; target = f_target_opt ctx.target
+        }
+      in
+      let f_collection : 'a. 'a Effect_frame.collection -> task_f:('a -> 'a) -> 'a Effect_frame.collection =
+        fun c ~task_f ->
+          { c with
+            task = task_f c.task
+          ; picks = List.map c.picks ~f:(fun (s, ids) -> s, f_list ids)
+          }
+      in
+      let f_sel (s : Effect_frame.selection) : Effect_frame.selection =
+        { s with filter = f_filter s.filter }
+      in
+      let f_srch (s : Effect_frame.search) : Effect_frame.search =
+        { s with filter = f_filter s.filter }
+      in
+      let f_eff_choice (ec : Effect_frame.choice) : Effect_frame.choice =
+        match ec with
+        | Replace_tokens (cr, idxs) ->
+          Replace_tokens ({ cr with created = f_list cr.created }, idxs)
+        | Acknowledge | Call_coin | May _ | Choose_branch _ | Modal _ | Choose_opponent _
+        | Shuffle | Mana _ | Join_forces _ | Optional_draw _ -> ec
+        | Acknowledge_top id -> Acknowledge_top (f id)
+        | Take_revealed (s, a, b) -> Take_revealed (s, f_list a, f_list b)
+        | Designate_bearer ids -> Designate_bearer (f_list ids)
+        | Discard (a, bs, cs) ->
+          Discard
+            ( f_list a
+            , List.map bs ~f:f_list
+            , List.map cs ~f:(fun (s, n, ids) -> s, n, f_list ids) )
+        | Tuck id -> Tuck (f id)
+        | Select_cards (coll, ids) ->
+          Select_cards (f_collection coll ~task_f:f_sel, f_list ids)
+        | Sacrifice (sac, ids) ->
+          Sacrifice
+            ( { sac with filter = f_filter sac.filter; victims = f_list sac.victims }
+            , f_list ids )
+        | Sacrifice_for_trigger (ids, lbl, ce) ->
+          Sacrifice_for_trigger (f_list ids, lbl, ce)
+        | Counter_unless_paid (item, pp) ->
+          Counter_unless_paid (f_stack_item item, f_payment_plan pp)
+        | Offer_search coll -> Offer_search (f_collection coll ~task_f:f_srch)
+        | Search_cards (s, coll, ids) ->
+          Search_cards (s, f_collection coll ~task_f:f_srch, f_list ids)
+        | Choose_tap_state ids -> Choose_tap_state (f_list ids)
+        | Attack_copy (ac, opts) ->
+          Attack_copy
+            ( { ac with
+                assignments = List.map ac.assignments ~f:(fun (s, id_opt) -> s, f_opt id_opt)
+              }
+            , List.map opts ~f:f_opt )
+        | Tap_cards (ta, ids) -> Tap_cards (ta, f_list ids)
+        | Scry (b, a, r) -> Scry (b, f_list a, f_list r)
+        | Order_kept (b, a, k, r) -> Order_kept (b, f_list a, f_list k, f_list r)
+        | Take_cards (a, r, d) -> Take_cards (f_list a, f_list r, d)
+        | Opposing_creature ids -> Opposing_creature (f_list ids)
+        | Your_creature (id_opt, ids) -> Your_creature (f_opt id_opt, f_list ids)
+        | Exile_or_fight ids -> Exile_or_fight (f_list ids)
+        | Bottom_linked ids -> Bottom_linked (f_list ids)
+        | Link_permanent lp ->
+          Link_permanent
+            { lp with
+              candidates = f_list lp.candidates
+            ; links = List.map lp.links ~f:f_src
+            }
+        | Order_bottom (a, r) -> Order_bottom (f_list a, f_list r)
+        | Order_top (a, r, b) -> Order_top (f_list a, f_list r, b)
+        | Top_permutation (os, r) -> Top_permutation (List.map os ~f:f_list, f_list r)
+        | Pair ids -> Pair (f_list ids)
+        | Redirect (sid, ts) -> Redirect (sid, f_target_list ts)
+        | Equip_token (id, ids) -> Equip_token (f id, f_list ids)
+        | Iteration_hand ids -> Iteration_hand (f_list ids)
+        | Iteration_bottom ids -> Iteration_bottom (f_list ids)
+        | Gifts_pick (s, a, b) -> Gifts_pick (s, f_list a, f_list b)
+        | Gifts_split ids -> Gifts_split (f_list ids)
+        | Keep_creature (kp, ids) ->
+          Keep_creature
+            ( { kp with
+                choices = List.map kp.choices ~f:(fun (id, cs) -> f id, f_list cs)
+              }
+            , f_list ids )
+        | Return_destroyed ids -> Return_destroyed (f_list ids)
+      in
+      let f_eff_step (es : Effect_frame.step) : Effect_frame.step =
+        match es with
+        | Next_chooser _ | Resolve_sequence _ | Queue_reflexive _ | Record_draws _
+        | Remove_spell _ | Truce _ | Sweep _ | Draw_then_gain _ -> es
+        | Bottom_random (s, ids) -> Bottom_random (s, f_list ids)
+        | Report_return id -> Report_return (f id)
+        | Return_at_end_step ids -> Return_at_end_step (f_list ids)
+        | Refresh_card id -> Refresh_card (f id)
+        | Record_cards ids -> Record_cards (f_list ids)
+        | Bottom_exiled_randomly srcs -> Bottom_exiled_randomly (List.map srcs ~f:f_src)
+        | Collect_players coll ->
+          Collect_players
+            (f_collection coll ~task_f:(function
+               | Effect_frame.Select sel -> Effect_frame.Select (f_sel sel)
+               | Search srch -> Search (f_srch srch)))
+        | Shuffle_search (s, ids, pos) -> Shuffle_search (s, f_list ids, pos)
+        | Grant_exile (ids, dur, b) -> Grant_exile (f_list ids, dur, b)
+        | Bottom (a, b) -> Bottom (f_list a, f_list b)
+        | Iteration ids -> Iteration (f_list ids)
+        | Approach id_opt -> Approach (f_opt id_opt)
+        | Warp id -> Warp (f id)
+        | Return_after_sweep ids -> Return_after_sweep (f_list ids)
+      in
+      let f_combat_attacks (a : Combat_frame.attacks) : Combat_frame.attacks =
+        { assignments =
+            List.map a.assignments ~f:(fun x -> { x with attacker = f x.attacker })
+        ; destinations =
+            List.map a.destinations ~f:(fun (id, ds) ->
+              f id, List.map ds ~f:(fun (lbl, w_opt, n) -> lbl, f_opt w_opt, n))
+        ; taps = f_set a.taps
+        ; walkers = f_map a.walkers ~data_f:f
+        }
+      in
+      let f_packet (pk : Combat_frame.packet) : Combat_frame.packet =
+        { pk with source_id = f pk.source_id; target = f_target pk.target }
+      in
+      let f_assignment (asgn : Combat_frame.assignment) : Combat_frame.assignment =
+        { asgn with
+          packets_rev = List.map asgn.packets_rev ~f:f_packet
+        ; attacks = List.map asgn.attacks ~f:(fun x -> { x with attacker = f x.attacker })
+        }
+      in
+      let f_division (d : Combat_frame.division) : Combat_frame.division =
+        { d with
+          assignment = f_assignment d.assignment
+        ; attacker = f d.attacker
+        ; destination = f_target_opt d.destination
+        ; blockers = f_list d.blockers
+        ; remaining = List.map d.remaining ~f:(fun (id, n) -> f id, n)
+        }
+      in
+      let f_combat_choice (cc : Combat_frame.choice) : Combat_frame.choice =
+        match cc with
+        | Attack_destination (a, id, opts) ->
+          Attack_destination
+            ( f_combat_attacks a
+            , f id
+            , List.map opts ~f:(fun (w_opt, n, pp_opt) ->
+                f_opt w_opt, n, Option.map pp_opt ~f:f_payment_plan) )
+        | Damage_amount (lbl, pairs, alloc) ->
+          let alloc =
+            match alloc with
+            | Combat_frame.Trample (d, a, b) -> Combat_frame.Trample (f_division d, a, b)
+            | Blocker (d, a, id, b) -> Blocker (f_division d, a, f id, b)
+          in
+          Damage_amount (lbl, pairs, alloc)
+        | Order_prevention (dmg, prevs) ->
+          Order_prevention
+            ({ dmg with unprevented = List.map dmg.unprevented ~f:f_packet }, prevs)
+        | Prevent (dmg, p1, rest) ->
+          Prevent
+            ({ dmg with unprevented = List.map dmg.unprevented ~f:f_packet }, p1, rest)
+        | Cleanup_discard ids -> Cleanup_discard (f_list ids)
+      in
+      let rec f_phase_return (Phase_in (id, ts, children)) =
+        Phase_in (f id, ts, List.map children ~f:f_phase_return)
+      in
+      det.battlefield <- f_list det.battlefield;
+      det.commanders_pending_cz_sba <- f_list det.commanders_pending_cz_sba;
+      det.departed_tokens <- f_list det.departed_tokens;
+      Array.iter det.players ~f:(fun p ->
+        p.exile <- f_list p.exile;
+        p.graveyard <- f_list p.graveyard;
+        p.command_zone <- f_list p.command_zone;
+        p.ring_bearer <- Option.map p.ring_bearer ~f:(fun (id, ts) -> f id, ts);
+        p.phase_in_at_untap <- List.map p.phase_in_at_untap ~f:f_phase_return;
+        p.phase_in_on_visit
+        <- List.map p.phase_in_on_visit ~f:(fun (n, rs) -> n, List.map rs ~f:f_phase_return));
+      scrubbed_exile_ids := f_set !scrubbed_exile_ids;
       det.public_id_aliases
       <- Map.map det.public_id_aliases ~f:(fun (phys_id, ts) -> f phys_id, ts);
       det.active_effects
       <- List.map det.active_effects ~f:(fun eff ->
            { eff with
-             source_id = Option.map eff.source_id ~f
+             source_id = f_opt eff.source_id
            ; filter = f_filter eff.filter
            });
-      det.phased_static_grants
-      <- Map.fold
-           det.phased_static_grants
-           ~init:Ids.Card_instance_id.Map.empty
-           ~f:(fun ~key ~data acc -> Map.set acc ~key:(f key) ~data);
+      det.phased_static_grants <- f_map det.phased_static_grants ~data_f:Fn.id;
       det.combat.attacks
       <- List.map det.combat.attacks ~f:(fun a -> { a with attacker = f a.attacker });
       det.combat.blocks
       <- List.map det.combat.blocks ~f:(fun (b : Action.Block_assignment.t) ->
            { Action.Block_assignment.blocker = f b.blocker; attacker = f b.attacker });
-      det.combat.blocked_attackers <- Ids.Card_instance_id.Set.map det.combat.blocked_attackers ~f;
-      det.combat.blocking_creatures <- Ids.Card_instance_id.Set.map det.combat.blocking_creatures ~f;
-      det.combat.first_strikers <- Ids.Card_instance_id.Set.map det.combat.first_strikers ~f;
+      det.combat.blocked_attackers <- f_set det.combat.blocked_attackers;
+      det.combat.blocking_creatures <- f_set det.combat.blocking_creatures;
+      det.combat.first_strikers <- f_set det.combat.first_strikers;
       det.combat.walker_targets
-      <- Map.fold
-           det.combat.walker_targets
-           ~init:Ids.Card_instance_id.Map.empty
-           ~f:(fun ~key ~data acc ->
-             let data =
-               match data with
-               | Attacked id -> Attacked (f id)
-               | Removed_from_combat -> Removed_from_combat
+      <- f_map det.combat.walker_targets ~data_f:(function
+           | Attacked id -> Attacked (f id)
+           | Removed_from_combat -> Removed_from_combat);
+      det.stack <- List.map det.stack ~f:f_stack_item;
+      det.pending_triggers <- List.map det.pending_triggers ~f:f_trigger;
+      det.delayed_triggers
+      <- List.map det.delayed_triggers ~f:(fun d ->
+           { d with trigger = f_trigger d.trigger });
+      det.trigger_batches
+      <- List.map det.trigger_batches ~f:(function
+           | Order_triggers trs -> Order_triggers (List.map trs ~f:f_trigger)
+           | Place_triggers trs -> Place_triggers (List.map trs ~f:f_trigger));
+      det.play_permissions
+      <- List.map det.play_permissions ~f:(fun perm ->
+           let scope =
+             match perm.scope with
+             | One (id, ts) -> Play_permission.One (f id, ts)
+             | Matching m ->
+               Matching
+                 { m with filter = f_filter m.filter; source = f_src m.source }
+           in
+           { perm with scope });
+      det.pending_continuation
+      <- Option.map det.pending_continuation ~f:(function
+           | Await_choice { origin; decision } ->
+             let origin =
+               match origin with
+               | Replacement (Entry id) -> Replacement (Entry (f id))
+               | (Standalone | Rule_action | During_resolution | Replacement Damage) as o -> o
              in
-             Map.set acc ~key:(f key) ~data);
-      det.stack
-      <- List.map det.stack ~f:(fun item ->
-           let choice =
-             match item.choice with
-             | No_choice | Promised_gift _ -> item.choice
-             | Additional_targets { rule; targets } ->
-               Additional_targets { rule; targets = List.map targets ~f:f_target }
-           in
-           let kind =
-             match item.kind with
-             | Spell ({ plan; _ } as sp) ->
-               Spell { sp with plan = Dsl.Cast_plan.remap_ids plan ~f }
-             | Activated ({ source; _ } as ac) ->
-               Activated { ac with source = { source with source_id = f source.source_id } }
-             | Triggered tr -> Triggered tr
-           in
-           { item with
-             source_card_id = f item.source_card_id
-           ; target = Option.map item.target ~f:f_target
-           ; choice
-           ; target_versions = List.map item.target_versions ~f:(fun (id, v) -> f id, v)
-           ; kind
-           });
+             let decision =
+               match decision with
+               | Zone_choice zc -> Zone_choice (f_zone_choice zc)
+               | Effect_choice (ctx, ec) -> Effect_choice (f_eff_ctx ctx, f_eff_choice ec)
+               | Stack_choice sc -> Stack_choice (f_stack_choice sc)
+               | Combat_choice cc -> Combat_choice (f_combat_choice cc)
+             in
+             Await_choice { origin; decision }
+           | Choose_activation_payment { plan; candidates } ->
+             Choose_activation_payment
+               { plan = f_act_plan plan
+               ; candidates = List.map candidates ~f:f_pay_opt
+               }
+           | Trigger_payment_prompt { item; payer; event_subject; mana; if_paid } ->
+             Trigger_payment_prompt
+               { item = f_stack_item item
+               ; payer
+               ; event_subject = f_target_opt event_subject
+               ; mana
+               ; if_paid
+               }
+           | Choose_x { action; x_options } ->
+             let action =
+               match action with
+               | Cast (plan, cols) -> Cast (f_cast_plan plan, cols)
+               | Activate (plan, cols) -> Activate (f_act_plan plan, cols)
+             in
+             Choose_x { action; x_options }
+           | Choose_trigger_target { stack_id; candidates } ->
+             Choose_trigger_target { stack_id; candidates = f_target_list candidates });
+      det.pending_steps
+      <- List.map det.pending_steps ~f:(function
+           | Zone_step zs -> Zone_step (f_zone_step zs)
+           | Effect_step (ctx, es) -> Effect_step (f_eff_ctx ctx, f_eff_step es)
+           | Stack_step ss -> Stack_step (f_stack_step ss)
+           | (Finish_cleanup | Finish_resolution _) as leaf -> leaf);
+      det.resolving_stack_context
+      <- Option.map det.resolving_stack_context ~f:(fun rc ->
+           { rc with resolving = f_stack_item rc.resolving });
+      det.pending_target_choices
+      <- List.map det.pending_target_choices ~f:(fun (sid, s, lbl, ts) ->
+           sid, s, lbl, f_target_list ts);
+      det.temporary_reveals
+      <- List.map det.temporary_reveals ~f:(fun (id, ts, vis) -> f id, ts, vis);
       det.pending_internal_choices
       <- List.map det.pending_internal_choices ~f:(function
-           | Int_cast_spell plan -> Int_cast_spell (Dsl.Cast_plan.remap_ids plan ~f)
-           | Int_activate_ability plan ->
-             Int_activate_ability
-               { plan with
-                 obj_id = f plan.obj_id
-               ; targets = Dsl.Bound_targets.remap_ids plan.targets ~f
-               }
+           | Int_cast_spell plan -> Int_cast_spell (f_cast_plan plan)
+           | Int_activate_ability plan -> Int_activate_ability (f_act_plan plan)
            | Int_play_land p -> Int_play_land { p with obj_id = f p.obj_id }
            | Int_exile_from_hand p -> Int_exile_from_hand { p with obj_id = f p.obj_id }
            | Int_pass -> Int_pass);
       (* @deterministic-order-ok: pure per-object reference update *)
       Hashtbl.iter det.objects ~f:(fun o ->
-        o.attached_to <- Option.map o.attached_to ~f;
-        o.paired_with <- Option.map o.paired_with ~f;
-        o.exiled_by <- Option.map o.exiled_by ~f))
+        o.attached_to <- f_opt o.attached_to;
+        o.paired_with <- f_opt o.paired_with;
+        o.exiled_by <- f_opt o.exiled_by))
   in
   let sorted_seats = List.sort det.seats ~compare:Seat.compare in
   List.iter sorted_seats ~f:(fun s ->
@@ -1203,38 +1779,38 @@ let determinize_for_seat
         in
         let hidden_hand_count = List.length hidden_hand_ids in
         let hidden_lib_count = List.length hidden_lib_ids in
-        (* Include unrevealed face-down objects owned by [s] (on battlefield or stack) in
-           the canonical ID pool so swapping opening deck slots yields identical IDs
-           across battlefield, hand, and library (#09 / P2 #6). *)
+        (* Include unrevealed face-down objects owned by [s] (on battlefield, stack, or
+           face-down exile such as Foretell) in the canonical ID pool so swapping opening
+           deck slots yields identical IDs across all zones (#09 / P1 #2, P2 #6). *)
         let unrevealed_fd_objs =
+          let is_unrevealed_fd (o : Cr_object.t) =
+            o.face_down
+            && Seat.equal o.owner s
+            && (not o.is_commander)
+            && Option.is_some o.public_id
+            && not (can_view_face_down o)
+          in
           let on_bf =
             List.filter_map det.battlefield ~f:(fun id ->
               let o = obj_exn det id in
-              Option.some_if
-                (o.face_down
-                 && Seat.equal o.owner s
-                 && (not o.is_commander)
-                 && Option.is_some o.public_id
-                 && not (can_view_face_down o))
-                o)
+              Option.some_if (is_unrevealed_fd o) o)
           in
           let on_stack =
             List.filter_map (visible_stack det) ~f:(fun item ->
               match item.kind with
               | Spell { plan = { obj_id; _ }; origin = Cast_card } ->
                 let o = obj_exn det obj_id in
-                Option.some_if
-                  (o.face_down
-                   && Seat.equal o.owner s
-                   && (not o.is_commander)
-                   && Option.is_some o.public_id
-                   && not (can_view_face_down o))
-                  o
+                Option.some_if (is_unrevealed_fd o) o
               | Spell { origin = Cast_copy _ | Spell_copy; _ }
               | Triggered _
               | Activated _ -> None)
           in
-          (on_bf @ on_stack)
+          let in_exile =
+            List.filter_map p.exile ~f:(fun id ->
+              let o = obj_exn det id in
+              Option.some_if (is_unrevealed_fd o) o)
+          in
+          (on_bf @ on_stack @ in_exile)
           |> List.stable_dedup ~compare:(fun a b -> Ids.Card_instance_id.compare a.id b.id)
           |> List.sort ~compare:(fun a b ->
                Ids.Card_instance_id.compare
@@ -1622,9 +2198,11 @@ let determinize_for_seat
              update_choose_options prompt_seat ~header ~min:min_s ~max:count opts)
          | _ -> ())
       | Some _ -> ())
-   | None, Some (prompt_seat, Priority choices) ->
-     (* Prune any retained Turn_face_up choice whose underlying object was scrubbed to a
-        non-disguisable face so every retained pending choice stays executable (#09 / P1 #1). *)
+   | _ -> ());
+  (* Prune any retained Turn_face_up choice whose underlying object was scrubbed to a
+     non-disguisable face so every retained pending choice stays executable (#09 / P1 #1). *)
+  (match det.pending_prompt with
+   | Some (prompt_seat, Priority choices) ->
      let is_executable_internal = function
        | Int_activate_ability { obj_id; kind = Turn_face_up; _ } ->
          (match find_obj det obj_id with
@@ -1965,6 +2543,7 @@ let create
           ; departed_tokens = []
           ; public_id_aliases = Ids.Card_instance_id.Map.empty
           ; next_public_id = 1_000_000
+          ; public_id_allocator = `Disjoint
           ; extra_turns = []
           ; combats_started = 0
           ; extra_combats = []
@@ -2181,7 +2760,9 @@ module Inspect = struct
     map_stack_entries t ~f:(fun item ~kind:_ ~face -> item, face)
   ;;
 
-  let event_count t = Ids.Event_seq.to_int t.next_seq
+  let event_revision t = Ids.Event_seq.to_int t.next_seq
+
+  let set_public_id_allocator t allocator = t.public_id_allocator <- allocator
 
   let combat_attackers t =
     if not (in_combat_phase t.phase)
