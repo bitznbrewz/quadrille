@@ -390,8 +390,9 @@ module Manager = struct
             in
             if (not persisted.round_mulligans) || migrated_rules_metadata
             then (
-              persist_room_snapshot t room;
-              Throttle.prior_jobs_done room.save_sequencer)
+              match%map persist_room_snapshot_sync t room with
+              | Ok () -> ()
+              | Error err -> Error.raise err)
             else return ()
           | Ok (Error err) ->
             Log.Global.error

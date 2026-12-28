@@ -5096,19 +5096,33 @@ let%test_unit "Review #13: legacy turn-up discounts/restrictions, multiplayer ob
   [%test_eq: Sexp.t] snap_oc0 snap_oc1;
   let _, _, t_oc2, zed_id = make_onyx_cmd_world 2 in
   (* Accept Command replacement (index 0 = "Command zone") -> suspends at Graveyard
-     ordering! *)
+     ordering!
+     - Observer = Seat_0 (owner): Zedruu stays bound to Command!
+     - Observer = Seat_1 (opponent): private Command answer is erased so accepting vs
+       declining produces bit-identical snapshots and both pass invariants (Review #14 P1
+       #3, P1 #4). *)
   act t_oc2 Seat_0 (Choose_option_indices [ 0 ]);
-  let det_oc2 =
+  let det_oc2_owner =
+    Cr_engine.determinize_for_seat
+      t_oc2
+      ~observer:Seat_0
+      ~seed:37
+      ~sample_opponent_cards:sample_all_plains
+  in
+  Cr_engine.invariant det_oc2_owner;
+  act det_oc2_owner Seat_0 (Choose_option_indices [ 0; 1 ]);
+  Cr_engine.invariant det_oc2_owner;
+  [%test_eq: Zone.t] Command (I.find_object det_oc2_owner zed_id |> Option.value_exn).zone;
+  let det_oc2_opp =
     Cr_engine.determinize_for_seat
       t_oc2
       ~observer:Seat_1
       ~seed:37
       ~sample_opponent_cards:sample_all_plains
   in
-  Cr_engine.invariant det_oc2;
-  act det_oc2 Seat_0 (Choose_option_indices [ 0; 1 ]);
-  Cr_engine.invariant det_oc2;
-  [%test_eq: Zone.t] Command (I.find_object det_oc2 zed_id |> Option.value_exn).zone;
+  Cr_engine.invariant det_oc2_opp;
+  act det_oc2_opp Seat_0 (Choose_option_indices [ 0; 1 ]);
+  Cr_engine.invariant det_oc2_opp;
   (* P1 #5: Gifts Ungiven ([moves.revealed = true]) preserves publicly revealed selections
      (Opt + Grizzly Bears to graveyard, Ponder + Shivan Dragon to hand). *)
   let t_gifts = engine () in
@@ -5256,4 +5270,315 @@ let%test_unit "Review #13: legacy turn-up discounts/restrictions, multiplayer ob
   let dm_256 = measure_det_mill_alloc 256 in
   let dm_512 = measure_det_mill_alloc 512 in
   assert (Float.(dm_512 /. Float.max 1.0 dm_256 < 2.8))
+;;
+
+let%test_unit "Review #14: legacy priority invalidation, observer Onyx/Gifts top \
+               preservation, private Commander answer erasure, Fumigate face-down \
+               graveyard redaction, and announced Mill order canonicalization"
+  =
+  let card = from_catalog in
+  let rec resolve_until_choose t =
+    match decision t with
+    | _, Choose_options _ -> ()
+    | seat, Priority _ ->
+      act t seat (Pass { standing_yield = None });
+      resolve_until_choose t
+    | _, other -> raise_s [%message "Unexpected prompt" (other : Action.Prompt_kind.t)]
+  in
+  let rec resolve_stack t =
+    match decision t with
+    | _, Priority _ when List.is_empty (I.stack_labels t) -> ()
+    | s, Priority _ ->
+      pass t s;
+      resolve_stack t
+    | _, other ->
+      failwithf
+        "Expected Priority while resolving stack, got %s"
+        (Sexp.to_string (Action.Prompt_kind.sexp_of_t other))
+        ()
+  in
+  let sample_all_plains ~seat:_ ~unknown_hand_count ~unknown_library_count ~rng:_ =
+    ( List.init unknown_hand_count ~f:(fun _ -> card "Plains")
+    , List.init unknown_library_count ~f:(fun _ -> card "Plains") )
+  in
+  (* P1 #1: Flipping legacy_pre_track_b_rules true -> false invalidates cached Priority
+     choices so stale legacy Sink into Stupor self-target choices are never accepted. *)
+  let t_leg = engine () in
+  Cr_engine.set_check_invariants t_leg true;
+  I.set_legacy_pre_track_b_rules t_leg true;
+  let opt_sp = I.put_in_hand t_leg ~owner:Seat_0 (card "Opt") in
+  ignore (I.put_in_hand t_leg ~owner:Seat_0 (card "Sink into Stupor") : Cr_object.t);
+  I.add_mana t_leg Seat_0 (Color U) 3;
+  I.add_mana t_leg Seat_0 Colorless 1;
+  I.set_phase t_leg ~active:Seat_0 Precombat_main;
+  I.set_hold_priority t_leg Seat_0 true;
+  A.activate t_leg opt_sp "Opt";
+  let leg_choices = priority t_leg Seat_0 in
+  let sink_idx_opt =
+    List.find_mapi leg_choices ~f:(fun idx c ->
+      match c with
+      | Action.Legal_choice.Cast_spell { card_name; _ }
+        when String.is_substring card_name ~substring:"Sink into Stupor" -> Some idx
+      | _ -> None)
+  in
+  assert (Option.is_some sink_idx_opt);
+  let sink_idx = Option.value_exn sink_idx_opt in
+  (* Now switch to current Track B rules: cached legacy Priority prompt MUST clear, so
+     stale index is rejected before advance AND absent after advance! *)
+  I.set_legacy_pre_track_b_rules t_leg false;
+  [%test_eq: (Seat.t * Action.Prompt_kind.t) option] None (I.pending_prompt t_leg);
+  assert (
+    Result.is_error
+      (Cr_engine.apply_action
+         t_leg
+         Seat_0
+         (Choose_legal_index { index = sink_idx; mana_constraint = None })));
+  let cur_choices = priority t_leg Seat_0 in
+  assert (
+    not
+      (List.exists cur_choices ~f:(function
+        | Action.Legal_choice.Cast_spell { card_name; _ } ->
+          String.is_substring card_name ~substring:"Sink into Stupor"
+        | _ -> false)));
+  (* P1 #3a: Observer's own Professor Onyx +1 keeps observer's chosen card (Sol Ring)
+     intact during determinization instead of swapping it to another library card. *)
+  let t_obs_onyx = engine () in
+  Cr_engine.set_check_invariants t_obs_onyx true;
+  let onyx_o = I.put_in_hand t_obs_onyx ~owner:Seat_0 (card "Professor Onyx") in
+  I.add_mana t_obs_onyx Seat_0 (Color B) 2;
+  I.add_mana t_obs_onyx Seat_0 Colorless 4;
+  I.set_phase t_obs_onyx ~active:Seat_0 Precombat_main;
+  A.activate t_obs_onyx onyx_o "Professor Onyx";
+  resolve_stack t_obs_onyx;
+  ignore (I.put_on_top_of_library t_obs_onyx ~owner:Seat_0 (card "Island") : Cr_object.t);
+  ignore (I.put_on_top_of_library t_obs_onyx ~owner:Seat_0 (card "Opt") : Cr_object.t);
+  let sol_o =
+    I.put_on_top_of_library t_obs_onyx ~owner:Seat_0 (find_playgroup "Sol Ring")
+  in
+  I.set_phase t_obs_onyx ~active:Seat_0 Precombat_main;
+  A.activate t_obs_onyx onyx_o "+1";
+  resolve_until_choose t_obs_onyx;
+  (* Pick Sol Ring (index 0) for hand -> suspends at Graveyard ordering for [Opt; Island]. *)
+  act t_obs_onyx Seat_0 (Choose_option_indices [ 0 ]);
+  let det_obs_onyx =
+    Cr_engine.determinize_for_seat
+      t_obs_onyx
+      ~observer:Seat_0
+      ~seed:37
+      ~sample_opponent_cards:sample_all_plains
+  in
+  Cr_engine.invariant det_obs_onyx;
+  act det_obs_onyx Seat_0 (Choose_option_indices [ 0; 1 ]);
+  Cr_engine.invariant det_obs_onyx;
+  [%test_eq: Zone.t] Hand (I.find_object det_obs_onyx sol_o.id |> Option.value_exn).zone;
+  (* P1 #3b: Gifts Ungiven + Future Sight preserves the observer's known top card (Shivan
+     Dragon) at index 0 of Seat_0's library during determinization. *)
+  let t_gfs = engine () in
+  Cr_engine.set_check_invariants t_gfs true;
+  ignore (I.put_on_battlefield t_gfs ~owner:Seat_0 (card "Future Sight") : Cr_object.t);
+  let opt_g = I.put_on_top_of_library t_gfs ~owner:Seat_0 (card "Opt") in
+  let pnd_g = I.put_on_top_of_library t_gfs ~owner:Seat_0 (card "Ponder") in
+  let bear_g = I.put_on_top_of_library t_gfs ~owner:Seat_0 (card "Grizzly Bears") in
+  let drag_g = I.put_on_top_of_library t_gfs ~owner:Seat_0 (card "Shivan Dragon") in
+  let gifts = I.put_in_hand t_gfs ~owner:Seat_0 (card "Gifts Ungiven") in
+  I.add_mana t_gfs Seat_0 (Color U) 1;
+  I.add_mana t_gfs Seat_0 Colorless 3;
+  I.set_phase t_gfs ~active:Seat_0 Precombat_main;
+  A.activate t_gfs ~target:(Action.Target.Player Seat_1) gifts "Gifts Ungiven";
+  resolve_until_choose t_gfs;
+  List.iter [ opt_g; pnd_g; bear_g; drag_g ] ~f:(fun obj ->
+    match decision t_gfs with
+    | Seat_0, Choose_options { options; _ } ->
+      let idx =
+        List.findi_exn options ~f:(fun _ o ->
+          String.is_substring
+            o
+            ~substring:(sprintf "#%d" (Ids.Card_instance_id.to_int obj.id)))
+        |> fst
+      in
+      act t_gfs Seat_0 (Choose_option_indices [ idx ])
+    | _ -> failwith "Expected Gifts search prompt");
+  (match decision t_gfs with
+   | Seat_1, Choose_options { options; _ } ->
+     let idx_of name =
+       List.findi_exn options ~f:(fun _ o -> String.is_substring o ~substring:name) |> fst
+     in
+     act t_gfs Seat_1 (Choose_option_indices [ idx_of "Opt"; idx_of "Grizzly Bears" ])
+   | _ -> failwith "Expected Gifts split prompt");
+  let top_before = I.library t_gfs Seat_0 |> List.hd_exn |> Cr_object.physical_name in
+  [%test_eq: string] "Shivan Dragon" top_before;
+  let det_gfs =
+    Cr_engine.determinize_for_seat
+      t_gfs
+      ~observer:Seat_0
+      ~seed:37
+      ~sample_opponent_cards:sample_all_plains
+  in
+  Cr_engine.invariant det_gfs;
+  let top_after = I.library det_gfs Seat_0 |> List.hd_exn |> Cr_object.physical_name in
+  [%test_eq: string] top_before top_after;
+  (* P1 #4: Accepting vs declining private Commander replacement (tucked Zedruu during
+     Professor Onyx +1) produces bit-identical opponent Seat_1 views, public exclusions,
+     and determinized snapshots! *)
+  let make_cmd_answer_world accept_cmd =
+    let t = engine () in
+    Cr_engine.set_check_invariants t true;
+    let onyx = I.put_in_hand t ~owner:Seat_0 (card "Professor Onyx") in
+    I.add_mana t Seat_0 (Color B) 2;
+    I.add_mana t Seat_0 Colorless 4;
+    I.set_phase t ~active:Seat_0 Precombat_main;
+    A.activate t onyx "Professor Onyx";
+    resolve_stack t;
+    let zed = List.hd_exn (I.command_zone t Seat_0) in
+    let proto = I.put_in_hand t ~owner:Seat_0 (card "Moonsnare Prototype") in
+    I.add_mana t Seat_0 (Color W) 1;
+    I.add_mana t Seat_0 (Color U) 1;
+    I.add_mana t Seat_0 (Color R) 1;
+    I.add_mana t Seat_0 Colorless 1;
+    I.set_phase t ~active:Seat_0 Precombat_main;
+    A.activate t zed "Zedruu";
+    resolve_stack t;
+    I.add_mana t Seat_0 (Color U) 1;
+    I.add_mana t Seat_0 Colorless 4;
+    I.set_phase t ~active:Seat_0 Precombat_main;
+    A.activate t ~target:(Action.Target.Permanent zed.id) proto "Channel";
+    resolve_until_choose t;
+    act t Seat_0 (Choose_option_indices [ 0 ]);
+    act t Seat_0 (Choose_option_indices [ 1 ]);
+    ignore (I.put_on_top_of_library t ~owner:Seat_0 (card "Coveted Falcon") : Cr_object.t);
+    ignore
+      (I.put_on_top_of_library t ~owner:Seat_0 (find_playgroup "Sol Ring") : Cr_object.t);
+    I.set_phase t ~active:Seat_0 Precombat_main;
+    A.activate t onyx "+1";
+    resolve_until_choose t;
+    (* Pick Zedruu (index 2) for Hand -> Commander replacement choice. *)
+    act t Seat_0 (Choose_option_indices [ 2 ]);
+    (* 0 = Command zone, 1 = Put into hand -> both suspend at Graveyard ordering! *)
+    act t Seat_0 (Choose_option_indices [ (if accept_cmd then 0 else 1) ]);
+    let view = Cr_engine.project_for_seat t Seat_1 in
+    let seen = I.public_seen_card_names t ~observer:Seat_1 in
+    let det =
+      Cr_engine.determinize_for_seat
+        t
+        ~observer:Seat_1
+        ~seed:37
+        ~sample_opponent_cards:sample_all_plains
+    in
+    Cr_engine.invariant det;
+    view, seen, I.gameplay_snapshot det
+  in
+  let v_ca1, seen_ca1, snap_ca1 = make_cmd_answer_world true in
+  let v_ca2, seen_ca2, snap_ca2 = make_cmd_answer_world false in
+  [%test_eq: View.Seat_view.t] v_ca1 v_ca2;
+  [%test_eq: String.Set.t Seat.Map.t] seen_ca1 seen_ca2;
+  [%test_eq: Sexp.t] snap_ca1 snap_ca2;
+  (* P1 #5: Fumigate destroying disguised Coveted Falcon + Grizzly Bears (Seat_0) and two
+     bears (Seat_1):
+     (a) Before Seat_0 submits, Seat_1's determinized prompt MUST NOT leak "Coveted
+         Falcon" or its physical ID.
+     (b) After Seat_0 submits (while Seat_1 is ordering), Seat_2's public_seen_card_names
+         MUST NOT contain "Coveted Falcon". *)
+  let t_fum = engine () in
+  Cr_engine.set_check_invariants t_fum true;
+  let falcon = I.put_in_hand t_fum ~owner:Seat_0 (find_playgroup "Coveted Falcon") in
+  ignore (I.put_on_battlefield t_fum ~owner:Seat_0 (card "Grizzly Bears") : Cr_object.t);
+  ignore (I.put_on_battlefield t_fum ~owner:Seat_1 (card "Grizzly Bears") : Cr_object.t);
+  ignore (I.put_on_battlefield t_fum ~owner:Seat_1 (card "Memnite") : Cr_object.t);
+  let fum = I.put_in_hand t_fum ~owner:Seat_0 (card "Fumigate") in
+  I.add_mana t_fum Seat_0 Colorless 3;
+  I.set_phase t_fum ~active:Seat_0 Precombat_main;
+  A.activate t_fum falcon "Disguise";
+  resolve_stack t_fum;
+  I.add_mana t_fum Seat_0 (Color W) 2;
+  I.add_mana t_fum Seat_0 Colorless 3;
+  I.set_phase t_fum ~active:Seat_0 Precombat_main;
+  A.activate t_fum fum "Fumigate";
+  resolve_until_choose t_fum;
+  let det_fum1 =
+    Cr_engine.determinize_for_seat
+      t_fum
+      ~observer:Seat_1
+      ~seed:37
+      ~sample_opponent_cards:sample_all_plains
+  in
+  Cr_engine.invariant det_fum1;
+  (match I.pending_prompt det_fum1 with
+   | Some (Seat_0, Choose_options { options; _ }) ->
+     List.iter options ~f:(fun opt ->
+       assert (not (String.is_substring opt ~substring:"Coveted Falcon"));
+       assert (
+         not
+           (String.is_substring
+              opt
+              ~substring:(sprintf "#%d" (Ids.Card_instance_id.to_int falcon.id)))))
+   | _ -> failwith "Expected Seat_0 Fumigate graveyard order prompt in det_fum1");
+  (* Now submit Seat_0's order -> moves to Seat_1's order while Falcon is still face down! *)
+  act t_fum Seat_0 (Choose_option_indices [ 0; 1 ]);
+  let seen_s2 = I.public_seen_card_names t_fum ~observer:Seat_2 in
+  let s0_seen = Map.find_exn seen_s2 Seat_0 in
+  assert (not (Set.mem s0_seen "Coveted Falcon"));
+  (* P2 #7: Opposite Serum Visions permutations on Seat_1 followed by identical Folio of
+     Fancies announced graveyard order produce bit-identical Seat_2 determinized snapshots
+     (erasing pre-announcement Bury / Record_cards ordering). *)
+  let make_sv_folio_world reverse_sv =
+    let t = engine () in
+    Cr_engine.set_check_invariants t true;
+    let c1 = I.put_on_top_of_library t ~owner:Seat_1 (card "Grizzly Bears") in
+    let c2 = I.put_on_top_of_library t ~owner:Seat_1 (card "Memnite") in
+    ignore (I.put_on_top_of_library t ~owner:Seat_1 (card "Island") : Cr_object.t);
+    let sv = I.put_in_hand t ~owner:Seat_1 (card "Serum Visions") in
+    I.add_mana t Seat_1 (Color U) 1;
+    I.set_phase t ~active:Seat_1 Precombat_main;
+    let sv_idx =
+      List.find_mapi (priority t Seat_1) ~f:(fun i c ->
+        match c with
+        | Action.Legal_choice.Cast_spell { card_name; _ }
+          when String.is_substring card_name ~substring:"Serum Visions" -> Some i
+        | _ -> None)
+      |> Option.value_exn
+    in
+    ignore sv;
+    act t Seat_1 (Choose_legal_index { index = sv_idx; mana_constraint = None });
+    resolve_until_choose t;
+    (* Keep both on top; order [0; 1] vs [1; 0]. *)
+    act t Seat_1 (Choose_option_indices []);
+    act t Seat_1 (Choose_option_indices (if reverse_sv then [ 1; 0 ] else [ 0; 1 ]));
+    resolve_stack t;
+    (* Use Folio on Seat_0's main phase: Seat_1 mills its hand size (7 cards), which
+       contains [c1; c2] in opposite positions alongside identical underlying cards. *)
+    let folio = I.put_on_battlefield t ~owner:Seat_0 (card "Folio of Fancies") in
+    I.add_mana t Seat_0 (Color U) 1;
+    I.add_mana t Seat_0 Colorless 2;
+    I.set_phase t ~active:Seat_0 Precombat_main;
+    A.activate t folio "mill";
+    resolve_until_choose t;
+    (* Seat_1 announces the exact same canonical order (sorted by option label) in BOTH
+       worlds so Seat_2's view, public exclusions, and announcements are identical! *)
+    (match decision t with
+     | Seat_1, Choose_options { options; _ } ->
+       let indices =
+         List.mapi options ~f:(fun i opt -> opt, i)
+         |> List.sort ~compare:(fun (a, _) (b, _) -> String.compare a b)
+         |> List.map ~f:snd
+       in
+       ignore (c1, c2);
+       act t Seat_1 (Choose_option_indices indices)
+     | _ -> failwith "Expected Seat_1 Folio order prompt");
+    let view = Cr_engine.project_for_seat t Seat_2 in
+    let seen = I.public_seen_card_names t ~observer:Seat_2 in
+    let det =
+      Cr_engine.determinize_for_seat
+        t
+        ~observer:Seat_2
+        ~seed:37
+        ~sample_opponent_cards:sample_all_plains
+    in
+    Cr_engine.invariant det;
+    view, seen, I.gameplay_snapshot det
+  in
+  let v_sv1, seen_sv1, snap_sv1 = make_sv_folio_world false in
+  let v_sv2, seen_sv2, snap_sv2 = make_sv_folio_world true in
+  [%test_eq: View.Seat_view.t] v_sv1 v_sv2;
+  [%test_eq: String.Set.t Seat.Map.t] seen_sv1 seen_sv2;
+  [%test_eq: Sexp.t] snap_sv1 snap_sv2
 ;;

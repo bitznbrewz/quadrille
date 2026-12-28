@@ -793,39 +793,51 @@ let verify_with_encoding
 ;;
 
 let verify ?(check_invariants = true) (journal : t) : (Verify_report.t, string) Result.t =
-  match journal.face_down_id_encoding with
-  | Some Disjoint_public_ids ->
-    (match verify_with_encoding ~check_invariants Disjoint_public_ids journal with
-     | Ok _ as ok -> ok
-     | Error first_err ->
-       (match verify_with_encoding ~check_invariants Disjoint_public_ids_v1 journal with
+  let total_steps = List.length journal.steps in
+  match journal.legacy_pre_track_b_until_step with
+  | Some cutoff when cutoff < 0 || cutoff > total_steps ->
+    Error
+      (sprintf
+         "Invalid legacy_pre_track_b_until_step %d (expected 0..%d)"
+         cutoff
+         total_steps)
+  | _ ->
+    (match journal.face_down_id_encoding with
+     | Some Disjoint_public_ids ->
+       (match verify_with_encoding ~check_invariants Disjoint_public_ids journal with
         | Ok _ as ok -> ok
-        | Error _ -> Error first_err))
-  | Some encoding -> verify_with_encoding ~check_invariants encoding journal
-  | None ->
-    if journal.public_face_down_ids
-    then verify_with_encoding ~check_invariants Disjoint_public_ids_v1 journal
-    else (
-      (* Unversioned journals may come from pre-#09 physical combat IDs (either with
-         current card defs or pre-Track-B historical card defs) OR from the intermediate
-         shared next_card_id public-alias allocator. Try physical-legacy first, then
-         Shared_card_allocator, then pre-Track-B historical card defs (Review #11 P1 #1,
-         P2 #5). *)
-      match verify_with_encoding ~check_invariants Physical_legacy journal with
-      | Ok _ as ok -> ok
-      | Error first_err ->
-        (match verify_with_encoding ~check_invariants Shared_card_allocator journal with
+        | Error first_err ->
+          (match verify_with_encoding ~check_invariants Disjoint_public_ids_v1 journal with
+           | Ok _ as ok -> ok
+           | Error _ -> Error first_err))
+     | Some encoding -> verify_with_encoding ~check_invariants encoding journal
+     | None ->
+       if journal.public_face_down_ids
+       then verify_with_encoding ~check_invariants Disjoint_public_ids_v1 journal
+       else (
+         (* Unversioned journals may come from pre-#09 physical combat IDs (either with
+            current card defs or pre-Track-B historical card defs) OR from the
+            intermediate shared next_card_id public-alias allocator. Respect any explicit
+            [legacy_pre_track_b_until_step] cutoff and only infer [total_steps] when it is
+            absent (Review #11 P1 #1, P2 #5, Review #14 P2 #6). *)
+         match verify_with_encoding ~check_invariants Physical_legacy journal with
          | Ok _ as ok -> ok
-         | Error _ ->
-           (match
-              verify_with_encoding
-                ~check_invariants
-                ~legacy_pre_track_b_until_step:(List.length journal.steps)
-                Physical_legacy
-                journal
-            with
+         | Error first_err ->
+           (match verify_with_encoding ~check_invariants Shared_card_allocator journal with
             | Ok _ as ok -> ok
-            | Error _ -> Error first_err)))
+            | Error _ ->
+              if Option.is_some journal.legacy_pre_track_b_until_step
+              then Error first_err
+              else (
+                match
+                  verify_with_encoding
+                    ~check_invariants
+                    ~legacy_pre_track_b_until_step:total_steps
+                    Physical_legacy
+                    journal
+                with
+                | Ok _ as ok -> ok
+                | Error _ -> Error first_err))))
 ;;
 
 module Loaded_file = struct

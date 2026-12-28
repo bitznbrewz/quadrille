@@ -2480,6 +2480,35 @@ let%test_unit "Review #12 P1 #1: restored pre-Track-B Kambal VTT save persists r
           String.is_prefix effect_summary ~prefix:"Drained Seat_"
         | _ -> false));
     assert (Result.is_ok (Rules_session.verify_replay_journal ~check_invariants:true j_wal));
+    (* Review #14 P2 #6: Unversioned (face_down_id_encoding = None) journals validate
+       legacy_pre_track_b_until_step BEFORE fallback and NEVER override an explicit
+       cutoff (e.g. Some 0 on a pre-Track-B Kambal journal must fail instead of falling
+       back to total_steps; Some (-1) or Some 1 on a 0-step unversioned journal must be
+       rejected). *)
+    let unversioned_kambal_j =
+      { j1 with face_down_id_encoding = None; public_face_down_ids = false }
+    in
+    assert (
+      Result.is_error
+        (Rules_session.verify_replay_journal
+           ~check_invariants:true
+           { unversioned_kambal_j with legacy_pre_track_b_until_step = Some 0 }));
+    assert (
+      Result.is_error
+        (Rules_session.verify_replay_journal
+           ~check_invariants:true
+           { unversioned_kambal_j with
+             steps = []
+           ; legacy_pre_track_b_until_step = Some (-1)
+           }));
+    assert (
+      Result.is_error
+        (Rules_session.verify_replay_journal
+           ~check_invariants:true
+           { unversioned_kambal_j with
+             steps = []
+           ; legacy_pre_track_b_until_step = Some 1
+           }));
     let%map session3 =
       Rules_session.restore
         ~room_code:"vtt-legacy-kambal-r12"

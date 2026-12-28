@@ -229,6 +229,40 @@ let ensure_persisted_initialized (t : manager_state) (room : room) =
          Monitor.try_with (fun () -> write_snapshot_atomic ~snap_path snap) >>| ignore)))
 ;;
 
+let persist_room_snapshot_sync (t : manager_state) (room : room)
+  : unit Deferred.Or_error.t
+  =
+  if room.closed
+  then return (Ok ())
+  else if room.pending_archive_before_compaction
+  then
+    return
+      (Or_error.errorf
+         "Room %s cannot persist migrated snapshot while prior recovery archival is \
+          pending"
+         room.room_code)
+  else (
+    let snap = capture_snapshot room ~last_event_seq:(room.next_event_seq - 1) in
+    let snap_path = snapshot_file_path t room.room_code in
+    let events_path = events_file_path t room.room_code in
+    Throttle.enqueue room.save_sequencer (fun () ->
+      match%map
+        Monitor.try_with (fun () ->
+          let%bind () = write_snapshot_atomic ~snap_path snap in
+          truncate_events_atomic ~events_path)
+      with
+      | Ok () ->
+        room.persisted_initialized <- true;
+        room.events_since_snapshot <- 0;
+        room.debounce_gen <- room.debounce_gen + 1;
+        Ok ()
+      | Error exn ->
+        Or_error.errorf
+          "Failed to persist migrated snapshot for room %s: %s"
+          room.room_code
+          (Exn.to_string exn)))
+;;
+
 let persist_room_snapshot (t : manager_state) (room : room) =
   if room.closed
   then ()

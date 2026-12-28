@@ -1183,6 +1183,31 @@ let determinize_for_seat
          keep @ picks, None, None, None, None
        | Effect_choice (_, Top_permutation (orders, _)) ->
          List.hd orders |> Option.value ~default:[], None, None, None, None
+       | Zone_choice (Graveyard ({ action = Move moves; _ }, cur_cards)) ->
+         (* When the observer is the choosing seat for a [Move] graveyard choice (e.g.
+            Professor Onyx +1 or Gifts Ungiven), the observer already knows all of their
+            own library cards in [moves.cards] as well as [cur_cards] (Review #14 P1 #3). *)
+         let ids =
+           List.map moves.cards ~f:fst @ cur_cards
+           |> List.dedup_and_sort ~compare:Ids.Card_instance_id.compare
+         in
+         let obs_lib_cards =
+           List.filter ids ~f:(fun id ->
+             match find_obj det id with
+             | Some o -> Seat.equal o.owner observer && Zone.equal o.zone Library
+             | None -> false)
+         in
+         obs_lib_cards, None, None, None, None
+       | Zone_choice (Commander (round, _, _, _)) ->
+         let obs_lib_cards =
+           List.filter_map round.moves.cards ~f:(fun (id, _) ->
+             match find_obj det id with
+             | Some o when Seat.equal o.owner observer && Zone.equal o.zone Library ->
+               Some id
+             | _ -> None)
+           |> List.dedup_and_sort ~compare:Ids.Card_instance_id.compare
+         in
+         obs_lib_cards, None, None, None, None
        | Zone_choice (Graveyard (_, cur_cards)) ->
          let obs_lib_cards =
            List.filter cur_cards ~f:(fun id ->
@@ -1312,6 +1337,23 @@ let determinize_for_seat
     let disclosed_gy_ids =
       let obs_cur =
         match det.pending_prompt, det.pending_continuation with
+        | ( Some (prompt_seat, _)
+          , Some (Await_choice { decision = Zone_choice (Graveyard ({ action = Move moves; _ }, cur)); _ }) )
+          when Seat.equal prompt_seat observer ->
+          let obs_move_ids =
+            List.filter_map moves.cards ~f:(fun (id, _) ->
+              match find_obj det id with
+              | Some o when Seat.equal o.owner observer -> Some id
+              | _ -> None)
+          in
+          cur @ obs_move_ids
+        | ( Some (prompt_seat, _)
+          , Some (Await_choice { decision = Zone_choice (Commander (round, _, _, _)); _ }) )
+          when Seat.equal prompt_seat observer ->
+          List.filter_map round.moves.cards ~f:(fun (id, _) ->
+            match find_obj det id with
+            | Some o when Seat.equal o.owner observer -> Some id
+            | _ -> None)
         | Some (prompt_seat, _), Some (Await_choice { decision = Zone_choice (Graveyard (_, cur)); _ })
           when Seat.equal prompt_seat observer -> cur
         | _ -> []
@@ -1334,13 +1376,14 @@ let determinize_for_seat
       | _ -> []
     in
     List.fold move_entries ~init:Ids.Card_instance_id.Map.empty ~f:(fun acc (id, dest) ->
-      if Zone.equal dest Command || Set.mem disclosed_gy_ids id
+      if Set.mem disclosed_gy_ids id
       then acc
       else (
         match find_obj det id with
         | Some o
-          when Zone.equal o.zone Library
-               || ((not (Seat.equal o.owner observer)) && Zone.equal o.zone Hand) ->
+          when (Zone.equal o.zone Library
+                || ((not (Seat.equal o.owner observer)) && Zone.equal o.zone Hand))
+               && not (Seat.equal o.owner observer && Zone.equal dest Command) ->
           Map.set acc ~key:id ~data:(o.owner, o.zone)
         | _ -> acc))
   in
@@ -2092,27 +2135,29 @@ let determinize_for_seat
         (* Observer knows their own attraction deck contents, only order is hidden. *)
         if not (List.is_empty p.attraction_deck)
         then p.attraction_deck <- canonical_shuffle p.attraction_deck;
-        (* Preserve ONLY the explicitly known library top slot (if visible to observer)
-           and any cards actively pinned by [observer]'s own suspended library choice,
-           keeping their existing library order so [Order_kept] never changes the
-           observer's projected top card. *)
-        if not (List.is_empty observer_pinned_lib_ids)
-        then (
-          let pinned_set = Ids.Card_instance_id.Set.of_list observer_pinned_lib_ids in
-          let pinned_in_lib = List.filter p.library ~f:(Set.mem pinned_set) in
-          let rest_ids =
-            List.filter p.library ~f:(fun id -> not (Set.mem pinned_set id))
-          in
-          p.library <- pinned_in_lib @ canonical_shuffle rest_ids)
-        else (
-          let top_opt = library_top det ~eval ~public_only:false observer in
-          let known_top, rest_ids =
-            match p.library, top_opt with
-            | hd :: tl, Some top when Ids.Card_instance_id.equal hd top.id -> [ hd ], tl
-            | hd :: tl, _ when is_temporarily_revealed hd -> [ hd ], tl
-            | xs, _ -> [], xs
-          in
-          p.library <- known_top @ canonical_shuffle rest_ids))
+        (* Preserve BOTH the explicitly known library top slot (e.g. Future Sight /
+           temporary reveal, always at index 0) AND any cards actively pinned by
+           [observer]'s own suspended library/move choice in their existing library order
+           (Review #14 P1 #3). *)
+        let top_opt = library_top det ~eval ~public_only:false observer in
+        let known_top =
+          match p.library, top_opt with
+          | hd :: _, Some top when Ids.Card_instance_id.equal hd top.id -> [ hd ]
+          | hd :: _, _ when is_temporarily_revealed hd -> [ hd ]
+          | _, _ -> []
+        in
+        let known_top_set = Ids.Card_instance_id.Set.of_list known_top in
+        let pinned_set =
+          List.fold observer_pinned_lib_ids ~init:known_top_set ~f:Set.add
+        in
+        let pinned_after_top =
+          List.filter p.library ~f:(fun id ->
+            Set.mem pinned_set id && not (Set.mem known_top_set id))
+        in
+        let rest_ids =
+          List.filter p.library ~f:(fun id -> not (Set.mem pinned_set id))
+        in
+        p.library <- known_top @ pinned_after_top @ canonical_shuffle rest_ids)
       else (
         (* Opponent attraction deck: scrub unrevealed identities to a canonical neutral
            Attraction so different opponent attraction decks with identical counts yield
@@ -2716,11 +2761,30 @@ let determinize_for_seat
      (Review #11 P1 #4, Review #12 P1 #3, P1 #4, Review #13 P1 #3, P1 #4, P2 #1, P2 #3). *)
   let gy_move_id_map = ref Ids.Card_instance_id.Map.empty in
   let remap_move_entries (move_entries : (Ids.Card_instance_id.t * Zone.t) list) =
-    let public_moves, hidden_moves =
+    let public_moves_raw, hidden_moves =
       List.partition_map move_entries ~f:(fun (id, dest) ->
         match Map.find orig_gy_move_hidden id with
-        | Some (owner, orig_zone) -> Second (id, dest, owner, orig_zone)
+        | Some (owner, orig_zone) ->
+          (* Unannounced opponent commander replacement to [Command] in an unrevealed
+             [Move] batch cannot be distinguished by [observer] from the underlying
+             [Library -> Hand] / [Hand -> Library] move; normalize [Command] back to the
+             underlying destination so private answers never leak and non-commanders
+             never target [Command] (Review #14 P1 #4). *)
+          let canon_dest =
+            if Zone.equal dest Command
+            then if Zone.equal orig_zone Library then Zone.Hand else Zone.Library
+            else dest
+          in
+          Second (id, canon_dest, owner, orig_zone)
         | None -> First (id, dest))
+    in
+    (* Canonically sort public move entries so pre-announcement library order (e.g. after
+       Serum Visions + Folio graveyard announcement) never leaks (Review #14 P2 #7). *)
+    let public_moves =
+      List.sort public_moves_raw ~compare:(fun (id1, d1) (id2, d2) ->
+        match Ids.Card_instance_id.compare id1 id2 with
+        | 0 -> Zone.compare d1 d2
+        | c -> c)
     in
     let public_set = List.map public_moves ~f:fst |> Ids.Card_instance_id.Set.of_list in
     let sorted_hidden =
@@ -2796,27 +2860,15 @@ let determinize_for_seat
     let new_cards = remap_gy_ids cards in
     let new_groups = List.map round.groups ~f:(fun (s, ids) -> s, remap_gy_ids ids) in
     let new_orders = List.map round.orders ~f:(fun (s, ids) -> s, remap_gy_ids ids) in
-    (* [round.orders] IDs are excluded via [announced_gy_order_ids] and never remapped,
-       so [round.announced] and any prior-order header text stay intact (Review #13 P2 #1). *)
-    (match det.pending_prompt with
-     | Some (prompt_seat, Choose_options { header; _ })
-       when not (Seat.equal prompt_seat observer) ->
-       let opts =
-         List.map (List.rev new_cards) ~f:(fun id ->
-           sprintf
-             "%s (#%d)"
-             (Cr_object.physical_name (obj_exn det id))
-             (Ids.Card_instance_id.to_int id))
-       in
-       let n_cards = List.length new_cards in
-       update_choose_options prompt_seat ~header ~min:n_cards ~max:n_cards opts
-     | _ -> ());
     ( { Zone_frame.action = wrap_action new_entries
       ; announced = round.announced
       ; orders = new_orders
       ; groups = new_groups
       }
     , new_cards )
+  in
+  let need_gy_batch_refresh =
+    (not (Map.is_empty orig_gy_move_hidden)) || not (Set.is_empty announced_gy_order_ids)
   in
   det.pending_continuation
   <- Option.map det.pending_continuation ~f:(function
@@ -2842,7 +2894,7 @@ let determinize_for_seat
            ; decision =
                Zone_choice (Graveyard (({ action = Move moves; _ } as round), cards))
            }
-         when not (Map.is_empty orig_gy_move_hidden) ->
+         when need_gy_batch_refresh ->
          let new_round, new_cards =
            refresh_gy_move_batch
              ~round
@@ -2858,7 +2910,7 @@ let determinize_for_seat
                Zone_choice
                  (Graveyard (({ action = Bury (bury_act, bury_cards); _ } as round), cards))
            }
-         when not (Map.is_empty orig_gy_move_hidden) ->
+         when need_gy_batch_refresh ->
          let new_round, new_cards =
            refresh_gy_move_batch
              ~round
@@ -2885,9 +2937,27 @@ let determinize_for_seat
                     , hidden ))
            }
        | other -> other);
+  (* Always rebuild opponent-facing [Zone_choice (Graveyard ...)] prompt labels from the
+     scrubbed/remapped determinized objects, including battlefield-only burial batches
+     containing face-down permanents such as Fumigate on disguised creatures
+     (Review #14 P1 #5). *)
+  (match det.pending_prompt, det.pending_continuation with
+   | ( Some (prompt_seat, Choose_options { header; _ })
+     , Some (Await_choice { decision = Zone_choice (Graveyard (_, cards)); _ }) )
+     when not (Seat.equal prompt_seat observer) ->
+     let opts =
+       List.map (List.rev cards) ~f:(fun id ->
+         sprintf
+           "%s (#%d)"
+           (Cr_object.physical_name (obj_exn det id))
+           (Ids.Card_instance_id.to_int id))
+     in
+     let n_cards = List.length cards in
+     update_choose_options prompt_seat ~header ~min:n_cards ~max:n_cards opts
+   | _ -> ());
   (* Refresh deferred cast frames, simultaneous hand-discard collections, and paired
      [Record_cards] steps stored in [det.pending_steps] (#09 / Review #8 P1 #4, P1 #5,
-     Review #9 P1 #2, Review #12 P1 #3). *)
+     Review #9 P1 #2, Review #12 P1 #3, Review #14 P2 #7). *)
   det.pending_steps
   <- List.map det.pending_steps ~f:(function
        | Stack_step (Pay_cast c) -> Stack_step (Pay_cast (refresh_cast_frame c))
@@ -2898,16 +2968,18 @@ let determinize_for_seat
          let coll' = rebuild_select_picks ctx { coll with task } in
          Effect_step (ctx, Collect_players { coll' with task = Select task })
        | Effect_step (ctx, Record_cards rec_ids)
-         when not (Map.is_empty !gy_move_id_map) ->
+         when (not (Map.is_empty !gy_move_id_map))
+              || not (Set.is_empty announced_gy_order_ids) ->
          let pub_ids, hid_ids =
            List.partition_tf rec_ids ~f:(fun id -> not (Map.mem orig_gy_move_hidden id))
          in
+         let pub_sorted = List.sort pub_ids ~compare:Ids.Card_instance_id.compare in
          let remapped_hid =
            List.map hid_ids ~f:(fun id ->
              Map.find !gy_move_id_map id |> Option.value ~default:id)
            |> List.sort ~compare:Ids.Card_instance_id.compare
          in
-         Effect_step (ctx, Record_cards (pub_ids @ remapped_hid))
+         Effect_step (ctx, Record_cards (pub_sorted @ remapped_hid))
        | other -> other);
   (match det.opening, det.pending_prompt with
    | Some op, _ -> det.pending_prompt <- first_opening_prompt det op
@@ -4265,7 +4337,7 @@ module Inspect = struct
                List.filter_map cur_cards ~f:(fun id ->
                  let o = obj_exn t id in
                  Option.some_if
-                   (Seat.equal o.owner seat && not o.is_token)
+                   (Seat.equal o.owner seat && (not o.is_token) && not o.face_down)
                    (Cr_object.physical_name o))
              | _ -> [])
           | _ -> []
@@ -4278,15 +4350,17 @@ module Inspect = struct
               then
                 List.filter_map ids ~f:(fun id ->
                   let o = obj_exn t id in
-                  Option.some_if (not o.is_token) (Cr_object.physical_name o))
+                  Option.some_if
+                    ((not o.is_token) && not o.face_down)
+                    (Cr_object.physical_name o))
               else [])
           | _ -> []
         in
         let from_entering =
           List.filter_map (entering_card_ids_of_state t) ~f:(fun id ->
             match find_obj t id with
-            | Some o when Seat.equal o.owner seat && not o.is_token ->
-              Some (Cr_object.physical_name o)
+            | Some o when Seat.equal o.owner seat && (not o.is_token) && not o.face_down
+              -> Some (Cr_object.physical_name o)
             | _ -> None)
         in
         from_observer_prompt @ from_announced_gy @ from_entering
@@ -4345,8 +4419,19 @@ module Inspect = struct
   ;;
 
   let set_legacy_pre_track_b_rules t enabled =
+    let changed = Bool.(t.legacy_pre_track_b_rules <> enabled) in
     t.legacy_pre_track_b_rules <- enabled;
-    t.eval_cache <- None
+    t.eval_cache <- None;
+    (* Invalidate any cached Priority legal choices computed under the previous ruleset
+       so transitioning across [legacy_pre_track_b_until_step] or resuming live play
+       recomputes priority legality under the active rules (Review #14 P1 #1). *)
+    if changed
+    then (
+      match t.pending_prompt with
+      | Some (_, Priority _) ->
+        t.pending_prompt <- None;
+        t.pending_internal_choices <- []
+      | _ -> ())
   ;;
 
   let legacy_summary_overrides t = t.legacy_summary_overrides
