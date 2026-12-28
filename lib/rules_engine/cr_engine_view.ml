@@ -1183,6 +1183,14 @@ let determinize_for_seat
          keep @ picks, None, None, None, None
        | Effect_choice (_, Top_permutation (orders, _)) ->
          List.hd orders |> Option.value ~default:[], None, None, None, None
+       | Zone_choice (Graveyard (_, cur_cards)) ->
+         let obs_lib_cards =
+           List.filter cur_cards ~f:(fun id ->
+             match find_obj det id with
+             | Some o -> Seat.equal o.owner observer && Zone.equal o.zone Library
+             | None -> false)
+         in
+         obs_lib_cards, None, None, None, None
        | Effect_choice (_, Acknowledge_top id) ->
          let o = obj_exn det id in
          if Seat.equal o.owner observer
@@ -1246,19 +1254,22 @@ let determinize_for_seat
     }
   in
   (* Record any suspended cast/activation plan IDs pointing to an unrevealed opponent
-     hand/library card BEFORE sampling so stale hidden plans can be cleanly scrubbed
-     while preserving publicly revealed top-of-library casts such as Future Sight and
-     Jadzi (Review #9 P1 #5, Review #11 P1 #7). *)
+     hand/library card BEFORE sampling. For library cards, require authorized top-position
+     provenance (static public top or active temporary reveal), never mere identity
+     visibility (e.g. [reveal_card_to_seat] + Bolas's Citadel) (Review #9 P1 #5,
+     Review #11 P1 #7, Review #13 P1 #6). *)
   let orig_hidden_cast_plan_ids =
     let is_unrevealed_hidden id =
       match find_obj det id with
       | Some o ->
-        (Zone.equal o.zone Hand || Zone.equal o.zone Library)
-        && (not (Card.Visibility.is_visible_to o.visibility observer))
-        && not
-             (Zone.equal o.zone Library
-              && (is_publicly_revealed_top_with ~eval o.owner id
-                  || is_temporarily_revealed id))
+        if Zone.equal o.zone Hand
+        then not (Card.Visibility.is_visible_to o.visibility observer)
+        else if Zone.equal o.zone Library
+        then
+          not
+            (is_publicly_revealed_top_with ~eval o.owner id
+             || is_temporarily_revealed id)
+        else false
       | None -> false
     in
     match det.pending_prompt, det.pending_continuation with
@@ -1278,32 +1289,60 @@ let determinize_for_seat
       List.filter ids ~f:is_unrevealed_hidden |> Ids.Card_instance_id.Set.of_list
     | _ -> Ids.Card_instance_id.Set.empty
   in
-  (* Record EVERY opponent library/hand card referenced by a suspended [Graveyard]
-     choice ([Move moves] such as Professor Onyx +1, or [Bury (_, cards)] such as
-     Mire Triton / Folio of Fancies Mill) BEFORE sampling — including cards whose
-     identity is revealed (e.g. Future Sight / reveal_card_to_seat), since knowing a
-     card's identity does not reveal its privately chosen destination (Review #11 P1 #4,
-     Review #12 P1 #3, P1 #4). *)
+  (* Cards in already-announced graveyard orders ([round.orders]) are publicly known to
+     all players and must stay intact during opponent sampling (Review #13 P2 #1). *)
+  let announced_gy_order_ids =
+    match det.pending_continuation with
+    | Some (Await_choice { decision = Zone_choice (Graveyard (round, _)); _ }) ->
+      List.concat_map round.orders ~f:snd |> Ids.Card_instance_id.Set.of_list
+    | _ -> Ids.Card_instance_id.Set.empty
+  in
+  (* Record undisclosed library/hand cards referenced by a suspended [Graveyard] or
+     [Commander] choice ([Move] when [not moves.revealed], or [Bury]) BEFORE sampling:
+     - Preserves publicly revealed [Move] batches such as Gifts Ungiven (Review #13 P1 #5).
+     - Preserves already-announced [round.orders] and the observer's own currently
+       displayed graveyard prompt (Review #13 P1 #3, P2 #1).
+     - Preserves commander [Command] destinations so non-commanders can never be sent to
+       the command zone (Review #13 P1 #4).
+     - Includes undisclosed observer-owned library cards in multiplayer Mill (where the
+       observer's own library was reshuffled before their prompt appears, Review #13 P1 #3)
+       and opponent library/hand cards whose destination is private (Professor Onyx +1
+       with Future Sight or Commander replacement, Review #12 P1 #4, Review #13 P1 #4). *)
   let orig_gy_move_hidden : (Seat.t * Zone.t) Ids.Card_instance_id.Map.t =
+    let disclosed_gy_ids =
+      let obs_cur =
+        match det.pending_prompt, det.pending_continuation with
+        | Some (prompt_seat, _), Some (Await_choice { decision = Zone_choice (Graveyard (_, cur)); _ })
+          when Seat.equal prompt_seat observer -> cur
+        | _ -> []
+      in
+      List.fold obs_cur ~init:announced_gy_order_ids ~f:Set.add
+    in
     let move_entries =
       match det.pending_continuation with
       | Some
           (Await_choice
              { decision = Zone_choice (Graveyard ({ action = Move moves; _ }, _)); _ }) ->
-        moves.cards
+        if moves.revealed then [] else moves.cards
       | Some
           (Await_choice
              { decision = Zone_choice (Graveyard ({ action = Bury (_, cards); _ }, _)); _ })
         -> cards
+      | Some
+          (Await_choice { decision = Zone_choice (Commander (round, _, _, _)); _ }) ->
+        if round.moves.revealed then [] else round.moves.cards
       | _ -> []
     in
-    List.fold move_entries ~init:Ids.Card_instance_id.Map.empty ~f:(fun acc (id, _) ->
-      match find_obj det id with
-      | Some o
-        when (not (Seat.equal o.owner observer))
-             && (Zone.equal o.zone Library || Zone.equal o.zone Hand) ->
-        Map.set acc ~key:id ~data:(o.owner, o.zone)
-      | _ -> acc)
+    List.fold move_entries ~init:Ids.Card_instance_id.Map.empty ~f:(fun acc (id, dest) ->
+      if Zone.equal dest Command || Set.mem disclosed_gy_ids id
+      then acc
+      else (
+        match find_obj det id with
+        | Some o
+          when Zone.equal o.zone Library
+               || ((not (Seat.equal o.owner observer)) && Zone.equal o.zone Hand) ->
+          Map.set acc ~key:id ~data:(o.owner, o.zone)
+        | _ -> acc))
   in
   (* Helper to remap canonicalized unrevealed opponent face-down physical IDs across
      all engine state structures so swapping opening deck slots (e.g. slot 4 vs slot 62)
@@ -2114,6 +2153,7 @@ let determinize_for_seat
           o.is_commander
           || Card.Visibility.is_visible_to o.visibility observer
           || Set.mem entering_card_ids id
+          || Set.mem announced_gy_order_ids id
         in
         let revealed_hand_ids, hidden_hand_ids = List.partition_tf p.hand ~f:is_known in
         let revealed_rest_lib_ids, hidden_lib_ids =
@@ -2669,24 +2709,20 @@ let determinize_for_seat
       { coll with picks = new_picks; count }
     | _ -> coll
   in
-  (* Refresh suspended [Graveyard] ordering choices ([Sacrifice_payment], [Move] such as
-     Professor Onyx +1, and [Bury] such as Mill) BEFORE updating [det.pending_steps] so
-     paired [Record_cards] steps receive the exact canonical remapped IDs (Review #11
-     P1 #4, Review #12 P1 #3, P1 #4). *)
+  (* Refresh suspended [Graveyard] and [Commander] ordering choices ([Sacrifice_payment],
+     [Move] when unrevealed, [Bury] such as Mill, and [Commander] replacement) BEFORE
+     updating [det.pending_steps] so paired [Record_cards] steps receive the exact
+     canonical remapped IDs. Consume each per-(seat, zone) pool incrementally in O(N)
+     (Review #11 P1 #4, Review #12 P1 #3, P1 #4, Review #13 P1 #3, P1 #4, P2 #1, P2 #3). *)
   let gy_move_id_map = ref Ids.Card_instance_id.Map.empty in
-  let refresh_gy_move_batch
-        ~(round : Zone_frame.graveyards)
-        ~cards
-        ~(move_entries : (Ids.Card_instance_id.t * Zone.t) list)
-        ~wrap_action
-    =
+  let remap_move_entries (move_entries : (Ids.Card_instance_id.t * Zone.t) list) =
     let public_moves, hidden_moves =
       List.partition_map move_entries ~f:(fun (id, dest) ->
         match Map.find orig_gy_move_hidden id with
         | Some (owner, orig_zone) -> Second (id, dest, owner, orig_zone)
         | None -> First (id, dest))
     in
-    let used = ref (List.map public_moves ~f:fst |> Ids.Card_instance_id.Set.of_list) in
+    let public_set = List.map public_moves ~f:fst |> Ids.Card_instance_id.Set.of_list in
     let sorted_hidden =
       List.sort hidden_moves ~compare:(fun (_, d1, s1, z1) (_, d2, s2, z2) ->
         match Seat.compare s1 s2 with
@@ -2696,34 +2732,57 @@ let determinize_for_seat
            | c -> c)
         | c -> c)
     in
+    let pools : ((Seat.t * Zone.t) * Ids.Card_instance_id.t list ref) list ref = ref [] in
+    let pool_for owner orig_zone =
+      match
+        List.find !pools ~f:(fun ((s, z), _) ->
+          Seat.equal s owner && Zone.equal z orig_zone)
+      with
+      | Some (_, r) -> r
+      | None ->
+        let p_owner = player det owner in
+        let raw_pool =
+          match orig_zone with
+          | Library -> p_owner.library
+          | Hand -> p_owner.hand
+          | Battlefield
+          | Graveyard
+          | Exile
+          | Stack
+          | Command
+          | Outside_game
+          | Attraction_deck
+          | Junkyard
+          | Wishboard -> []
+        in
+        let r =
+          ref (List.filter raw_pool ~f:(fun cid -> not (Set.mem public_set cid)))
+        in
+        pools := ((owner, orig_zone), r) :: !pools;
+        r
+    in
     let id_map, new_hidden_rev =
       List.fold
         sorted_hidden
         ~init:(Ids.Card_instance_id.Map.empty, [])
         ~f:(fun (acc_map, acc_moves) (old_id, dest, owner, orig_zone) ->
-          let p_owner = player det owner in
-          let pool =
-            match orig_zone with
-            | Library -> p_owner.library
-            | Hand -> p_owner.hand
-            | Battlefield
-            | Graveyard
-            | Exile
-            | Stack
-            | Command
-            | Outside_game
-            | Attraction_deck
-            | Junkyard
-            | Wishboard -> []
-          in
-          match List.find pool ~f:(fun cid -> not (Set.mem !used cid)) with
-          | Some new_id ->
-            used := Set.add !used new_id;
+          let r = pool_for owner orig_zone in
+          match !r with
+          | new_id :: rest ->
+            r := rest;
             Map.set acc_map ~key:old_id ~data:new_id, (new_id, dest) :: acc_moves
-          | None -> acc_map, (old_id, dest) :: acc_moves)
+          | [] -> acc_map, (old_id, dest) :: acc_moves)
     in
     gy_move_id_map := id_map;
-    let new_entries = public_moves @ List.rev new_hidden_rev in
+    id_map, public_moves @ List.rev new_hidden_rev
+  in
+  let refresh_gy_move_batch
+        ~(round : Zone_frame.graveyards)
+        ~cards
+        ~(move_entries : (Ids.Card_instance_id.t * Zone.t) list)
+        ~wrap_action
+    =
+    let id_map, new_entries = remap_move_entries move_entries in
     let remap_gy_ids ids =
       let pub_ids, hid_ids =
         List.partition_tf ids ~f:(fun id -> not (Map.mem orig_gy_move_hidden id))
@@ -2737,9 +2796,11 @@ let determinize_for_seat
     let new_cards = remap_gy_ids cards in
     let new_groups = List.map round.groups ~f:(fun (s, ids) -> s, remap_gy_ids ids) in
     let new_orders = List.map round.orders ~f:(fun (s, ids) -> s, remap_gy_ids ids) in
-    let new_announced = if Map.is_empty id_map then round.announced else [] in
+    (* [round.orders] IDs are excluded via [announced_gy_order_ids] and never remapped,
+       so [round.announced] and any prior-order header text stay intact (Review #13 P2 #1). *)
     (match det.pending_prompt with
-     | Some (prompt_seat, Choose_options _) when not (Seat.equal prompt_seat observer) ->
+     | Some (prompt_seat, Choose_options { header; _ })
+       when not (Seat.equal prompt_seat observer) ->
        let opts =
          List.map (List.rev new_cards) ~f:(fun id ->
            sprintf
@@ -2748,15 +2809,10 @@ let determinize_for_seat
              (Ids.Card_instance_id.to_int id))
        in
        let n_cards = List.length new_cards in
-       update_choose_options
-         prompt_seat
-         ~header:"Order your cards in the graveyard, top first."
-         ~min:n_cards
-         ~max:n_cards
-         opts
+       update_choose_options prompt_seat ~header ~min:n_cards ~max:n_cards opts
      | _ -> ());
     ( { Zone_frame.action = wrap_action new_entries
-      ; announced = new_announced
+      ; announced = round.announced
       ; orders = new_orders
       ; groups = new_groups
       }
@@ -2812,6 +2868,22 @@ let determinize_for_seat
          in
          Await_choice
            { origin; decision = Zone_choice (Graveyard (new_round, new_cards)) }
+       | Await_choice
+           { origin
+           ; decision = Zone_choice (Commander (round, cid, dest_zone, hidden))
+           }
+         when not (Map.is_empty orig_gy_move_hidden) ->
+         let _id_map, new_cards = remap_move_entries round.moves.cards in
+         Await_choice
+           { origin
+           ; decision =
+               Zone_choice
+                 (Commander
+                    ( { round with moves = { round.moves with cards = new_cards } }
+                    , cid
+                    , dest_zone
+                    , hidden ))
+           }
        | other -> other);
   (* Refresh deferred cast frames, simultaneous hand-discard collections, and paired
      [Record_cards] steps stored in [det.pending_steps] (#09 / Review #8 P1 #4, P1 #5,
@@ -3432,7 +3504,6 @@ let determinize_for_seat
              match find_obj det plan.obj_id with
              | Some o ->
                ((not (Zone.equal o.zone Library))
-                || Card.Visibility.is_visible_to o.visibility observer
                 || is_publicly_revealed_top o.owner o.id
                 || is_temporarily_revealed o.id)
                && (Zone.equal o.zone Graveyard
@@ -3483,7 +3554,6 @@ let determinize_for_seat
              match find_obj det plan.obj_id with
              | Some o ->
                ((not (Zone.equal o.zone Library))
-                || Card.Visibility.is_visible_to o.visibility observer
                 || is_publicly_revealed_top o.owner o.id
                 || is_temporarily_revealed o.id)
                && (Zone.equal o.zone Graveyard
@@ -4191,7 +4261,25 @@ module Inspect = struct
                List.filter_map cands ~f:(fun id ->
                  let o = obj_exn t id in
                  Option.some_if (not o.is_token) (Cr_object.physical_name o))
+             | Zone_choice (Graveyard (_, cur_cards)) ->
+               List.filter_map cur_cards ~f:(fun id ->
+                 let o = obj_exn t id in
+                 Option.some_if
+                   (Seat.equal o.owner seat && not o.is_token)
+                   (Cr_object.physical_name o))
              | _ -> [])
+          | _ -> []
+        in
+        let from_announced_gy =
+          match t.pending_continuation with
+          | Some (Await_choice { decision = Zone_choice (Graveyard (round, _)); _ }) ->
+            List.concat_map round.orders ~f:(fun (s, ids) ->
+              if Seat.equal s seat
+              then
+                List.filter_map ids ~f:(fun id ->
+                  let o = obj_exn t id in
+                  Option.some_if (not o.is_token) (Cr_object.physical_name o))
+              else [])
           | _ -> []
         in
         let from_entering =
@@ -4201,7 +4289,7 @@ module Inspect = struct
               Some (Cr_object.physical_name o)
             | _ -> None)
         in
-        from_observer_prompt @ from_entering
+        from_observer_prompt @ from_announced_gy @ from_entering
       in
       Map.set acc ~key:seat ~data:(String.Set.of_list (gy_names @ exile_names @ viewed_names)))
   ;;

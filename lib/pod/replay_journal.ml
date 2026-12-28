@@ -584,44 +584,52 @@ let verify_with_encoding
       (journal : t)
   : (Verify_report.t, string) Result.t
   =
+  let total_steps = List.length journal.steps in
   let legacy_cutoff =
     match legacy_pre_track_b_until_step with
     | Some _ as explicit -> explicit
     | None -> journal.legacy_pre_track_b_until_step
   in
-  let extra_defs =
-    List.fold journal.extra_defs ~init:String.Map.empty ~f:(fun acc (k, def) ->
-      Map.set acc ~key:k ~data:def)
-  in
-  match
-    Cr_engine.create
-      ~game_id:journal.game_id
-      ~seed:journal.seed
-      ~max_turns:journal.max_turns
-      ~enable_talk:journal.enable_talk
-      ~opening_mulligans:journal.opening_mulligans
-      ~extra_defs
-      ~decks:journal.decks
-      ()
-  with
-  | Error err -> Error (sprintf "Failed to initialize Cr_engine for replay: %s" err)
-  | Ok engine ->
-    Cr_engine.Inspect.set_public_id_allocator
-      engine
-      (match encoding with
-       | Shared_card_allocator -> `Shared_card_no_foretell
-       | Physical_legacy | Disjoint_public_ids_v1 -> `Disjoint_no_foretell
-       | Disjoint_public_ids | Disjoint_public_ids_v2 -> `Disjoint_all);
-    let legacy_summary_mode =
-      match encoding with
-      | Physical_legacy | Shared_card_allocator | Disjoint_public_ids_v1 ->
-        Some `Pre_redacted
-      | Disjoint_public_ids -> Some `Ba0d59a
-      | Disjoint_public_ids_v2 -> None
+  match legacy_cutoff with
+  | Some cutoff when cutoff < 0 || cutoff > total_steps ->
+    Error
+      (sprintf
+         "Invalid legacy_pre_track_b_until_step %d (expected 0..%d)"
+         cutoff
+         total_steps)
+  | _ ->
+    let extra_defs =
+      List.fold journal.extra_defs ~init:String.Map.empty ~f:(fun acc (k, def) ->
+        Map.set acc ~key:k ~data:def)
     in
-    Cr_engine.Inspect.set_record_legacy_summaries engine legacy_summary_mode;
-    let total_steps = List.length journal.steps in
-    let public_face_down_ids =
+    match
+      Cr_engine.create
+        ~game_id:journal.game_id
+        ~seed:journal.seed
+        ~max_turns:journal.max_turns
+        ~enable_talk:journal.enable_talk
+        ~opening_mulligans:journal.opening_mulligans
+        ~extra_defs
+        ~decks:journal.decks
+        ()
+    with
+    | Error err -> Error (sprintf "Failed to initialize Cr_engine for replay: %s" err)
+    | Ok engine ->
+      Cr_engine.Inspect.set_public_id_allocator
+        engine
+        (match encoding with
+         | Shared_card_allocator -> `Shared_card_no_foretell
+         | Physical_legacy | Disjoint_public_ids_v1 -> `Disjoint_no_foretell
+         | Disjoint_public_ids | Disjoint_public_ids_v2 -> `Disjoint_all);
+      let legacy_summary_mode =
+        match encoding with
+        | Physical_legacy | Shared_card_allocator | Disjoint_public_ids_v1 ->
+          Some `Pre_redacted
+        | Disjoint_public_ids -> Some `Ba0d59a
+        | Disjoint_public_ids_v2 -> None
+      in
+      Cr_engine.Inspect.set_record_legacy_summaries engine legacy_summary_mode;
+      let public_face_down_ids =
       match encoding with
       | Physical_legacy -> false
       | Shared_card_allocator

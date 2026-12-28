@@ -2418,6 +2418,68 @@ let%test_unit "Review #12 P1 #1: restored pre-Track-B Kambal VTT save persists r
     let exp_cont = Rules_session.export_persisted_state session2 in
     let j_cont = Rules_session.export_replay_journal session2 in
     assert (Result.is_ok (Rules_session.verify_replay_journal ~check_invariants:true j_cont));
+    (* Review #13 P2 #2: Out-of-bounds legacy_pre_track_b_until_step cutoffs are rejected
+       by BOTH Rules_session.restore and Replay_journal.verify. *)
+    assert (
+      Result.is_error
+        (Rules_session.verify_replay_journal
+           ~check_invariants:true
+           { j_cont with legacy_pre_track_b_until_step = Some (List.length j_cont.steps + 5) }));
+    assert (
+      Result.is_error
+        (Rules_session.verify_replay_journal
+           ~check_invariants:true
+           { j_cont with legacy_pre_track_b_until_step = Some (-1) }));
+    let%bind bad_future_res =
+      Rules_session.restore
+        ~room_code:"vtt-legacy-kambal-r12"
+        ~bot_think_delay:Time_ns.Span.zero
+        ~persisted:
+          { exp_cont with
+            legacy_pre_track_b_until_step = Some (List.length exp_cont.steps + 10)
+          }
+        ~on_update
+        ~on_bots_changed
+        ()
+    in
+    assert (Result.is_error bad_future_res);
+    (* Review #13 P1 #1: Unversioned historical snapshot with a historical WAL tail
+       (snapshot_step_count < total steps, Kambal in WAL tail) still restores ALL
+       historical steps under pre-Track-B wording ("Drained Seat_0 for 2") and stamps
+       legacy_pre_track_b_until_step = Some (List.length legacy_steps). *)
+    let wal_tail_persisted =
+      let snap_prefix_len = Int.max 0 (List.length legacy_steps - 5) in
+      let snap_prefix = List.take legacy_steps snap_prefix_len in
+      { persisted_legacy with
+        snapshot_step_count = Some snap_prefix_len
+      ; snapshot_step_digest =
+          Some (Quadrille_pod.Replay_journal.compute_step_digest snap_prefix)
+      ; snapshot_engine_event_count = None
+      ; snapshot_event_digest = None
+      }
+    in
+    let%bind session_wal =
+      Rules_session.restore
+        ~room_code:"vtt-legacy-kambal-r12"
+        ~bot_think_delay:Time_ns.Span.zero
+        ~persisted:wal_tail_persisted
+        ~on_update
+        ~on_bots_changed
+        ()
+      >>| Result.ok_or_failwith
+    in
+    let exp_wal = Rules_session.export_persisted_state session_wal in
+    [%test_eq: int option]
+      (Some (List.length legacy_steps))
+      exp_wal.legacy_pre_track_b_until_step;
+    let j_wal = Rules_session.export_replay_journal session_wal in
+    assert (
+      List.exists j_wal.events ~f:(fun (ev : Quadrille_protocol.Event.t) ->
+        match ev.payload with
+        | Stack_resolved { effect_summary; _ } ->
+          String.is_prefix effect_summary ~prefix:"Drained Seat_"
+        | _ -> false));
+    assert (Result.is_ok (Rules_session.verify_replay_journal ~check_invariants:true j_wal));
     let%map session3 =
       Rules_session.restore
         ~room_code:"vtt-legacy-kambal-r12"
@@ -2428,6 +2490,7 @@ let%test_unit "Review #12 P1 #1: restored pre-Track-B Kambal VTT save persists r
         ()
       >>| Result.ok_or_failwith
     in
+    Rules_session.close session_wal;
     Rules_session.close session3;
     Rules_session.close session2;
     Rules_session.close session1)

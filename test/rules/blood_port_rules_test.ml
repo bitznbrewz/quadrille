@@ -4868,3 +4868,392 @@ let%test_unit "Review #12: Mill Bury/Record_cards determinization, Onyx+Future S
   let w_256 = measure_watcher_mill_alloc 256 in
   assert (Float.(w_256 /. Float.max 1.0 w_128 < 2.8))
 ;;
+
+let%test_unit "Review #13: legacy turn-up discounts/restrictions, multiplayer observer \
+               Mill & announced orders, Onyx+Commander replacement, Gifts Ungiven \
+               revealed moves, Bolas's Citadel revealed-identity cast, and O(N) Mill \
+               determinization"
+  =
+  let card = from_catalog in
+  let rec resolve_until_choose t =
+    match decision t with
+    | _, Choose_options _ -> ()
+    | s, Priority _ ->
+      pass t s;
+      resolve_until_choose t
+    | _, other ->
+      failwithf
+        "Expected Priority or Choose_options, got %s"
+        (Sexp.to_string (Action.Prompt_kind.sexp_of_t other))
+        ()
+  in
+  let rec resolve_stack t =
+    match decision t with
+    | _, Priority _ when List.is_empty (I.stack_labels t) -> ()
+    | s, Priority _ ->
+      pass t s;
+      resolve_stack t
+    | _, other ->
+      failwithf
+        "Expected Priority while resolving stack, got %s"
+        (Sexp.to_string (Action.Prompt_kind.sexp_of_t other))
+        ()
+  in
+  let sample_all_plains ~seat:_ ~unknown_hand_count ~unknown_library_count ~rng:_ =
+    ( List.init unknown_hand_count ~f:(fun _ -> card "Plains")
+    , List.init unknown_library_count ~f:(fun _ -> card "Plains") )
+  in
+  (* P1 #2a: Forensic Gadgeteer discounts artifact disguised Falcon turn-up ONLY under
+     legacy pre-Track-B rules, NOT under live rules. *)
+  let check_gadgeteer ~legacy =
+    let t = engine () in
+    Cr_engine.set_check_invariants t true;
+    I.set_legacy_pre_track_b_rules t legacy;
+    ignore
+      (I.put_on_battlefield t ~owner:Seat_0 (card "Forensic Gadgeteer") : Cr_object.t);
+    let torque = I.put_on_battlefield t ~owner:Seat_0 (card "Liquimetal Torque") in
+    let falcon = I.put_in_hand t ~owner:Seat_0 (find_playgroup "Coveted Falcon") in
+    I.add_mana t Seat_0 Colorless 3;
+    I.set_phase t ~active:Seat_0 Precombat_main;
+    A.activate t falcon "Disguise";
+    resolve_stack t;
+    A.activate t ~target:(Action.Target.Permanent falcon.id) torque "artifact";
+    (* Add only [{U}] (1 mana) BEFORE resolving so the next Priority computes legal
+       choices with [{U}]: affordable ONLY if Forensic Gadgeteer reduced
+       {1}
+       [{U}] -> [{U}]. *)
+    ignore (I.put_on_battlefield t ~owner:Seat_0 (card "Island") : Cr_object.t);
+    resolve_stack t;
+    let choices = priority t Seat_0 in
+    List.exists choices ~f:(function
+      | Action.Legal_choice.Cast_spell { card_name; _ } ->
+        String.is_substring card_name ~substring:"Turn face up"
+      | _ -> false)
+  in
+  assert (not (check_gadgeteer ~legacy:false));
+  assert (check_gadgeteer ~legacy:true);
+  (* P1 #2b: Hold for Questioning suppresses disguised Falcon turn-up ONLY under legacy
+     pre-Track-B rules, NOT under live rules. *)
+  let check_hold ~legacy =
+    let t = engine () in
+    Cr_engine.set_check_invariants t true;
+    I.set_legacy_pre_track_b_rules t legacy;
+    let falcon = I.put_in_hand t ~owner:Seat_0 (find_playgroup "Coveted Falcon") in
+    let hold = I.put_in_hand t ~owner:Seat_0 (card "Hold for Questioning") in
+    I.add_mana t Seat_0 Colorless 3;
+    I.set_phase t ~active:Seat_0 Precombat_main;
+    A.activate t falcon "Disguise";
+    resolve_stack t;
+    I.add_mana t Seat_0 (Color U) 1;
+    I.add_mana t Seat_0 Colorless 3;
+    I.set_phase t ~active:Seat_0 Precombat_main;
+    A.activate t ~target:(Action.Target.Permanent falcon.id) hold "Hold for Questioning";
+    ignore (I.put_on_battlefield t ~owner:Seat_0 (card "Island") : Cr_object.t);
+    ignore (I.put_on_battlefield t ~owner:Seat_0 (card "Island") : Cr_object.t);
+    resolve_stack t;
+    let choices = priority t Seat_0 in
+    List.exists choices ~f:(function
+      | Action.Legal_choice.Cast_spell { card_name; _ } ->
+        String.is_substring card_name ~substring:"Turn face up"
+      | _ -> false)
+  in
+  assert (check_hold ~legacy:false);
+  assert (not (check_hold ~legacy:true));
+  (* P1 #3 & P2 #1: Multiplayer Folio of Fancies Mill:
+     (a) When Seat_1 is ordering and Seat_2 observes, Seat_2's undisclosed library is
+         reshuffled and remapped in Bury + Record_cards (no Gorgon's Head vs Grapeshot
+         leak across paired worlds).
+     (b) Once Seat_1 has ordered and Seat_2 is ordering, Seat_1's announced graveyard
+         order and announcement text are preserved in determinization! *)
+  let make_multi_folio swap =
+    let t = engine () in
+    Cr_engine.set_check_invariants t true;
+    if swap
+    then (
+      ignore (I.put_on_top_of_library t ~owner:Seat_2 (card "Grapeshot") : Cr_object.t);
+      ignore
+        (I.put_on_top_of_library t ~owner:Seat_2 (card "Gorgon's Head") : Cr_object.t))
+    else (
+      ignore
+        (I.put_on_top_of_library t ~owner:Seat_2 (card "Gorgon's Head") : Cr_object.t);
+      ignore (I.put_on_top_of_library t ~owner:Seat_2 (card "Grapeshot") : Cr_object.t));
+    let folio = I.put_on_battlefield t ~owner:Seat_0 (card "Folio of Fancies") in
+    I.add_mana t Seat_0 (Color U) 1;
+    I.add_mana t Seat_0 Colorless 2;
+    I.set_phase t ~active:Seat_0 Precombat_main;
+    A.activate t folio "mill";
+    resolve_until_choose t;
+    (* Folio mills each opponent, so the first prompt is Seat_1 while Seat_2 observes! *)
+    let view = Cr_engine.project_for_seat t Seat_2 in
+    let det =
+      Cr_engine.determinize_for_seat
+        t
+        ~observer:Seat_2
+        ~seed:37
+        ~sample_opponent_cards:sample_all_plains
+    in
+    Cr_engine.invariant det;
+    (* Answer Seat_1 in det -> inspect Seat_2's prompt options! *)
+    (match decision det with
+     | Seat_1, Choose_options { min_choices; _ } ->
+       act det Seat_1 (Choose_option_indices (List.init min_choices ~f:Fn.id))
+     | _ -> failwith "Expected Seat_1 Folio order prompt in det");
+    let s2_opts =
+      match I.pending_prompt det with
+      | Some (Seat_2, Choose_options { options; _ }) -> options
+      | _ -> failwith "Expected Seat_2 Folio order prompt in det"
+    in
+    view, s2_opts, t
+  in
+  let v_f1, s2_opts1, t_f1 = make_multi_folio false in
+  let v_f2, s2_opts2, _ = make_multi_folio true in
+  [%test_eq: View.Seat_view.t] v_f1 v_f2;
+  [%test_eq: string list] s2_opts1 s2_opts2;
+  (* Now answer Seat_1 live on t_f1 -> Seat_2 is ordering, Seat_1's order is announced! *)
+  let s1_announced_first =
+    match decision t_f1 with
+    | Seat_1, Choose_options { min_choices; options; _ } ->
+      act t_f1 Seat_1 (Choose_option_indices (List.init min_choices ~f:Fn.id));
+      List.hd_exn options
+    | _ -> failwith "Expected live Seat_1 Folio order prompt"
+  in
+  let det_ann =
+    Cr_engine.determinize_for_seat
+      t_f1
+      ~observer:Seat_2
+      ~seed:37
+      ~sample_opponent_cards:sample_all_plains
+  in
+  Cr_engine.invariant det_ann;
+  (* Answer Seat_2 -> Seat_3's prompt header MUST still contain Seat_1's announcement! *)
+  (match decision det_ann with
+   | Seat_2, Choose_options { min_choices; _ } ->
+     act det_ann Seat_2 (Choose_option_indices (List.init min_choices ~f:Fn.id))
+   | _ -> failwith "Expected Seat_2 prompt in det_ann");
+  (match I.pending_prompt det_ann with
+   | Some (Seat_3, Choose_options { header; _ }) ->
+     assert (String.is_substring header ~substring:s1_announced_first)
+   | _ -> failwith "Expected Seat_3 prompt preserving Seat_1's announcement");
+  (* P1 #4: Professor Onyx +1 with tucked Commander (Zedruu) + Future Sight:
+     (a) During Commander choice, pick 0 vs pick 1 yield identical Seat_1 views and
+         identical determinized snapshots.
+     (b) Selecting Zedruu for Hand -> accepting Command replacement -> determinizing at
+         Graveyard keeps Zedruu bound to Command and passes Cr_engine.invariant! *)
+  let make_onyx_cmd_world pick_idx =
+    let t = engine () in
+    Cr_engine.set_check_invariants t true;
+    ignore (I.put_on_battlefield t ~owner:Seat_0 (card "Future Sight") : Cr_object.t);
+    let onyx = I.put_in_hand t ~owner:Seat_0 (card "Professor Onyx") in
+    I.add_mana t Seat_0 (Color B) 2;
+    I.add_mana t Seat_0 Colorless 4;
+    I.set_phase t ~active:Seat_0 Precombat_main;
+    A.activate t onyx "Professor Onyx";
+    resolve_stack t;
+    (* Put Zedruu (Seat_0's commander) onto battlefield and tuck it into Seat_0's library
+       via Moonsnare Prototype's channel ability! *)
+    let zed = List.hd_exn (I.command_zone t Seat_0) in
+    let proto = I.put_in_hand t ~owner:Seat_0 (card "Moonsnare Prototype") in
+    I.add_mana t Seat_0 (Color W) 1;
+    I.add_mana t Seat_0 (Color U) 1;
+    I.add_mana t Seat_0 (Color R) 1;
+    I.add_mana t Seat_0 Colorless 1;
+    I.set_phase t ~active:Seat_0 Precombat_main;
+    A.activate t zed "Zedruu";
+    resolve_stack t;
+    I.add_mana t Seat_0 (Color U) 1;
+    I.add_mana t Seat_0 Colorless 4;
+    I.set_phase t ~active:Seat_0 Precombat_main;
+    A.activate t ~target:(Action.Target.Permanent zed.id) proto "Channel";
+    resolve_until_choose t;
+    (* Keep Zedruu on top of library (index 0), decline Command replacement (index 1). *)
+    act t Seat_0 (Choose_option_indices [ 0 ]);
+    act t Seat_0 (Choose_option_indices [ 1 ]);
+    (* Now Zedruu is on top of Seat_0's library! Put 2 more cards on top: Falcon, Sol
+       Ring. *)
+    ignore (I.put_on_top_of_library t ~owner:Seat_0 (card "Coveted Falcon") : Cr_object.t);
+    ignore
+      (I.put_on_top_of_library t ~owner:Seat_0 (find_playgroup "Sol Ring") : Cr_object.t);
+    I.set_phase t ~active:Seat_0 Precombat_main;
+    A.activate t onyx "+1";
+    resolve_until_choose t;
+    (* Top 3 are [Sol Ring; Coveted Falcon; Zedruu]; pick_idx 0=Sol Ring, 1=Falcon,
+       2=Zedruu. *)
+    act t Seat_0 (Choose_option_indices [ pick_idx ]);
+    let view = Cr_engine.project_for_seat t Seat_1 in
+    let det_cmd =
+      Cr_engine.determinize_for_seat
+        t
+        ~observer:Seat_1
+        ~seed:37
+        ~sample_opponent_cards:sample_all_plains
+    in
+    Cr_engine.invariant det_cmd;
+    view, I.gameplay_snapshot det_cmd, t, zed.id
+  in
+  let v_oc0, snap_oc0, _, _ = make_onyx_cmd_world 0 in
+  let v_oc1, snap_oc1, _, _ = make_onyx_cmd_world 1 in
+  [%test_eq: View.Seat_view.t] v_oc0 v_oc1;
+  [%test_eq: Sexp.t] snap_oc0 snap_oc1;
+  let _, _, t_oc2, zed_id = make_onyx_cmd_world 2 in
+  (* Accept Command replacement (index 0 = "Command zone") -> suspends at Graveyard
+     ordering! *)
+  act t_oc2 Seat_0 (Choose_option_indices [ 0 ]);
+  let det_oc2 =
+    Cr_engine.determinize_for_seat
+      t_oc2
+      ~observer:Seat_1
+      ~seed:37
+      ~sample_opponent_cards:sample_all_plains
+  in
+  Cr_engine.invariant det_oc2;
+  act det_oc2 Seat_0 (Choose_option_indices [ 0; 1 ]);
+  Cr_engine.invariant det_oc2;
+  [%test_eq: Zone.t] Command (I.find_object det_oc2 zed_id |> Option.value_exn).zone;
+  (* P1 #5: Gifts Ungiven ([moves.revealed = true]) preserves publicly revealed selections
+     (Opt + Grizzly Bears to graveyard, Ponder + Shivan Dragon to hand). *)
+  let t_gifts = engine () in
+  Cr_engine.set_check_invariants t_gifts true;
+  let opt_g = I.put_on_top_of_library t_gifts ~owner:Seat_0 (card "Opt") in
+  let pnd_g = I.put_on_top_of_library t_gifts ~owner:Seat_0 (card "Ponder") in
+  let bear_g = I.put_on_top_of_library t_gifts ~owner:Seat_0 (card "Grizzly Bears") in
+  let drag_g = I.put_on_top_of_library t_gifts ~owner:Seat_0 (card "Shivan Dragon") in
+  let gifts = I.put_in_hand t_gifts ~owner:Seat_0 (card "Gifts Ungiven") in
+  I.add_mana t_gifts Seat_0 (Color U) 1;
+  I.add_mana t_gifts Seat_0 Colorless 3;
+  I.set_phase t_gifts ~active:Seat_0 Precombat_main;
+  A.activate t_gifts ~target:(Action.Target.Player Seat_1) gifts "Gifts Ungiven";
+  resolve_until_choose t_gifts;
+  (* Seat_0 picks Opt, Ponder, Grizzly Bears, Shivan Dragon one at a time. *)
+  List.iter [ opt_g; pnd_g; bear_g; drag_g ] ~f:(fun obj ->
+    match decision t_gifts with
+    | Seat_0, Choose_options { options; _ } ->
+      let idx =
+        List.findi_exn options ~f:(fun _ o ->
+          String.is_substring
+            o
+            ~substring:(sprintf "#%d" (Ids.Card_instance_id.to_int obj.id)))
+        |> fst
+      in
+      act t_gifts Seat_0 (Choose_option_indices [ idx ])
+    | _ -> failwith "Expected Gifts Ungiven search prompt");
+  (* Seat_1 picks Opt and Grizzly Bears for the graveyard. *)
+  (match decision t_gifts with
+   | Seat_1, Choose_options { options; _ } ->
+     let idx_of name =
+       List.findi_exn options ~f:(fun _ o -> String.is_substring o ~substring:name) |> fst
+     in
+     act t_gifts Seat_1 (Choose_option_indices [ idx_of "Opt"; idx_of "Grizzly Bears" ])
+   | _ -> failwith "Expected Seat_1 Gifts split prompt");
+  let det_gifts =
+    Cr_engine.determinize_for_seat
+      t_gifts
+      ~observer:Seat_1
+      ~seed:37
+      ~sample_opponent_cards:sample_all_plains
+  in
+  Cr_engine.invariant det_gifts;
+  (match I.pending_prompt det_gifts with
+   | Some (Seat_0, Choose_options { options; _ }) ->
+     assert (List.exists options ~f:(fun o -> String.is_substring o ~substring:"Opt"));
+     assert (
+       List.exists options ~f:(fun o -> String.is_substring o ~substring:"Grizzly Bears"));
+     act det_gifts Seat_0 (Choose_option_indices [ 0; 1 ]);
+     Cr_engine.invariant det_gifts;
+     [%test_eq: Zone.t]
+       Graveyard
+       (I.find_object det_gifts opt_g.id |> Option.value_exn).zone;
+     [%test_eq: Zone.t]
+       Graveyard
+       (I.find_object det_gifts bear_g.id |> Option.value_exn).zone
+   | _ -> failwith "Expected Seat_0 Gifts graveyard order prompt");
+  (* P1 #6: Bolas's Citadel private top-of-library cast of cards whose identity (but NOT
+     top position) was revealed via reveal_card_to_seat scrubs hidden Choose_x /
+     Sacrifice_for_cost so swapped Toxic Deluge vs Extus yield identical snapshots. *)
+  let make_citadel_pair deluge_on_top =
+    let t = engine () in
+    Cr_engine.set_check_invariants t true;
+    ignore (I.put_on_battlefield t ~owner:Seat_0 (card "Bolas's Citadel") : Cr_object.t);
+    ignore (I.put_on_battlefield t ~owner:Seat_0 (card "Grizzly Bears") : Cr_object.t);
+    let td = I.put_on_top_of_library t ~owner:Seat_0 (card "Toxic Deluge") in
+    let ext =
+      I.put_on_top_of_library
+        t
+        ~owner:Seat_0
+        (card "Extus, Oriq Overlord // Awaken the Blood Avatar")
+    in
+    ignore (I.put_on_top_of_library t ~owner:Seat_0 (card "Island") : Cr_object.t);
+    let sv = I.put_in_hand t ~owner:Seat_0 (card "Serum Visions") in
+    I.add_mana t Seat_0 (Color U) 1;
+    I.set_phase t ~active:Seat_0 Precombat_main;
+    A.activate t sv "Serum Visions";
+    resolve_until_choose t;
+    (* Serum Visions drew Island; Scry 2 sees [Extus; Toxic Deluge]. Keep both, order! *)
+    act t Seat_0 (Choose_option_indices []);
+    act t Seat_0 (Choose_option_indices (if deluge_on_top then [ 1; 0 ] else [ 0; 1 ]));
+    Cr_engine.reveal_card_to_seat t ~card_id:td.id ~viewer:Seat_1;
+    Cr_engine.reveal_card_to_seat t ~card_id:ext.id ~viewer:Seat_1;
+    if deluge_on_top
+    then A.activate t td "Toxic Deluge"
+    else A.activate t ext "Awaken the Blood Avatar";
+    let view = Cr_engine.project_for_seat t Seat_1 in
+    let det =
+      Cr_engine.determinize_for_seat
+        t
+        ~observer:Seat_1
+        ~seed:37
+        ~sample_opponent_cards:sample_all_plains
+    in
+    Cr_engine.invariant det;
+    [%test_eq: (Seat.t * Action.Prompt_kind.t) option] None (I.pending_prompt det);
+    view, I.gameplay_snapshot det
+  in
+  let v_cit1, snap_cit1 = make_citadel_pair true in
+  let v_cit2, snap_cit2 = make_citadel_pair false in
+  [%test_eq: View.Seat_view.t] v_cit1 v_cit2;
+  [%test_eq: Sexp.t] snap_cit1 snap_cit2;
+  (* P2 #3: Suspended Mill determinization consumes per-seat library pools in O(N), not
+     O(N^2) (N=256 vs N=512 allocation ratio < 2.8). *)
+  let measure_det_mill_alloc n =
+    let mill_oracle =
+      Cr_rules_test.mk_card ~types:[ Sorcery ] ~colored:[ U ] "Det Mill Bench"
+    in
+    let mill_def =
+      { (Dsl.Card_def.default ~name:"Det Mill Bench" ~coverage:Full) with
+        spell = Resolve (Core (Mill (Controller, Const n)))
+      }
+    in
+    let t =
+      Cr_engine.create
+        ~game_id:(Ids.Game_id.of_int (980 + n))
+        ~seed:1
+        ~enable_talk:false
+        ~opening_mulligans:false
+        ~extra_defs:(String.Map.of_alist_exn [ "Det Mill Bench", mill_def ])
+        ~decks:Sample_decks.default_pod
+        ()
+      |> Result.ok_or_failwith
+    in
+    for _ = 1 to n do
+      ignore (I.put_on_top_of_library t ~owner:Seat_0 (card "Island") : Cr_object.t)
+    done;
+    let sp = I.put_in_hand t ~owner:Seat_0 mill_oracle in
+    I.add_mana t Seat_0 (Color U) 1;
+    I.set_phase t ~active:Seat_0 Precombat_main;
+    A.activate t sp "Det Mill Bench";
+    resolve_until_choose t;
+    let b0 = Gc.allocated_bytes () in
+    let det =
+      Cr_engine.determinize_for_seat
+        t
+        ~observer:Seat_1
+        ~seed:37
+        ~sample_opponent_cards:sample_all_plains
+    in
+    let b1 = Gc.allocated_bytes () in
+    Cr_engine.invariant det;
+    b1 -. b0
+  in
+  let dm_256 = measure_det_mill_alloc 256 in
+  let dm_512 = measure_det_mill_alloc 512 in
+  assert (Float.(dm_512 /. Float.max 1.0 dm_256 < 2.8))
+;;

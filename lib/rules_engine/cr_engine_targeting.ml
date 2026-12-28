@@ -1257,7 +1257,8 @@ let legal_priority_choices_with_internal t seat
     let id = obj.id in
     let ab =
       match ev, kind with
-      | None, _ | _, Turn_face_up -> ab
+      | None, _ -> ab
+      | _, Turn_face_up when not t.legacy_pre_track_b_rules -> ab
       | Some _, _ when ab.cost.mana.generic = 0 || List.is_empty (force discounts) -> ab
       | Some source, _ ->
         let mana =
@@ -1351,8 +1352,13 @@ let legal_priority_choices_with_internal t seat
       (* CR 708.2 / 116.2b: Turning a disguised permanent face up is a special action,
          not an activated ability — activation-only restrictions (e.g. Hold for
          Questioning) do not suppress it, while genuine ability loss (Darksteel
-         Mutation / Imprisoned in the Moon) still does. *)
-      if obj.face_down && not ev.abilities_removed
+         Mutation / Imprisoned in the Moon) still does. Legacy pre-Track-B replay
+         preserves historical activation-restriction suppression (Review #13 P1 #2). *)
+      let turn_up_allowed =
+        (not t.legacy_pre_track_b_rules)
+        || not (Evaluated_characteristics.restricted ev Activate)
+      in
+      if obj.face_down && (not ev.abilities_removed) && turn_up_allowed
       then (
         match turn_up_rules t obj with
         | Disguisable { turn_up_cost; _ } ->

@@ -2964,35 +2964,52 @@ let restore
          session.on_persist_event <- on_persist_event;
          Ok session)
   in
-  match persisted.face_down_id_encoding with
-  | Some Disjoint_public_ids ->
-    (match%bind restore_with_encoding Disjoint_public_ids with
-     | Ok _ as ok -> return ok
-     | Error first_err ->
-       (match%map restore_with_encoding Disjoint_public_ids_v1 with
-        | Ok _ as ok -> ok
-        | Error _ -> Error first_err))
-  | Some encoding -> restore_with_encoding encoding
-  | None ->
-    (match%bind restore_with_encoding Disjoint_public_ids_v2 with
-     | Ok _ as ok -> return ok
-     | Error first_err ->
-       (match%bind restore_with_encoding Disjoint_public_ids_v1 with
+  let total_steps = List.length persisted.steps in
+  match persisted.legacy_pre_track_b_until_step with
+  | Some cutoff when cutoff < 0 || cutoff > total_steps ->
+    return
+      (Error
+         (sprintf
+            "Invalid legacy_pre_track_b_until_step %d (expected 0..%d)"
+            cutoff
+            total_steps))
+  | _ ->
+    (match persisted.face_down_id_encoding with
+     | Some Disjoint_public_ids ->
+       (match%bind restore_with_encoding Disjoint_public_ids with
         | Ok _ as ok -> return ok
-        | Error _ ->
-           (match%bind restore_with_encoding Physical_legacy with
-            | Ok _ as ok -> return ok
-            | Error _ ->
-              (match%bind restore_with_encoding Shared_card_allocator with
-               | Ok _ as ok -> return ok
-               | Error _ ->
-                 (match%map
-                    restore_with_encoding
-                      ~legacy_pre_track_b_until_step:(Some (List.length persisted.steps))
-                      Physical_legacy
-                  with
-                  | Ok _ as ok -> ok
-                  | Error _ -> Error first_err)))))
+        | Error first_err ->
+          (match%map restore_with_encoding Disjoint_public_ids_v1 with
+           | Ok _ as ok -> ok
+           | Error _ -> Error first_err))
+     | Some encoding -> restore_with_encoding encoding
+     | None ->
+       (* Unversioned saves (no [face_down_id_encoding]) predate Track B; prefer
+          pre-Track-B [Physical_legacy] across ALL recorded steps (including any
+          historical WAL entries after [snapshot_step_count]) before falling back to
+          newer unversioned formats (Review #13 P1 #1). *)
+       let legacy_cutoff =
+         match persisted.legacy_pre_track_b_until_step with
+         | Some _ as explicit -> explicit
+         | None -> Some total_steps
+       in
+       (match%bind
+          restore_with_encoding ~legacy_pre_track_b_until_step:legacy_cutoff Physical_legacy
+        with
+        | Ok _ as ok -> return ok
+        | Error first_err ->
+          (match%bind restore_with_encoding Physical_legacy with
+           | Ok _ as ok -> return ok
+           | Error _ ->
+             (match%bind restore_with_encoding Shared_card_allocator with
+              | Ok _ as ok -> return ok
+              | Error _ ->
+                (match%bind restore_with_encoding Disjoint_public_ids_v1 with
+                 | Ok _ as ok -> return ok
+                 | Error _ ->
+                   (match%map restore_with_encoding Disjoint_public_ids_v2 with
+                    | Ok _ as ok -> ok
+                    | Error _ -> Error first_err))))))
 ;;
 
 let verify_replay_journal ?check_invariants journal =
