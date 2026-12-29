@@ -12,6 +12,31 @@ type Spark = {
   phase: number;
 };
 
+// Only the two seeded starting states are shared. All drawing resources,
+// live simulation buffers and animation callbacks belong to their board.
+type WarmFlame = Readonly<{
+  heat: ArrayLike<number>;
+  sparks: readonly Readonly<Spark>[];
+  randomState: number;
+  t: number;
+  bright: number;
+  spawn: number;
+}>;
+let warmed: Readonly<{ west: WarmFlame; east: WarmFlame }> | undefined;
+
+function randomStream(seed: number) {
+  function random() {
+    let s = random.state;
+    s ^= s << 13;
+    s ^= s >>> 17;
+    s ^= s << 5;
+    random.state = s;
+    return (s >>> 0) / 4294967296;
+  }
+  random.state = seed | 0;
+  return random;
+}
+
 // Both braziers share a fixed-step simulation clock, but have separate fuel and wind.
 export function attachFlames(
   left: HTMLCanvasElement,
@@ -24,17 +49,9 @@ export function attachFlames(
   if (!l || !r || typeof Path2D === 'undefined') return null;
   const clamp = (x: number, low = 0, high = 1) => Math.min(high, Math.max(low, x));
   const lerp = (x: number, y: number, t: number) => x + (y - x) * t;
-  function randomStream(seed: number) {
-    let s = seed | 0;
-    return () => {
-      s ^= s << 13;
-      s ^= s >>> 17;
-      s ^= s << 5;
-      return (s >>> 0) / 4294967296;
-    };
-  }
   const random = randomStream(21831);
-  const field = Float32Array.from({ length: 65536 }, () => random() * 2 - 1);
+  const field = new Float32Array(65536);
+  for (let i = 0; i < field.length; i++) field[i] = random() * 2 - 1;
   function noise(x: number, y: number) {
     const u = Math.floor(x),
       v = Math.floor(y);
@@ -159,7 +176,7 @@ export function attachFlames(
       b = ramp[k];
     for (let u = 1; u <= 4; u++) palette[i * 4 + u - 1] = lerp(a[u], b[u], (t - a[0]) / (b[0] - a[0]));
   }
-  function build(c: CanvasRenderingContext2D, seed: number, mirror: number) {
+  function build(c: CanvasRenderingContext2D, seed: number, mirror: number, warm?: WarmFlame) {
     const flame = buffer(W, H),
       im = flame.createImageData(W, H);
     const rng = randomStream(seed),
@@ -184,6 +201,28 @@ export function attachFlames(
         speed: 1.2 + 3 * rng(),
       });
     }
+    // Recreate the seeded coals above, then resume the stream for new sparks.
+    // Each board owns both heat buffers and every mutable spark.
+    if (warm) {
+      heat.set(warm.heat);
+      for (const p of warm.sparks) sparks.push({ ...p });
+      rng.state = warm.randomState;
+      t = warm.t;
+      bright = warm.bright;
+      spawn = warm.spawn;
+    }
+    function snapshot(): WarmFlame {
+      // The next step overwrites source and the interior of next. Borders stay zero.
+      return {
+        heat: heat.slice(),
+        sparks: sparks.map((p) => ({ ...p })),
+        randomState: rng.state,
+        t,
+        bright,
+        spawn,
+      };
+    }
+
     function step() {
       t += dt;
       const gust = 1.3 * noise(seedX, 1.28 * t) + 0.64 * noise(seedY, t * 2.8);
@@ -368,11 +407,11 @@ export function attachFlames(
       c.stroke(rim);
       c.restore();
     }
-    return { step, draw };
+    return { step, draw, snapshot };
   }
 
-  const west = build(l, 294527, 1),
-    east = build(r, 447121, -1);
+  const west = build(l, 294527, 1, warmed?.west),
+    east = build(r, 447121, -1, warmed?.east);
   let animate = enabled,
     visible = true,
     rafID = 0,
@@ -409,6 +448,12 @@ export function attachFlames(
     if (active()) rafID = requestAnimationFrame(cycle);
   }
 
+  // Build both braziers before warming them together, just as they advance
+  // during animation. Warming inside build slows the first mount in WebKit.
+  if (!warmed) {
+    for (let i = 0; i < 56; i++) advanceFire();
+    warmed = { west: west.snapshot(), east: east.snapshot() };
+  }
   document.addEventListener('visibilitychange', start);
   const observer =
     typeof IntersectionObserver === 'undefined'
@@ -418,7 +463,6 @@ export function attachFlames(
           start();
         });
   observer?.observe(left);
-  for (let i = 0; i < 56; i++) advanceFire();
   paint();
   start();
   return {
@@ -434,6 +478,8 @@ export function attachFlames(
       }
     },
     dispose() {
+      // An already queued intersection notification can still set visible.
+      animate = false;
       visible = false;
       cancelAnimationFrame(rafID);
       observer?.disconnect();
