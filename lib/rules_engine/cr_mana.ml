@@ -1516,23 +1516,38 @@ let rec choose_k_distinct ~key k xs =
       loop [] xs)
 ;;
 
-(** Quick O(N) necessary upper bound: total available mana + delve + improvise + convoke +
-    Phyrexian life pips must cover total spell demand + leave_open. *)
+let direct_capacity src =
+  List.fold (direct_modes src) ~init:0 ~f:(fun acc (_, amount, _, _, _, _) ->
+    Int.max acc amount)
+;;
+
+(* A filter or paid Signet replaces direct production and nets at most one
+   mana. Allow every source that alternative plus its independent nontapping
+   activations. Count down from demand so excess supply cannot wrap the sum.
+   A negative pool or output may already have overflowed, so don't prune it. *)
+let could_cover_with_filters ~pool_mana ~sources ~other_payments ~total_need =
+  let rec cover remaining sources =
+    if remaining <= 0 then true
+    else
+      match sources with
+      | [] -> false
+      | src :: rest ->
+        let independent = Mana_source.nontapping_output src in
+        if independent < 0 || independent >= remaining then true
+        else cover (remaining - independent - Int.max 1 (direct_capacity src)) rest
+  in
+  pool_mana < 0 || pool_mana >= total_need
+  || cover (total_need - pool_mana - other_payments) sources
+;;
+
+(** Tighter bound for a particular selection of Signets and filters. *)
 let quick_mana_upper_bound
-  ~restricted
-  ~conversion_mana
-  ~pool
+  ~pool_mana
   ~sources
   ~(active_signets : signet_info list)
   ~(active_filters : filter_info list)
-  ~cost
-  ~generic_needed
-  ~leave_open
-  ~life_available
-  ~krrik_active
-  ~delve_cards
-  ~improvise_artifacts
-  ~convoke_creatures
+  ~other_payments
+  ~total_need
   =
   let active_tr_ids =
     List.map active_signets ~f:(fun s -> s.src.source_id)
@@ -1540,36 +1555,18 @@ let quick_mana_upper_bound
     |> Ids.Card_instance_id.Set.of_list
   in
   let direct_cap =
-    restricted
-    + Mana_pool.total pool
+    pool_mana
     + List.sum (module Int) sources ~f:(fun (src : Mana_source.t) ->
         Mana_source.nontapping_output src
-        + if Set.mem active_tr_ids src.source_id
-        then 0
-        else
-          List.fold (direct_modes src) ~init:0 ~f:(fun acc (_, amt, _, _, _, _) -> Int.max acc amt))
+        + if Set.mem active_tr_ids src.source_id then 0 else direct_capacity src)
   in
   let tr_net =
     List.sum (module Int) active_signets ~f:(fun s -> 2 - s.activation_generic)
-    + List.length active_filters + conversion_mana
-  in
-  let extra_nonmana =
-    List.length delve_cards + List.length improvise_artifacts + List.length convoke_creatures
-  in
-  let phy_count = life_symbol_count cost ~krrik_active in
-  let max_phy_life = Int.min phy_count (life_available / 2) in
-  let total_need =
-    List.length cost.colored
-    + cost.colorless
-    + List.length cost.hybrid
-    + List.length cost.colorless_hybrid
-    + List.length cost.phyrexian
-    + generic_needed
-    + List.length leave_open
+    + List.length active_filters
   in
   (* No collection of transformers can supply its own initial mana. *)
   (Set.is_empty active_tr_ids || direct_cap > 0)
-  && direct_cap + tr_net + extra_nonmana + max_phy_life >= total_need
+  && direct_cap + tr_net + other_payments >= total_need
 ;;
 
 (** Drop unneeded Signets from a feasible activation set. *)
@@ -1624,24 +1621,21 @@ let find_with_signets ~signets
   let life_available = budget.available in
   let generic_needed = cost.generic + (cost.x_count * Int.max 0 x) in
   let filters = extract_filters sources in
+  let pool_mana = List.length budget.restricted_pool + Mana_pool.total pool in
+  let conversion_mana =
+    List.sum (module Int) budget.conversions ~f:(fun (_, c) ->
+      (match c.output with `One _ -> 1 | `All xs -> List.length xs) - c.activation_generic)
+  in
+  let extra_nonmana =
+    List.length delve_cards + List.length improvise_artifacts + List.length convoke_creatures
+  in
+  let max_phy_life = Int.min (life_symbol_count cost ~krrik_active) (life_available / 2) in
+  let other_payments = conversion_mana + extra_nonmana + max_phy_life in
+  let total_need = Cr_mana_cost.mana_value ~x cost + List.length leave_open in
   let run_one ~active_signets ~active_filters ~filter_mode =
     if not
          (quick_mana_upper_bound
-            ~restricted:(List.length budget.restricted_pool)
-            ~conversion_mana:(List.sum (module Int) budget.conversions ~f:(fun (_, c) ->
-              (match c.output with `One _ -> 1 | `All xs -> List.length xs) - c.activation_generic))
-            ~pool
-            ~sources
-            ~active_signets
-            ~active_filters
-            ~cost
-            ~generic_needed
-            ~leave_open
-            ~life_available
-            ~krrik_active
-            ~delve_cards
-            ~improvise_artifacts
-            ~convoke_creatures)
+            ~pool_mana ~sources ~active_signets ~active_filters ~other_payments ~total_need)
     then None
     else (
       let solve filter_mode =
@@ -1746,6 +1740,7 @@ let find_with_signets ~signets
                try_groups [ first ] rest (List.range 1 (n + 1)))))
        in
        if List.is_empty filters
+          || not (could_cover_with_filters ~pool_mana ~sources ~other_payments ~total_need)
        then None
        else (
          let reach_no_sig =

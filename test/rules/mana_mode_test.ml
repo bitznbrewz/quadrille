@@ -288,6 +288,80 @@ let%test_unit "Spell-only surplus cannot pay a Signet activation or a filter inp
       assert (Option.is_some (solve ~pool ~restricted_pool:[])))
 ;;
 
+let%test_unit "A filter adds one net mana alongside independent activations on the \
+               same source"
+  =
+  let source : M.Mana_source.t =
+    { source_id = id 1
+    ; name = "Filter with counters"
+    ; modes =
+        [ Nontapping { options = [ Color U ]; amount = 2; uses = 2 }
+        ; Filter_pair { color_a = U; color_b = R; tap_self = true }
+        ]
+    }
+  in
+  let solve ~leave_open x =
+    M.solve_payment
+      ~pool:(Mana_pool.empty ())
+      ~sources:[ source ]
+      ~cost:(Cr_mana_cost.make ~x_count:1 [ R; R ])
+      ~x
+      ~leave_open
+      ()
+  in
+  let plan = Option.value_exn (solve ~leave_open:[] 3) in
+  [%test_eq: M.Source_activation.tap_cost list]
+    [ No_tap; No_tap; Tap_symbol ]
+    (List.map plan.activations ~f:(fun a -> a.tap_cost));
+  assert (Option.is_none (solve ~leave_open:[] 4));
+  (* Reserving U sets aside one whole two-mana activation. *)
+  assert (Option.is_some (solve ~leave_open:[ U ] 1));
+  assert (Option.is_none (solve ~leave_open:[ U ] 2))
+;;
+
+let%test_unit "A spare Signet cannot overflow the estimate and hide a filter payment" =
+  let pool = Mana_pool.empty () in
+  Mana_pool.add pool (Color W) (Int.max_value - 1);
+  let sources =
+    [ M.Mana_source.filter_land_source (id 1) ~name:"Mystic Gate" W U
+    ; M.Mana_source.signet_source (id 2) ~name:"Rakdos Signet" B R
+    ]
+  in
+  let plan =
+    M.solve_payment ~pool ~sources ~cost:(Cr_mana_cost.make [ U; U ]) ()
+    |> Option.value_exn
+  in
+  [%test_eq: Mana_symbol.t list] [ Color W ] plan.pool_spent;
+  [%test_eq: Ids.Card_instance_id.t list]
+    [ id 1 ]
+    (List.map plan.activations ~f:(fun a -> a.source_id))
+;;
+
+let%test_unit "Seven filter lands and a Plains need one more mana for Blasphemous Act" =
+  let t = engine () in
+  let lands =
+    List.map
+      [ "Plains"
+      ; "Mystic Gate"
+      ; "Cascade Bluffs"
+      ; "Fetid Heath"
+      ; "Twilight Mire"
+      ; "Fire-Lit Thicket"
+      ; "Sunken Ruins"
+      ; "Rugged Prairie"
+      ]
+      ~f:(put t)
+  in
+  let spell = hand t "Blasphemous Act" in
+  assert (not (can_cast t spell));
+  I.add_mana t Seat_0 Colorless 1;
+  I.set_phase t ~active:Seat_0 Precombat_main;
+  cast t Seat_0 spell;
+  [%test_eq: int] 9 spell.mana_spent_total;
+  [%test_eq: int] 0 (Mana_pool.total (I.mana_pool t Seat_0));
+  List.iter lands ~f:(fun o -> assert o.tapped)
+;;
+
 let%test_unit "Interchangeable two-mana modes preserve the choice to improvise" =
   let types = [ Card.Card_type.Instant; Sorcery ] in
   let mode : M.Mana_mode.t =
