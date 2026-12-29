@@ -4063,4 +4063,67 @@ let%expect_test "Commander London Mulligan (CR 103.4-103.5c): 4-seat free first 
     2p: no_free=true m1_b1=true cap7=true rej_cap=true kept0=true legacy_identical=true
     |}]
 ;;
+
+let%test_unit "padded raw extra_defs lookup and fallback partner_with cache stay consistent" =
+  let raw_def = Dsl.Card_def.default ~name:"My Custom Relic" ~coverage:Full in
+  let extra_defs = String.Map.singleton "My Custom Relic" raw_def in
+  let padded_oracle =
+    mk_oracle
+      ~name:"  My Custom Relic  "
+      ~mana_cost:(Card.Mana_cost.make ~generic:2 [])
+      ~types:[ Artifact ]
+      ()
+  in
+  assert (Option.is_some (Dsl.lookup_by_name ~extra_defs "  My Custom Relic  "));
+  assert (Dsl.has_compiled ~extra_defs "  My Custom Relic  ");
+  assert (
+    match Dsl.resolve ~extra_defs padded_oracle with
+    | Compiled _ -> true
+    | Builtin _ | Fallback _ -> false);
+  let looked_up = Dsl.lookup ~extra_defs padded_oracle in
+  [%test_eq: string] "My Custom Relic" looked_up.name;
+  (* Fallback partner_with lookup with empty text, padded name, reminder text, and text updates *)
+  let frodo_empty =
+    { (mk_oracle
+         ~name:"  Frodo, Adventurous Hobbit  "
+         ~mana_cost:(Card.Mana_cost.make ~generic:1 [ W ])
+         ~types:[ Creature ]
+         ~is_legendary:true
+         ())
+      with
+      oracle_text = "   "
+    }
+  in
+  let frodo_def = Dsl.lookup frodo_empty in
+  assert (not (List.is_empty frodo_def.triggers));
+  (* Same name with explicit non-partner oracle_text must NOT return stale cached partner trigger *)
+  let frodo_non_partner = { frodo_empty with oracle_text = "Flying (This creature can't be blocked.)" } in
+  let frodo_non_partner_def = Dsl.lookup frodo_non_partner in
+  assert (List.is_empty frodo_non_partner_def.triggers);
+  (* Text mentioning Partner with only inside reminder text must not create a trigger *)
+  let reminder_only =
+    { (mk_oracle
+         ~name:"Reminder Only Relic"
+         ~mana_cost:(Card.Mana_cost.make ~generic:1 [])
+         ~types:[ Artifact ]
+         ())
+      with
+      oracle_text = "Vigilance (Not Partner with anything)"
+    }
+  in
+  assert (List.is_empty (Dsl.lookup reminder_only).triggers);
+  (* Same name and same oracle_text with different effect_spec must not return stale cached def *)
+  let spec_a =
+    mk_oracle
+      ~name:"Cache Spec Discriminator"
+      ~mana_cost:(Card.Mana_cost.make ~generic:2 [ U ])
+      ~types:[ Sorcery ]
+      ~effect_spec:Vanilla_creature
+      ()
+  in
+  let spec_b = { spec_a with effect_spec = Draw_cards 2 } in
+  let def_a = Dsl.lookup spec_a in
+  let def_b = Dsl.lookup spec_b in
+  [%test_eq: Dsl.Spell.t] (Resolve (Core Nop)) def_a.spell;
+  [%test_eq: Dsl.Spell.t] (Resolve (Core (Draw (Controller, Const 2)))) def_b.spell
 ;;
