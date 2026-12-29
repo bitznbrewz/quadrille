@@ -906,6 +906,66 @@ let%test_unit "Law 3. CR 613 removes abilities and types across rules, triggers,
       List.iter [ false; true ] ~f:(fun moon -> Layers.walker spec ~moon))
 ;;
 
+let%test_unit "Law 3b. CR 613.8 layer 7 agrees with probing every predicate" =
+  let module M = Cr_layers.Modification in
+  let generator =
+    let open G.Let_syntax in
+    let%bind modifications =
+      G.of_list
+        [ [ M.Set_cda_pt (1, 4); Set_cda_pt (3, 2) ]
+        ; [ Set_base_pt (4, 1); Set_base_stat (`Power, 1); Set_base_stat (`Toughness, 5) ]
+        ; [ Modify_pt (1, 2); Modify_pt (-1, 0); Modify_pt (3, -1) ]
+        ; [ Switch_pt ]
+        ]
+    in
+    let%bind count = Int.gen_incl 2 8 in
+    G.list_with_length
+      count
+      (let%map id = Int.gen_incl 1 6
+       and timestamp = Int.gen_incl 1 3
+       and modification = G.of_list modifications
+       and filter =
+         G.of_list
+           [ Object_filter.Self
+           ; Has_type Creature
+           ; And [ Has_type Creature; Controlled_by You ]
+           ; Or [ Not (Owned_by You); Tapped ]
+           ; Not (Or [ Token; Controlled_by Opponent ])
+           ; Power (Ge, Const 3)
+           ; Toughness (Lt, Const 3)
+           ; Mana_value (Le, Sum_power (Controlled_by Opponent))
+           ; Mana_value (Eq, Count_objects (Power (Ge, Const 3)))
+           ]
+       in
+       id, timestamp, filter, modification)
+  in
+  (* A tautology containing a P/T read forces the general dependency
+     check without changing membership or adding a test hook to the engine. *)
+  let force_probe filter = Object_filter.And [ filter; Or [ Power (Eq, Const 0); Any ] ] in
+  let run effects ~wrap =
+    let t = make 6138 in
+    let put owner power toughness =
+      I.put_on_battlefield t ~owner (Cr_rules_test.mk_card ~power ~toughness ~generic:2 "Body")
+    in
+    let source = put Seat_0 2 3 in
+    let _other = put Seat_1 3 1 in
+    List.iter effects ~f:(fun (id, timestamp, filter, modification) ->
+      Layer_dependency_test.add_static t source ~id ~timestamp (wrap filter) modification);
+    Cr_engine.invariant t;
+    Map.to_alist (I.evaluated_battlefield t)
+  in
+  Quickcheck.test
+    ~seed:(`Deterministic "613.8 layer dependencies")
+    ~trials:200
+    ~shrinker:(List.quickcheck_shrinker (S.empty ()))
+    ~sexp_of:[%sexp_of: (int * int * Object_filter.t * M.t) list]
+    generator
+    ~f:(fun effects ->
+      [%test_eq: (Ids.Card_instance_id.t * E.t) list]
+        (run effects ~wrap:force_probe)
+        (run effects ~wrap:Fn.id))
+;;
+
 module Hidden = struct
   type t =
     { seed : int

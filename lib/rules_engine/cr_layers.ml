@@ -339,6 +339,27 @@ let phased_controller
   |> Option.value_map ~default:(Cr_object.base_controller obj) ~f:snd
 ;;
 
+(* A mana-value comparison can also read P/T, e.g. through Count_objects
+   or Sum_power on a different permanent. Keep all quantities on the probe path. *)
+let rec filter_ignores_pt (filter : Object_filter.t) =
+  match filter with
+  | Power _ | Toughness _ | Mana_value _ -> false
+  | And fs | Or fs -> List.for_all fs ~f:filter_ignores_pt
+  | Not f -> filter_ignores_pt f
+  | Any | Self | Attached_to_source | Paired_with_source | Specific _ | Resolved_group _
+  | Named _ | In_zone _ | Has_type _ | Has_subtype _ | Has_basic_land_type _
+  | Has_color _ | Colorless | Monocolored | Legendary | Basic | Token | Historic
+  | Planeswalker | Permanent | Controlled_by _ | Owned_by _ | Tapped | Attacking
+  | Attacked_this_turn | Prepared | Damaged_by_source_this_turn | Phased_by_source
+  | Dealt_damage_this_turn | Suspected | Has_counter _ | Has_keyword _ -> true
+;;
+
+let changes_only_pt modification =
+  match Modification.layer modification with
+  | L7a_cda | L7b_set_pt | L7c_modify_pt | L7d_switch_pt -> true
+  | L1_copy | L2_control | L3_text | L4_type | L5_color | L6_ability -> false
+;;
+
 (* CR 613.8. Test each dependency against the complete hypothetical snapshot.
    A count in the predicate on one object may change because a different object
    gained a type. Reconsider dependencies after each effect, sharing each probe
@@ -396,6 +417,10 @@ let apply_in_dependency_order ~obj_map ~world ~apply_modification eval_map effec
             && (match other.modification with
                 | Become_basic_land _ | Remove_all_abilities -> not (enabled (Lazy.force next) eff)
                 | _ -> false)
+          | filter when changes_only_pt other.modification && filter_ignores_pt filter ->
+            (* Layer 7 cannot disable a source, and this selector cannot
+               observe the change. The reverse dependency is still checked. *)
+            false
           | _ ->
             let after = Lazy.force next in
             let projected = world after in

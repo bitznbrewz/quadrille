@@ -13,6 +13,76 @@ let enchant t spell (creature : Cr_object.t) =
   settle t
 ;;
 
+let add_static t (source : Cr_object.t) ~id ~timestamp filter modification =
+  I.add_continuous_effect
+    t
+    { id
+    ; timestamp
+    ; source_id = Some source.id
+    ; source_controller = source.controller
+    ; duration = While_source_on_battlefield
+    ; from_static_ability = true
+    ; filter
+    ; modification
+    }
+;;
+
+let%test_unit "CR 613.7–8. Layer 7 orders enabled effects by timestamp and ID, once per ID" =
+  let t = engine () in
+  let body = Cr_rules_test.mk_card ~power:2 ~toughness:2 "Body" in
+  let source = I.put_on_battlefield t ~owner:Seat_0 body in
+  let muted = I.put_on_battlefield t ~owner:Seat_1 body in
+  let filter = Object_filter.And [ Has_type Creature; Controlled_by You ] in
+  add_static t source ~id:1 ~timestamp:1 (Specific muted.id) Remove_all_abilities;
+  add_static t muted ~id:20 ~timestamp:2 (Has_type Creature) (Set_base_pt (99, 99));
+  add_static t source ~id:20 ~timestamp:3 filter (Set_base_pt (3, 4));
+  add_static t source ~id:30 ~timestamp:3 filter (Set_base_stat (`Power, 8));
+  add_static t source ~id:20 ~timestamp:4 filter (Set_base_pt (40, 40));
+  let check obj p q =
+    let ev = eval t obj in
+    [%test_eq: int * int] (p, q) (E.effective_power ev, E.effective_toughness ev)
+  in
+  check source 8 4;
+  check muted 2 2;
+  Cr_engine.invariant t
+;;
+
+let%test_unit "CR 613.8b. A P/T dependency loop falls back to the older grant" =
+  let t = engine () in
+  let body = Cr_rules_test.mk_card ~power:2 ~toughness:2 "Body" in
+  let source = I.put_on_battlefield t ~owner:Seat_0 body in
+  let filter = Object_filter.Power (Eq, Const 2) in
+  (* Each pump would stop the other from applying. The independent toughness
+     grant leaves that loop intact, so timestamp wins over the smaller ID. *)
+  add_static t source ~id:2 ~timestamp:1 filter (Modify_pt (1, 0));
+  add_static t source ~id:1 ~timestamp:2 filter (Modify_pt (5, 0));
+  add_static t source ~id:3 ~timestamp:3 (Has_type Creature) (Modify_pt (0, 1));
+  let ev = eval t source in
+  [%test_eq: int * int] (3, 3) (E.effective_power ev, E.effective_toughness ev);
+  Cr_engine.invariant t
+;;
+
+let%test_unit "CR 613.8. Recheck nested P/T predicates and cross-object counts after each grant" =
+  List.iter [ Object_filter.Power (Lt, Const 3); Toughness (Lt, Const 3) ] ~f:(fun small ->
+    let t = engine () in
+    let body = Cr_rules_test.mk_card ~power:2 ~toughness:2 "Body" in
+    let source = I.put_on_battlefield t ~owner:Seat_0 body in
+    let other = I.put_on_battlefield t ~owner:Seat_1 body in
+    let add id = add_static t source ~id ~timestamp:id in
+    add 1 (And [ Controlled_by You; Not (Or [ small; Token ]) ]) (Modify_pt (5, 0));
+    add 3 (Has_type Creature) (Modify_pt (1, 1));
+    [%test_eq: int] 8 (E.effective_power (eval t source));
+    (* The third grant enables both earlier grants. Now the second must
+       precede the first because it takes the source below the threshold. *)
+    let large_opponents =
+      Quantity.Count_objects (And [ Controlled_by Opponent; Power (Ge, Const 3) ])
+    in
+    add 2 (And [ Controlled_by You; Mana_value (Lt, large_opponents) ]) (Modify_pt (-1, -1));
+    [%test_eq: int] 2 (E.effective_power (eval t source));
+    [%test_eq: int] 3 (E.effective_power (eval t other));
+    Cr_engine.invariant t)
+;;
+
 (* Captain of the Watch, Oracle 9f2af06d-8fb7-4276-bb92-3559a6d1fa18. *)
 let%test_unit "CR 613.8a. Removing the Captain's ability also removes vigilance from \
                Soldiers"
