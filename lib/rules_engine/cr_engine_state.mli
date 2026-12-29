@@ -995,6 +995,19 @@ type eval_cache_key =
   }
 [@@deriving sexp_of, equal]
 
+type battlefield_statics =
+  { active_statics :
+      (Cr_object.t * Evaluated_characteristics.t * Dsl.Static_def.t list) list
+  ; has_cost_modifier : bool
+  ; has_grant_cast_keyword : bool
+  ; has_krrik : bool
+  ; has_spend_as_any_color : bool
+  ; has_urza : bool
+  ; has_activation_discount : bool
+  ; has_library_top : bool
+  ; has_paying_for_mana : bool
+  }
+
 type eval_cache_entry =
   { active_seat : Seat.t
   ; creatures_died : int
@@ -1016,6 +1029,7 @@ type eval_cache_entry =
   ; obj_refs : Cr_object.t array
   ; obj_keys : eval_obj_key array
   ; effect_states : (int * int * bool) array
+  ; statics_summary : battlefield_statics
   }
 
 val sexp_of_eval_cache_entry : eval_cache_entry -> Sexp.t

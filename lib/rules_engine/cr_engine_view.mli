@@ -75,7 +75,11 @@ module Inspect : sig
   val open_mana_sources : t -> Seat.t -> int
   val hand : t -> Seat.t -> Cr_object.t list
   val visible_library_top : t -> Seat.t -> Cr_object.t option
-  val revealed_library_top : t -> Seat.t -> Cr_object.t option
+  val revealed_library_top
+    :  ?eval:Evaluated_characteristics.t Ids.Card_instance_id.Map.t
+    -> t
+    -> Seat.t
+    -> Cr_object.t option
   val library : t -> Seat.t -> Cr_object.t list
   val attraction_deck : t -> Seat.t -> Cr_object.t list
   val junkyard : t -> Seat.t -> Cr_object.t list

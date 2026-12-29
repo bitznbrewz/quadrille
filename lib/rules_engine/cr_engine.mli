@@ -100,7 +100,11 @@ module Inspect : sig
   val visible_library_top : t -> Seat.t -> Cr_object.t option
 
   (** Only a continuous public reveal. Safe for opponents and spectators. *)
-  val revealed_library_top : t -> Seat.t -> Cr_object.t option
+  val revealed_library_top
+    :  ?eval:Evaluated_characteristics.t Ids.Card_instance_id.Map.t
+    -> t
+    -> Seat.t
+    -> Cr_object.t option
   val library : t -> Seat.t -> Cr_object.t list
   val attraction_deck : t -> Seat.t -> Cr_object.t list
   val junkyard : t -> Seat.t -> Cr_object.t list
