@@ -204,6 +204,81 @@ let has_play_land_choice (rs : Protocol.Rules_state_view.t) =
   Option.is_some (find_play_land_choice rs)
 ;;
 
+let%test_unit "Manual decks stay out of rules state until rules mode is enabled" =
+  Async.Thread_safe.block_on_async_exn (fun () ->
+    let open Async in
+    let data_dir = Filename_unix.temp_dir "quadrille_manual_readiness_" "" in
+    let preset = List.hd_exn (sample_presets ()) in
+    let engine_upgrade_config =
+      Engine_upgrade.Config.create
+        ~webhook_url:"https://example.invalid/upgrade"
+        ~hmac_secret:(String.make 32 'x')
+        ()
+      |> Or_error.ok_exn
+    in
+    let mgr =
+      Room.Manager.create
+        ~data_dir
+        ~scryfall:(offline_scryfall ~data_dir)
+        ~presets:[ preset ]
+        ~engine_upgrade_config
+        ~allow_seated_engine_upgrade:true
+        ~seed_generator:(deterministic_seed_generator ())
+        ()
+    in
+    let host = connect_client mgr in
+    let spectator = connect_client mgr in
+    let state c = Option.value_exn c.latest_rules in
+    let join c name ~watch =
+      c.send
+        (Hello
+           { room = "manual-readiness"
+           ; name
+           ; token = None
+           ; max_seats = Some 4
+           ; as_spectator = Some watch
+           });
+      wait_until ~label:name c ~f:(fun c -> Option.is_some c.latest_rules)
+    in
+    let lobby_coverage c =
+      let%map () =
+        wait_until c ~f:(fun c -> Protocol.Rules_mode.equal (state c).mode Rules_enforced)
+      in
+      let rs = state c in
+      assert ((not rs.can_start) && Option.is_some rs.start_blocker);
+      let seat = List.find_exn rs.seats_readiness ~f:(fun r -> r.seat = 0) in
+      assert seat.deck_valid;
+      Option.value_exn seat.coverage
+    in
+    Monitor.protect
+      ~finally:(fun () ->
+        host.close ();
+        spectator.close ();
+        Room.Manager.flush_all mgr)
+      (fun () ->
+        let%bind () = join host "Host" ~watch:false in
+        let empty = state host in
+        assert (
+          Protocol.Rules_mode.equal empty.mode Manual
+          && List.is_empty empty.seats_readiness);
+        let updates = host.rules_updates in
+        host.send (Load_preset_deck { seq = 1; preset_id = preset.id });
+        let%bind () =
+          wait_until host ~f:(fun c ->
+            c.rules_updates > updates && not (List.is_empty c.import_results))
+        in
+        [%test_eq: Protocol.Rules_state_view.t] empty (state host);
+        let%bind () = join spectator "Watcher" ~watch:true in
+        [%test_eq: Protocol.Rules_state_view.t] empty (state spectator);
+        host.send (Set_rules_mode { seq = 2; mode = Rules_enforced });
+        let%bind own = lobby_coverage host in
+        let%map watched = lobby_coverage spectator in
+        assert (own.total_unique > 0 && own.upgrade_webhook_configured);
+        [%test_eq: Protocol.Deck_coverage_summary.t]
+          { own with upgrade_webhook_configured = false }
+          watched))
+;;
+
 let%test_unit "Fill bots shuffles both deck sources and prefers distinct commanders" =
   Async.Thread_safe.block_on_async_exn (fun () ->
     let open Async in
