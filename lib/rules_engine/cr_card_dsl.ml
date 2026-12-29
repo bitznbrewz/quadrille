@@ -55,15 +55,16 @@ let normalize_extra_defs (defs : Card_def.t String.Map.t) : Card_def.t String.Ma
     if String.is_empty nd then acc else Map.set acc ~key:nd ~data:def)
 ;;
 
-let exact_registry, normalized_registry, front_face_registry, modal_land_registry, registered_names =
+let exact_registry, lookup_exact_registry, normalized_registry, front_face_registry, modal_land_registry, registered_names =
   let n = List.length all_card_defs in
   let exact = String.Table.create ~size:(n * 2) () in
+  let lookup_exact = String.Table.create ~size:(n * 2) () in
   let norm = String.Table.create ~size:(n * 2) () in
   let front = String.Table.create ~size:(n * 2) () in
   let modal_lands = String.Table.create ~size:64 () in
-  List.iter all_card_defs ~f:(fun raw_d ->
-    let d = Card_def.with_spell_subtypes raw_d in
+  List.iter all_card_defs ~f:(fun d ->
     Hashtbl.add_exn exact ~key:d.name ~data:d;
+    Hashtbl.add_exn lookup_exact ~key:d.name ~data:(Card_def.with_spell_subtypes d);
     Hashtbl.add_exn norm ~key:(normalize_name d.name) ~data:d;
     let ff = normalize_name (front_face_name d.name) in
     if not (Hashtbl.mem front ff) then Hashtbl.set front ~key:ff ~data:d;
@@ -75,7 +76,7 @@ let exact_registry, normalized_registry, front_face_registry, modal_land_registr
   let names =
     List.map all_card_defs ~f:(fun d -> d.name) |> List.sort ~compare:String.compare
   in
-  exact, norm, front, modal_lands, names
+  exact, lookup_exact, norm, front, modal_lands, names
 ;;
 
 let lookup_builtin_by_name (name : string) : Card_def.t option =
@@ -109,7 +110,9 @@ let lookup_in_extra (extra_defs : Card_def.t String.Map.t) (name : string)
        | Some _ as hit -> hit
        | None ->
          if not (String.contains name '/')
-         then None
+         then (
+           let stripped = String.strip name in
+           if String.equal stripped name then None else Map.find extra_defs stripped)
          else (
            let front = front_face_name name in
            let norm_front = normalize_name front in
@@ -376,24 +379,46 @@ let resolve ?extra_defs (oracle : Card.Oracle_card.t) : Resolution.t =
      | None -> Fallback (fallback_def oracle))
 ;;
 
-(* Pure bounded memoization for non-exact-builtin lookups with empty [extra_defs]
-   and standard rules. [lookup] is a pure function of [(name, oracle_text, effect_spec)];
-   this table is never iterated, so clearing at capacity preserves strict determinism. *)
+(* Domain-local two-generation memoization for non-exact-builtin lookups with empty
+   [extra_defs] and standard rules. [lookup] is a pure function of
+   [(name, oracle_text, effect_spec)]; these tables are domain-local and never iterated,
+   so generational rotation preserves thread safety and strict determinism without
+   whole-cache thrashing. *)
 type fallback_cache_entry =
   { cached_text : string
   ; cached_spec : Card.Effect_spec.t
   ; cached_def : Card_def.t
   }
 
-let default_lookup_cache : fallback_cache_entry String.Table.t =
-  String.Table.create ~size:256 ()
+type fallback_cache =
+  { mutable curr : fallback_cache_entry String.Table.t
+  ; mutable prev : fallback_cache_entry String.Table.t
+  }
+
+let default_lookup_cache_gen_limit = 2048
+
+let make_fallback_cache () =
+  { curr = String.Table.create ~size:256 ()
+  ; prev = String.Table.create ~size:16 ()
+  }
 ;;
 
-let default_lookup_cache_limit = 4096
+(* Each domain constructs its own fresh, unshared [fallback_cache] (no [split_from_parent]),
+   so accesses via [DLS.get] are strictly domain-local and race-free. *)
+let default_lookup_cache_key : fallback_cache Stdlib.Domain.DLS.key =
+  (Stdlib.Domain.DLS.new_key [@alert "-unsafe_multidomain"]) make_fallback_cache
+;;
+
+let entry_matches (oracle : Card.Oracle_card.t) (entry : fallback_cache_entry) =
+  (phys_equal oracle.oracle_text entry.cached_text
+   || String.equal oracle.oracle_text entry.cached_text)
+  && (phys_equal oracle.effect_spec entry.cached_spec
+      || Card.Effect_spec.equal oracle.effect_spec entry.cached_spec)
+;;
 
 let lookup_default_uncached (oracle : Card.Oracle_card.t) =
   match lookup_builtin_by_name oracle.name with
-  | Some def -> def
+  | Some def -> Card_def.with_spell_subtypes def
   | None ->
     (match Hashtbl.find companion_faces_table oracle.name with
      | Some def -> def
@@ -401,29 +426,40 @@ let lookup_default_uncached (oracle : Card.Oracle_card.t) =
 ;;
 
 let lookup_default (oracle : Card.Oracle_card.t) =
-  match Hashtbl.find exact_registry oracle.name with
+  match Hashtbl.find lookup_exact_registry oracle.name with
   | Some def -> def
   | None ->
-    (match Hashtbl.find default_lookup_cache oracle.name with
-     | Some entry
-       when (phys_equal oracle.oracle_text entry.cached_text
-             || String.equal oracle.oracle_text entry.cached_text)
-            && (phys_equal oracle.effect_spec entry.cached_spec
-                || Card.Effect_spec.equal oracle.effect_spec entry.cached_spec) ->
-       entry.cached_def
+    let cache =
+      (Stdlib.Domain.DLS.get [@alert "-unsafe_multidomain"]) default_lookup_cache_key
+    in
+    (match Hashtbl.find cache.curr oracle.name with
+     | Some entry when entry_matches oracle entry -> entry.cached_def
      | _ ->
-       let def = lookup_default_uncached oracle in
-       if Hashtbl.length default_lookup_cache >= default_lookup_cache_limit
-       then Hashtbl.clear default_lookup_cache;
-       Hashtbl.set
-         default_lookup_cache
-         ~key:oracle.name
-         ~data:
-           { cached_text = oracle.oracle_text
-           ; cached_spec = oracle.effect_spec
-           ; cached_def = def
-           };
-       def)
+       (match Hashtbl.find cache.prev oracle.name with
+        | Some entry when entry_matches oracle entry ->
+          if (not (Hashtbl.mem cache.curr oracle.name))
+             && Hashtbl.length cache.curr >= default_lookup_cache_gen_limit
+          then (
+            cache.prev <- cache.curr;
+            cache.curr <- String.Table.create ~size:256 ());
+          Hashtbl.set cache.curr ~key:oracle.name ~data:entry;
+          entry.cached_def
+        | _ ->
+          let def = lookup_default_uncached oracle in
+          if (not (Hashtbl.mem cache.curr oracle.name))
+             && Hashtbl.length cache.curr >= default_lookup_cache_gen_limit
+          then (
+            cache.prev <- cache.curr;
+            cache.curr <- String.Table.create ~size:256 ());
+          Hashtbl.set
+            cache.curr
+            ~key:oracle.name
+            ~data:
+              { cached_text = oracle.oracle_text
+              ; cached_spec = oracle.effect_spec
+              ; cached_def = def
+              };
+          def))
 ;;
 
 (* Gameplay also looks up generated objects and alternate faces. These are
@@ -442,7 +478,7 @@ let lookup ?(legacy_pre_track_b = false) ?extra_defs (oracle : Card.Oracle_card.
     | Some def -> Card_def.with_spell_subtypes def
     | None ->
       (match lookup_builtin_by_name oracle.name with
-       | Some def -> def
+       | Some def -> Card_def.with_spell_subtypes def
        | None ->
          (match extra_defs with
           | Some defs when not (Map.is_empty defs) ->
