@@ -906,6 +906,136 @@ let%expect_test "Finished Rules_session persists and restores cleanly with ident
     |}]
 ;;
 
+let%test_unit "Spectators keep independent card IDs across Undo and rejoin" =
+  Async.Thread_safe.block_on_async_exn (fun () ->
+    let open Async in
+    let data_dir = Filename_unix.temp_dir "quadrille_spectators_" "" in
+    let manager =
+      Room.Manager.create
+        ~data_dir
+        ~scryfall:(offline_scryfall ~data_dir)
+        ~presets:[]
+        ~seed_generator:(deterministic_seed_generator ())
+        ()
+    in
+    let actor = connect_client manager in
+    let early = connect_client manager in
+    let peer = connect_client manager in
+    let late = connect_client manager in
+    let join client ~as_spectator =
+      let previous = client.rules_updates in
+      client.send
+        (Protocol.Client_msg.Hello
+           { room = "spectators"
+           ; name = "Alice"
+           ; token = None
+           ; max_seats = Some 2
+           ; as_spectator = Some as_spectator
+           });
+      wait_until client ~f:(fun c -> c.rules_updates > previous)
+    in
+    let token name =
+      Quadrille_table.Command.Create_token
+        { card = Card_ref.token ~name (); count = 1; position = None }
+    in
+    let step seq command ?(existing = []) ?newcomer battlefield =
+      let version = actor.latest_version + 1 in
+      actor.send (Protocol.Client_msg.Command { seq; command });
+      let%bind () = wait_until actor ~f:(fun c -> c.latest_version >= version) in
+      [%test_eq: int option] actor.last_ack_seq (Some seq);
+      let check client delta =
+        let%map response =
+          Clock_ns.with_timeout (Time_ns.Span.of_sec 5.) (Pipe.read client.reader)
+        in
+        match response with
+        | `Result
+            (`Ok
+              (Protocol.Server_msg.View
+                 { ack_seq = None
+                 ; catalog_reset = false
+                 ; log_reset = false
+                 ; view
+                 ; card_catalog
+                 ; events
+                 ; version = received
+                 ; _
+                 } as msg)) ->
+          [%test_eq: int] received version;
+          [%test_eq: Viewer.t] view.viewer Spectator;
+          assert (
+            not
+              (String.is_substring (Protocol.encode_server_msg msg) ~substring:"Private"));
+          assert (Option.is_none view.library_view);
+          [%test_eq: Table_event.t list]
+            events
+            (List.map events ~f:(fun e -> Table_event.for_viewer e Spectator));
+          [%test_eq: (int * string) list]
+            (List.map card_catalog ~f:(fun e -> e.card_id, e.card.name))
+            delta;
+          apply_server_msg client msg;
+          let player = List.hd_exn (hydrate_view client view).players in
+          assert (List.is_empty player.hand && player.hand_count = 7);
+          [%test_eq: string list]
+            (List.map player.battlefield ~f:(fun obj -> (Option.value_exn obj.card).name))
+            battlefield
+        | _ -> failwithf "Missing or unexpected spectator update for command %d" seq ()
+      in
+      let%bind () = check early existing in
+      let%bind () = check peer existing in
+      match newcomer with
+      | None -> return ()
+      | Some delta -> check late delta
+    in
+    Monitor.protect
+      ~finally:(fun () ->
+        List.iter [ actor; early; peer; late ] ~f:(fun c -> c.close ());
+        Room.Manager.flush_all manager)
+      (fun () ->
+        let%bind () = join actor ~as_spectator:false in
+        let%bind () = join early ~as_spectator:true in
+        let%bind () = join peer ~as_spectator:true in
+        let private_deck =
+          Quadrille_table.Command.Load_deck
+            { commanders = []
+            ; mainboard =
+                List.init 10 ~f:(fun i -> Card_ref.simple (sprintf "Private %d" i))
+            ; shuffle_and_draw_opening = true
+            }
+        in
+        let%bind () = step 1 private_deck [] in
+        let%bind () = step 2 Search_library [] in
+        assert (Option.is_some (Option.value_exn actor.latest_view).library_view);
+        let%bind () =
+          step 3 (token "Temporary") ~existing:[ 1, "Temporary" ] [ "Temporary" ]
+        in
+        let%bind () = step 4 Undo [] in
+        let%bind () = join late ~as_spectator:true in
+        assert (Hashtbl.is_empty late.catalog);
+        (* Same view and ID, but only the new spectator needs the catalog entry. *)
+        let%bind () =
+          step 5 (token "Temporary") ~newcomer:[ 1, "Temporary" ] [ "Temporary" ]
+        in
+        let%bind () = step 6 Undo ~newcomer:[] [] in
+        let%bind () = join late ~as_spectator:true in
+        assert (Hashtbl.is_empty late.catalog);
+        let life = Quadrille_table.Command.Adjust_life { seat = 0; delta = -1 } in
+        let%bind () =
+          step
+            7
+            (token "Replacement")
+            ~existing:[ 2, "Replacement" ]
+            ~newcomer:[ 1, "Replacement" ]
+            [ "Replacement" ]
+        in
+        (* The same empty delta now accompanies different card IDs. *)
+        let%bind () = step 8 life ~newcomer:[] [ "Replacement" ] in
+        (* Only the newcomer needs Temporary. Both catalogs then have the same size, but
+           the two cards use opposite IDs. *)
+        let both = [ "Replacement"; "Temporary" ] in
+        let%bind () = step 9 (token "Temporary") ~newcomer:[ 2, "Temporary" ] both in
+        step 10 life ~newcomer:[] both))
+;;
+
 let%expect_test "Manual Sandbox mode with AI bot respawns live Bot_seat loop on restart \
                  without resetting board"
   =

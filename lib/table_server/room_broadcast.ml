@@ -15,13 +15,20 @@ let check_outbound_capacity (writer : _ Pipe.Writer.t) =
   else true
 ;;
 
-let send_msg_bounded (writer : string Pipe.Writer.t) (msg : Protocol.Server_msg.t) : bool =
+let send_msg_bounded_with
+  ~encode
+  (writer : string Pipe.Writer.t)
+  (msg : Protocol.Server_msg.t)
+  : bool
+  =
   if not (check_outbound_capacity writer)
   then false
   else (
-    Pipe.write_without_pushback writer (Protocol.encode_server_msg msg);
+    Pipe.write_without_pushback writer (encode msg);
     true)
 ;;
+
+let send_msg_bounded = send_msg_bounded_with ~encode:Protocol.encode_server_msg
 
 let send_local_bounded (writer : Local_update.t Pipe.Writer.t) (update : Local_update.t)
   : bool
@@ -411,13 +418,14 @@ let visible_changes viewer ~new_logs ~new_events =
   , List.map new_events ~f:(fun e -> Table_event.for_viewer e viewer) )
 ;;
 
-let send_versioned (client : client_conn) ~version msg =
-  let sent = send_msg_bounded client.writer msg in
+let send_versioned ~encode (client : client_conn) ~version msg =
+  let sent = send_msg_bounded_with ~encode client.writer msg in
   if sent then client.last_sent_version <- Some version;
   sent
 ;;
 
-let send_view_to_client
+let send_view_to_client_with
+  ~encode
   (room : room)
   (client : client_conn)
   ~new_logs
@@ -472,6 +480,7 @@ let send_view_to_client
       false, delta_catalog, false, delta_logs, delta_events)
   in
   send_versioned
+    ~encode
     client
     ~version
     (Protocol.Server_msg.View
@@ -487,6 +496,8 @@ let send_view_to_client
        })
 ;;
 
+let send_view_to_client = send_view_to_client_with ~encode:Protocol.encode_server_msg
+
 let broadcast_room
   ?(ack_by_conn = Int.Map.empty)
   ?applied_command
@@ -497,6 +508,21 @@ let broadcast_room
   =
   let version = History.version room.history + room.version_offset in
   let can_undo = History.can_undo room.history in
+  (* Even empty deltas can refer to different card IDs after Undo and a late
+     join. Compare the entire message after per-client projection. Within this
+     synchronous broadcast positions also come from the same board or rules
+     layout. Keep just two encodings so interleaved old and new spectators can
+     reuse their strings with bounded retention and comparison cost. *)
+  let spectator_frames = ref [] in
+  let encode_spectator msg =
+    match List.Assoc.find !spectator_frames msg ~equal:Protocol.Server_msg.equal with
+    | Some encoded -> encoded
+    | None ->
+      let encoded = Protocol.encode_server_msg msg in
+      if List.length !spectator_frames < 2
+      then spectator_frames := (msg, encoded) :: !spectator_frames;
+      encoded
+  in
   let dead_ws = ref [] in
   Hashtbl.iter room.clients ~f:(fun client ->
     let ack_seq =
@@ -514,11 +540,18 @@ let broadcast_room
         when client.manual_chat_delta && prev + 1 = version ->
         let log, events = visible_changes client.viewer ~new_logs ~new_events in
         send_versioned
+          ~encode:Protocol.encode_server_msg
           client
           ~version
           (Protocol.Server_msg.Manual_chat_delta
              { version; can_undo; ack_seq; log; events })
-      | _ -> send_view_to_client room client ~new_logs ~new_events ~ack_seq
+      | _ ->
+        let encode =
+          match client.viewer with
+          | Viewer.Seat _ -> Protocol.encode_server_msg
+          | Spectator -> encode_spectator
+        in
+        send_view_to_client_with ~encode room client ~new_logs ~new_events ~ack_seq
     in
     if not sent then dead_ws := client.id :: !dead_ws);
   List.iter !dead_ws ~f:(Hashtbl.remove room.clients);
