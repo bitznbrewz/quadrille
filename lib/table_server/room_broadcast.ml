@@ -3,14 +3,21 @@ open Async
 open Quadrille_table
 open Room_types
 
-(* Bounded outbound write: disconnects slow clients rather than queuing unboundedly. *)
-let send_msg_bounded (writer : string Pipe.Writer.t) (msg : Protocol.Server_msg.t) : bool =
+(* Check before projecting views and again at the write. Closing only the writer lets the
+   reader drain the queued updates before EOF. *)
+let check_outbound_capacity (writer : _ Pipe.Writer.t) =
   if Pipe.is_closed writer
   then false
   else if Pipe.length writer >= max_outbound_queue
   then (
     Pipe.close writer;
     false)
+  else true
+;;
+
+let send_msg_bounded (writer : string Pipe.Writer.t) (msg : Protocol.Server_msg.t) : bool =
+  if not (check_outbound_capacity writer)
+  then false
   else (
     Pipe.write_without_pushback writer (Protocol.encode_server_msg msg);
     true)
@@ -19,12 +26,8 @@ let send_msg_bounded (writer : string Pipe.Writer.t) (msg : Protocol.Server_msg.
 let send_local_bounded (writer : Local_update.t Pipe.Writer.t) (update : Local_update.t)
   : bool
   =
-  if Pipe.is_closed writer
+  if not (check_outbound_capacity writer)
   then false
-  else if Pipe.length writer >= max_outbound_queue
-  then (
-    Pipe.close writer;
-    false)
   else (
     Pipe.write_without_pushback writer update;
     true)
@@ -359,6 +362,8 @@ let send_rules_state_to_client_with
   (client : client_conn)
   : bool
   =
+  check_outbound_capacity client.writer
+  &&
   let state_view =
     project_room_rules_state_with
       ?base_readiness
@@ -420,6 +425,8 @@ let send_view_to_client
   ~ack_seq
   : bool
   =
+  check_outbound_capacity client.writer
+  &&
   let version, can_undo, view, visible_entries, full_log_fn =
     match room.rules_session with
     | Some sess ->
@@ -519,13 +526,16 @@ let broadcast_room
   then (
     let state = History.state room.history in
     let dead_local = ref [] in
-    Hashtbl.iter room.local_seats ~f:(fun local ->
+    let send_update (local : local_conn) =
       let viewer = Viewer.Seat local.seat in
       let log, events = visible_changes viewer ~new_logs ~new_events in
       let update : Local_update.t =
         { version; can_undo; view = View.for_viewer state viewer; log; events }
       in
-      if not (send_local_bounded local.writer update)
+      send_local_bounded local.writer update
+    in
+    Hashtbl.iter room.local_seats ~f:(fun local ->
+      if not (check_outbound_capacity local.writer && send_update local)
       then (
         local.detached := true;
         dead_local := local.id :: !dead_local));
