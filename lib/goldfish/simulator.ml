@@ -141,32 +141,252 @@ let goal_permanents n : goal_predicate =
       (fun st -> count_player_permanents st st.Game_state.active_player >= n);
   }
 
-let card_matches_any_target slot card =
-  List.exists slot ~f:(fun target -> Card.name_matches ~target card)
+type combo_target = Exclusive of int | Shared of int
 
-let combo_slots_satisfied_local
-    (cards : Card.t Modes.Global.t array @ local)
-    ~n_cards
-    (slots : string list list) =
-  let local_ used = Array.create_local ~len:n_cards false in
-  let rec match_slots = function
-    | [] -> true
-    | slot :: rest ->
-        let rec try_card i =
-          if i >= n_cards then false
-          else if
-            (not used.(i)) && card_matches_any_target slot (cards.(i)).global
-          then (
-            used.(i) <- true;
-            if match_slots rest then true
-            else (
-              used.(i) <- false;
-              try_card (i + 1)))
-          else try_card (i + 1)
-        in
-        (try_card 0) [@nontail]
+(* Used only while compiling the goal. The predicate captures immutable
+   indexes, so simultaneous checks share no mutable state. *)
+type combo_name = {
+  mutable eligible : int list;
+  mutable target : combo_target;
+}
+
+type combo_matcher =
+  | Copies of string list
+  | Distinct_pair of string list * string list
+  | Assignment of {
+      by_front : (string * combo_target) list iarray;
+      demand : int iarray;
+      slots : int iarray iarray;
+    }
+
+let combo_front name =
+  if String.contains name '/' then Card.front_face_name name else name
+
+let combo_hash_index front ~size = String.Caseless.hash front land (size - 1)
+
+let find_combo_target by_front name =
+  let front = combo_front name in
+  let rec lookup = function
+    | [] -> Null
+    | (key, target) :: rest ->
+        if String.Caseless.equal key front then This target else lookup rest
   in
-  (match_slots slots) [@nontail]
+  let i = combo_hash_index front ~size:(Iarray.length by_front) in
+  lookup (Iarray.get by_front i)
+
+let compile_combo_slots slots ~n_slots =
+  (* For nonblank names, Card.names_match is exactly caseless equality of
+     front faces. Two distinct singletons cannot compete for a card. *)
+  match slots with
+  | [] -> Copies []
+  | slot :: rest
+    when List.for_all rest ~f:(List.equal String.Caseless.equal slot) ->
+      Copies (List.map slot ~f:Card.front_face_name)
+  | [ [ a ]; [ b ] ] ->
+      let a = Card.front_face_name a and b = Card.front_face_name b in
+      if String.Caseless.equal a b then Copies [ a ]
+      else Distinct_pair ([ a ], [ b ])
+  | _ ->
+      (* A front qualifies at most once per slot, even with several aliases.
+         Fronts with identical lists of eligible slots can pool their copies. *)
+      let index = String.Caseless.Table.create ~size:n_slots () in
+      let entries = ref [] in
+      let intern slot name =
+        let front = combo_front name in
+        let entry =
+          Hashtbl.find_or_add index front ~default:(fun () ->
+              let entry = { eligible = []; target = Exclusive slot } in
+              entries := (front, entry) :: !entries;
+              entry)
+        in
+        (match entry.eligible with
+        | i :: _ when i = slot -> ()
+        | slots -> entry.eligible <- slot :: slots);
+        entry
+      in
+      let targets =
+        List.mapi slots ~f:(fun slot names -> List.map names ~f:(intern slot))
+      in
+      (* Freeze the case-insensitive lookup in power-of-two buckets. Traverse
+         entries in reverse encounter order to give groups deterministic IDs. *)
+      let size = Int.ceil_pow2 (Hashtbl.length index) in
+      let table = Array.create ~len:size [] in
+      let groups = Hashtbl.Poly.create ~size:n_slots () in
+      List.iter !entries ~f:(fun (front, entry) ->
+          (match entry.eligible with
+          | [ _ ] -> ()
+          | slots ->
+              entry.target <-
+                Hashtbl.find_or_add groups slots ~default:(fun () ->
+                    Shared (Hashtbl.length groups)));
+          let i = combo_hash_index front ~size in
+          table.(i) <- (front, entry.target) :: table.(i));
+      let by_front = Iarray.of_array table in
+      let n_shared = Hashtbl.length groups in
+      let demand = Array.create ~len:n_shared 0 in
+      let seen = Array.create ~len:n_shared (-1) in
+      let shared slot entry =
+        match entry.target with
+        | Exclusive _ -> None
+        | Shared id when seen.(id) = slot -> None
+        | Shared id ->
+            seen.(id) <- slot;
+            demand.(id) <- demand.(id) + 1;
+            Some id
+      in
+      let choices =
+        List.mapi targets ~f:(fun slot -> List.filter_map ~f:(shared slot))
+      in
+      (* Prefer a name that competes for fewer slots. Only the predicate
+         uses this order. Tutors keep the original list, including aliases. *)
+      let prefer_specific names =
+        let compare a b = Int.compare demand.(a) demand.(b) in
+        match names, List.min_elt names ~compare with
+        | first :: _, Some best when first <> best ->
+            Iarray.of_list (best :: List.filter names ~f:(fun id -> id <> best))
+        | _ -> Iarray.of_list names
+      in
+      let slots = List.map choices ~f:prefer_specific |> Iarray.of_list in
+      Assignment { by_front; demand = Iarray.of_array demand; slots }
+
+let has_matching_cards hand battlefield pid ~need
+    (accept : (string -> bool) @ local) =
+  let local_ remaining = ref need in
+  let visit (card : Card.t) =
+    (* Reject blank names before splitting. A nonblank split name can
+       itself have an empty front face, as in "// Back". *)
+    let name = String.strip card.name in
+    if not (String.is_empty name) && accept name then decr remaining;
+    !remaining = 0
+  in
+  List.exists hand ~f:visit
+  || (List.exists battlefield ~f:(fun (perm : Game_state.Permanent.t) ->
+          Game_state.Player_id.equal perm.controller pid && visit perm.card))
+     [@nontail]
+
+let has_copies hand battlefield pid fronts need =
+  let matches name = List.mem fronts name ~equal:String.Caseless.equal in
+  let accept name =
+    matches name
+    || (String.contains name '/' && matches (Card.front_face_name name))
+  in
+  (has_matching_cards hand battlefield pid ~need accept) [@nontail]
+
+let assign_shared_slots slots (bucket : (int -> int) @ local)
+    (matched : bool array @ local) (offset : int array @ local) =
+  let n_buckets = Array.length offset - 1 in
+  let n_slots = Iarray.length slots in
+  (* Convert counts into contiguous ranges of physical copies. The cursor
+     points at the next free copy until a group fills up. After that every
+     copy stays occupied, and the cursor rotates through possible owners. *)
+  let local_ cursor = Array.create_local ~len:n_buckets 0 in
+  for i = 0 to n_buckets - 1 do
+    cursor.(i) <- offset.(i);
+    offset.(i + 1) <- offset.(i + 1) + offset.(i)
+  done;
+  let local_ owner = Array.create_local ~len:offset.(n_buckets) (-1) in
+  let local_ seen = Array.create_local ~len:n_buckets (-1) in
+  (* Try a free copy first. Otherwise move one of the occupied copies'
+     owners onto another card along an augmenting path. *)
+  let rec assign ~stamp slot =
+    let choices = Iarray.get slots slot in
+    let take_free id =
+      let group = bucket id in
+      let i = cursor.(group) in
+      if i = offset.(group + 1) || owner.(i) >= 0 then false
+      else (
+        cursor.(group) <- i + 1;
+        owner.(i) <- slot;
+        true)
+    in
+    let displace id =
+      let group = bucket id in
+      let rec replace i stop =
+        if i = stop then false
+        else if assign ~stamp owner.(i) then (
+          (* Skip settled owners on the next search, wrapping if necessary. *)
+          cursor.(group) <- i + 1;
+          seen.(group) <- -1;
+          owner.(i) <- slot;
+          true)
+        else replace (i + 1) stop
+      in
+      if seen.(group) = stamp then false
+      else (
+        seen.(group) <- stamp;
+        let start = cursor.(group) in
+        replace start offset.(group + 1)
+        || (replace offset.(group) start) [@nontail])
+    in
+    Iarray.exists choices ~f:take_free
+    || (Iarray.exists choices ~f:displace) [@nontail]
+  in
+  (* Share failed searches across each pass. A successful reassignment can
+     open paths hidden by an earlier search, so retry with fresh marks
+     after progress. With no progress the matching never changed and we
+     exhausted every augmenting path. The decreasing count is the stamp. *)
+  let rec pass remaining =
+    let local_ missing = ref 0 in
+    for slot = 0 to n_slots - 1 do
+      if not matched.(slot) then (
+        if assign ~stamp:remaining slot then matched.(slot) <- true
+        else incr missing)
+    done;
+    !missing = 0 || (!missing < remaining && pass !missing)
+  in
+  (pass n_slots) [@nontail]
+
+let combo_slots_satisfied_local hand battlefield pid ~by_front ~demand ~n_cards
+    ~slots =
+  let n_shared = Iarray.length demand in
+  let n_slots = Iarray.length slots in
+  let local_ matched = Array.create_local ~len:n_slots false in
+  (* Index small goals directly. For wide goals only insert observed groups.
+     At most n_cards buckets can fill, so probing always finds a match or an
+     empty bucket. Unseen IDs read zero copies from those empty buckets. *)
+  let size = Int.min n_shared (Int.ceil_pow2 (2 * n_cards)) in
+  let sparse = size < n_shared in
+  let local_ keys = Array.create_local ~len:(if sparse then size else 0) (-1) in
+  let rec find id i =
+    if keys.(i) = -1 || keys.(i) = id then i
+    else find id ((i + 1) land (size - 1))
+  in
+  let bucket id =
+    if sparse then find id (id land (size - 1)) else id
+  in
+  let local_ offset = Array.create_local ~len:(size + 1) 0 in
+  (* Distinct exclusive slots and cards accepted by every slot can prove
+     success during the scan. Count other shared copies for assignment. *)
+  let accept name =
+    match find_combo_target by_front name with
+    | Null -> false
+    | This (Shared id) ->
+        let i = bucket id in
+        if sparse then keys.(i) <- id;
+        offset.(i + 1) <- offset.(i + 1) + 1;
+        Iarray.get demand id = n_slots
+    | This (Exclusive slot) ->
+        let available = not matched.(slot) in
+        matched.(slot) <- true;
+        available
+  in
+  (* Reserve forced copies before any flexible slot can take them. *)
+  let reserve slot choices =
+    if matched.(slot) then true
+    else
+      match Iarray.length choices with
+      | 0 -> false
+      | 1 ->
+          let id = bucket (Iarray.get choices 0) in
+          offset.(id + 1) <- offset.(id + 1) - 1;
+          matched.(slot) <- true;
+          offset.(id + 1) >= 0
+      | _ -> true
+  in
+  has_matching_cards hand battlefield pid ~need:n_slots accept
+  || (n_shared > 0
+     && Iarray.for_alli slots ~f:reserve
+     && (assign_shared_slots slots bucket matched offset) [@nontail])
 
 let format_combo_slots slots =
   List.map slots ~f:(String.concat ~sep:"|") |> String.concat ~sep:"+"
@@ -188,8 +408,10 @@ let goal_combo ?name ~(zone : [ `In_hand_or_play | `On_battlefield ])
     sprintf "%s:%s" prefix (format_combo_slots clean_slots)
   in
   let goal_name = Option.value name ~default:default_name in
+  let n_slots = List.length clean_slots in
+  let matcher = compile_combo_slots clean_slots ~n_slots in
   let check st =
-    if List.is_empty clean_slots then false
+    if n_slots = 0 then false
     else
       let pid = st.Game_state.active_player in
       let hand =
@@ -197,43 +419,17 @@ let goal_combo ?name ~(zone : [ `In_hand_or_play | `On_battlefield ])
         | Combo_zone.On_battlefield -> []
         | Combo_zone.In_hand_or_play -> (Game_state.player st pid).hand
       in
-      let bf_count = count_player_permanents st pid in
-      let n_cards = List.length hand + bf_count in
-      if n_cards = 0 then false
+      let n_cards = List.length hand + count_player_permanents st pid in
+      if n_cards < n_slots then false
       else
-        let first_card =
-          match hand with
-          | c :: _ -> c
-          | [] ->
-              let rec find_first = function
-                | [] -> assert false
-                | (perm : Game_state.Permanent.t) :: tl ->
-                    if Game_state.Player_id.equal perm.controller pid then
-                      perm.card
-                    else find_first tl
-              in
-              find_first st.battlefield
-        in
-        let local_ cards =
-          Array.create_local ~len:n_cards (Modes.Global.wrap first_card)
-        in
-        let rec fill_hand i = function
-          | [] -> i
-          | c :: tl ->
-              cards.(i) <- Modes.Global.wrap c;
-              fill_hand (i + 1) tl
-        in
-        let pos = fill_hand 0 hand in
-        let rec fill_bf i = function
-          | [] -> ()
-          | (perm : Game_state.Permanent.t) :: tl ->
-              if Game_state.Player_id.equal perm.controller pid then (
-                cards.(i) <- Modes.Global.wrap perm.card;
-                fill_bf (i + 1) tl)
-              else fill_bf i tl
-        in
-        fill_bf pos st.battlefield;
-        (combo_slots_satisfied_local cards ~n_cards clean_slots) [@nontail]
+        match matcher with
+        | Copies fronts -> has_copies hand st.battlefield pid fronts n_slots
+        | Distinct_pair (a, b) ->
+            has_copies hand st.battlefield pid a 1
+            && has_copies hand st.battlefield pid b 1
+        | Assignment { by_front; demand; slots } ->
+            combo_slots_satisfied_local hand st.battlefield pid ~by_front
+              ~demand ~n_cards ~slots
   in
   register_combo_slots ~check ~slots:clean_slots;
   { name = goal_name; check }

@@ -612,7 +612,21 @@ let legal_for_tutor (target : Card.Tutor_target.t) (c : Card.t) =
   | _ -> tutor_matches target c
 
 let card_matches_slot slot (c : Card.t) =
-  List.exists slot ~f:(fun target -> Card.name_matches ~target c)
+  let rec matches name = function
+    | [] -> false
+    | target :: rest ->
+        let target = String.strip target in
+        (* A split-card alias must share the first character. Most library
+           cards can skip searching for and parsing split faces entirely. *)
+        (not (String.is_empty target)
+        && (String.Caseless.equal name target
+           || (Char.Caseless.equal name.[0] target.[0]
+              && (String.contains name '/' || String.contains target '/')
+              && Card.names_match name target)))
+        || matches name rest
+  in
+  let name = String.strip c.name in
+  not (String.is_empty name) && matches name slot
 
 let missing_combo_slots state pid slots =
   let p = player state pid in
