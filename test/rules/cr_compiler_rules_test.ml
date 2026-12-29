@@ -4124,13 +4124,6 @@ let%test_unit "padded raw extra_defs lookup and fallback partner_with cache stay
   let spec_b = { spec_a with effect_spec = Draw_cards 2 } in
   let def_a = Dsl.lookup spec_a in
   let def_b = Dsl.lookup spec_b in
-  assert (
-    match def_a.spell with
-    | Resolve (Core Nop) -> true
-    | _ -> false);
-  assert (
-    match def_b.spell with
-    | Resolve (Core (Draw (Controller, Const 2))) -> true
-    | _ -> false)
-;;
+  [%test_eq: Dsl.Spell.t] (Resolve (Core Nop)) def_a.spell;
+  [%test_eq: Dsl.Spell.t] (Resolve (Core (Draw (Controller, Const 2)))) def_b.spell
 ;;
