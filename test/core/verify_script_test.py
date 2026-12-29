@@ -224,6 +224,7 @@ exit 0
             text=True,
         )
         grandchild_pid: int | None = None
+        grandchild_reaped = False
         try:
             deadline = time.monotonic() + 5.0
             while not pid_file.exists() or not pid_file.read_text(encoding="utf-8").strip():
@@ -242,6 +243,8 @@ exit 0
                     os.kill(grandchild_pid, 0)
                 except ProcessLookupError:
                     alive = False
+                    grandchild_reaped = True
+                    grandchild_pid = None
                     break
                 time.sleep(0.05)
             self.assertFalse(alive, f"grandchild PID {grandchild_pid} survived SIGTERM")
@@ -249,15 +252,16 @@ exit 0
             if proc.poll() is None:
                 proc.kill()
                 proc.wait()
-            if grandchild_pid is None and pid_file.exists():
-                raw_pid = pid_file.read_text(encoding="utf-8").strip()
-                if raw_pid.isdigit():
-                    grandchild_pid = int(raw_pid)
-            if grandchild_pid is not None:
-                try:
-                    os.kill(grandchild_pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+            if not grandchild_reaped:
+                if grandchild_pid is None and pid_file.exists():
+                    raw_pid = pid_file.read_text(encoding="utf-8").strip()
+                    if raw_pid.isdigit():
+                        grandchild_pid = int(raw_pid)
+                if grandchild_pid is not None:
+                    try:
+                        os.kill(grandchild_pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
 
 
 if __name__ == "__main__":

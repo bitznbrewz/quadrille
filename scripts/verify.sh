@@ -76,7 +76,7 @@ EOF
 done
 
 VERIFY_TMPDIR="$(mktemp -d)"
-MY_PGID="$(ps -o pgid= -p "$$" 2>/dev/null | tr -d ' ' || true)"
+MY_PGID="$(python3 -c 'import os, sys; print(os.getpgid(int(sys.argv[1])))' "$$")"
 OCAML_PID=""
 WEB_PID=""
 
@@ -146,7 +146,8 @@ cleanup() {
 
 on_signal() {
   local sig="$1"
-  trap - EXIT INT TERM
+  trap - EXIT
+  trap '' INT TERM
   stop_workers
   cleanup
   if [[ "$sig" == "INT" ]]; then
