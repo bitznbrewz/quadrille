@@ -633,6 +633,30 @@ let%expect_test "hidden-information property test: long random command sequence 
     |> Int.Set.of_list
   in
   let room_catalog = View.Card_catalog.create () in
+  let unique_prefix = String.Search_pattern.create "UNIQUE_" in
+  let index_unique_substrings text =
+    let seen = String.Hash_set.create () in
+    let len = String.length text in
+    let rec scan pos =
+      match String.Search_pattern.index unique_prefix ~pos ~in_:text with
+      | None -> ()
+      | Some idx ->
+        if idx + 14 <= len && String.is_substring_at text ~pos:idx ~substring:"UNIQUE_CMDR_S"
+        then Hash_set.add seen (String.sub text ~pos:idx ~len:14);
+        if idx + 17 <= len && String.is_substring_at text ~pos:idx ~substring:"UNIQUE_CARD_S"
+        then Hash_set.add seen (String.sub text ~pos:idx ~len:17);
+        scan (idx + 1)
+    in
+    scan 0;
+    seen
+  in
+  let contains_card_name ~indexed ~raw name =
+    let nlen = String.length name in
+    if (nlen = 14 && String.is_prefix name ~prefix:"UNIQUE_CMDR_S")
+       || (nlen = 17 && String.is_prefix name ~prefix:"UNIQUE_CARD_S")
+    then Hash_set.mem indexed name
+    else String.is_substring raw ~substring:name
+  in
   let verify_invariants
     ~(prev_state : State.t)
     (st : State.t)
@@ -680,10 +704,15 @@ let%expect_test "hidden-information property test: long random command sequence 
         |> List.map ~f:(fun o -> o.card.name)
         |> String.Set.of_list
       in
+      let view_names = index_unique_substrings view_json in
+      let interned_names = index_unique_substrings interned_json in
+      let catalog_names = index_unique_substrings catalog_json in
+      let logs_names = index_unique_substrings new_logs_json in
+      let events_names = index_unique_substrings events_json in
       List.iter hidden_now ~f:(fun obj ->
         let name = obj.card.name in
-        if String.is_substring view_json ~substring:name
-           || String.is_substring interned_json ~substring:name
+        if contains_card_name ~indexed:view_names ~raw:view_json name
+           || contains_card_name ~indexed:interned_names ~raw:interned_json name
         then
           failwithf
             "HIDDEN LEAK IN VIEW for %s: card %s in zone %s appeared in view JSON!"
@@ -691,7 +720,7 @@ let%expect_test "hidden-information property test: long random command sequence 
             name
             (Zone.to_string obj.zone)
             ();
-        if String.is_substring catalog_json ~substring:name
+        if contains_card_name ~indexed:catalog_names ~raw:catalog_json name
         then
           failwithf
             "HIDDEN LEAK IN CARD CATALOG for %s: card %s in zone %s appeared in catalog JSON!"
@@ -700,8 +729,8 @@ let%expect_test "hidden-information property test: long random command sequence 
             (Zone.to_string obj.zone)
             ();
         if Set.mem hidden_before_names name
-           && (String.is_substring new_logs_json ~substring:name
-               || String.is_substring events_json ~substring:name)
+           && (contains_card_name ~indexed:logs_names ~raw:new_logs_json name
+               || contains_card_name ~indexed:events_names ~raw:events_json name)
         then
           failwithf
             "HIDDEN LEAK IN LOG/EVENTS for %s: card %s in zone %s appeared in log/events JSON!"

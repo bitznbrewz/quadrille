@@ -1,5 +1,7 @@
 """Check public DSL types and private continuation codecs without running a game."""
 
+import concurrent.futures
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -13,7 +15,8 @@ open Cr_card_dsl.Core_effect
 """
 
 
-def check(path, source, expected=None):
+def run_check(tmp_dir, idx, source, expected=None):
+    path = tmp_dir / f"Probe_{idx}.ml"
     path.write_text(preamble + source + "\n")
     result = subprocess.run(
         [compiler, "-stop-after", "typing", "-I", interfaces, "-I", str(Path(sexplib).parent), str(path)],
@@ -26,8 +29,16 @@ def check(path, source, expected=None):
         raise AssertionError(f"{source}\nExpected type error for {expected}\n{result.stderr}")
 
 
+cases = []
+
+
+def check(_path, source, expected=None):
+    cases.append((source, expected))
+
+
 with tempfile.TemporaryDirectory() as tmp:
-    path = Path(tmp) / "Probe.ml"
+    tmp_dir = Path(tmp)
+    path = tmp_dir / "Probe.ml"
     check(path, """
 let _ = Deal_damage (Target (`Creature (Controlled_by Opponent)), Const 1)
 let _ = Draw (Target (`Player You), Const 1)
@@ -125,3 +136,12 @@ let pending (s : State.t) : State.step_frame list = s.pending_steps
           "Printed_characteristics.t")
     for field in ["types", "subtypes", "power", "toughness", "keywords", "oracle"]:
         check(path, f"let read_object (o : Cr_object.t) = o.printed.{field}", f"Unbound record field {field}")
+
+    max_workers = min(8, os.cpu_count() or 4)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+        futures = [
+            pool.submit(run_check, tmp_dir, idx, source, expected)
+            for idx, (source, expected) in enumerate(cases)
+        ]
+        for fut in futures:
+            fut.result()

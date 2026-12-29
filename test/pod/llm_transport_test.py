@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+import socketserver
 import ssl
 import subprocess
 import sys
@@ -46,9 +47,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(data)
 
 
+class LoopbackHTTPServer(http.server.ThreadingHTTPServer):
+    def server_bind(self):
+        # Skip HTTPServer's socket.getfqdn("127.0.0.1") reverse-DNS lookup,
+        # which can stall ~35s on macOS without affecting loopback binding.
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = host
+        self.server_port = port
+
+
 @contextlib.contextmanager
 def serve(tls=None, status=200):
-    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+    with LoopbackHTTPServer(("127.0.0.1", 0), Handler) as server:
         if tls:
             server.socket = tls.wrap_socket(server.socket, server_side=True)
         server.requests = []
