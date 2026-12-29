@@ -76,30 +76,68 @@ EOF
 done
 
 VERIFY_TMPDIR="$(mktemp -d)"
+MY_PGID="$(ps -o pgid= -p "$$" 2>/dev/null | tr -d ' ' || true)"
 OCAML_PID=""
 WEB_PID=""
 
-kill_tree() {
-  local pid="$1"
-  local child
-  for child in $(pgrep -P "$pid" 2>/dev/null || true); do
-    kill_tree "$child"
-  done
-  kill -TERM "$pid" 2>/dev/null || true
-}
+PGRP_LAUNCHER='import os, sys; os.setpgrp(); os.execvp(sys.argv[1], sys.argv[1:])'
 
 stop_workers() {
-  local pids=()
-  [[ -n "$OCAML_PID" ]] && pids+=("$OCAML_PID")
-  [[ -n "$WEB_PID" ]] && pids+=("$WEB_PID")
-  if [[ "${#pids[@]}" -gt 0 ]]; then
-    for pid in "${pids[@]}"; do
-      kill_tree "$pid"
-    done
-    for pid in "${pids[@]}"; do
-      wait "$pid" 2>/dev/null || true
-    done
+  local raw_pids=()
+  local pid
+  [[ -n "$OCAML_PID" ]] && raw_pids+=("$OCAML_PID")
+  [[ -n "$WEB_PID" ]] && raw_pids+=("$WEB_PID")
+  for pid in $(jobs -p 2>/dev/null || true); do
+    [[ -n "$pid" ]] && raw_pids+=("$pid")
+  done
+
+  if [[ "${#raw_pids[@]}" -eq 0 ]]; then
+    return 0
   fi
+
+  local pids=()
+  while IFS= read -r pid; do
+    [[ -n "$pid" ]] && pids+=("$pid")
+  done < <(printf '%s\n' "${raw_pids[@]}" | sort -u)
+
+  if [[ "${#pids[@]}" -eq 0 ]]; then
+    return 0
+  fi
+
+  for pid in "${pids[@]}"; do
+    if [[ -n "$MY_PGID" && "$pid" != "$MY_PGID" ]]; then
+      kill -TERM -"$pid" 2>/dev/null || true
+    fi
+    kill -TERM "$pid" 2>/dev/null || true
+  done
+
+  # Poll briefly so any worker mid-setpgrp() or catching SIGTERM gets terminated,
+  # then escalate to SIGKILL on any surviving isolated process group.
+  local attempt=0
+  while [[ "$attempt" -lt 10 ]]; do
+    local any_alive=0
+    for pid in "${pids[@]}"; do
+      if [[ -n "$MY_PGID" && "$pid" != "$MY_PGID" ]] && kill -0 -"$pid" 2>/dev/null; then
+        any_alive=1
+        kill -TERM -"$pid" 2>/dev/null || true
+      elif kill -0 "$pid" 2>/dev/null; then
+        any_alive=1
+      fi
+    done
+    [[ "$any_alive" -eq 0 ]] && break
+    sleep 0.05
+    attempt=$((attempt + 1))
+  done
+
+  for pid in "${pids[@]}"; do
+    if [[ -n "$MY_PGID" && "$pid" != "$MY_PGID" ]]; then
+      kill -KILL -"$pid" 2>/dev/null || true
+    fi
+    kill -KILL "$pid" 2>/dev/null || true
+  done
+  for pid in "${pids[@]}"; do
+    wait "$pid" 2>/dev/null || true
+  done
 }
 
 cleanup() {
@@ -125,7 +163,7 @@ step() {
   printf '\n==> %s\n' "$1"
 }
 
-DUNE_LOCK_PATTERN='(^Error: )?A running dune \(pid: [0-9]+\) instance has locked the build directory|^Error: Server returned error: Build requests require a watch-mode server|Another instance of dune is already running'
+DUNE_LOCK_PATTERN='^(Error: )?(A running dune \(pid: [0-9]+\) instance has locked the build directory|Server returned error: Build requests require a watch-mode server|Another instance of dune is already running)'
 
 run_dune() {
   local attempt=1
@@ -140,7 +178,7 @@ run_dune() {
       rm -f "$dune_log"
       return 0
     fi
-    if [[ "$attempt" -lt "$max_attempts" ]] && grep -Eqi "$DUNE_LOCK_PATTERN" "$dune_log"; then
+    if [[ "$attempt" -lt "$max_attempts" ]] && grep -Eq "$DUNE_LOCK_PATTERN" "$dune_log"; then
       echo "Dune build lock contention (attempt ${attempt}/${max_attempts}); retrying in ${DUNE_RETRY_SLEEP}s..." >&2
       sleep "$DUNE_RETRY_SLEEP"
       attempt=$((attempt + 1))
@@ -227,42 +265,48 @@ else
   OCAML_STEP_LABEL="5. Rules engine AST & type boundaries (test/rules/boundaries)"
 fi
 
-run_ocaml_tests() {
-  if [[ "${#PKGS[@]}" -gt 0 ]]; then
-    local targets=()
-    local has_rules=0
-    for pkg in "${PKGS[@]}"; do
-      targets+=("test/${pkg}")
-      [[ "$pkg" == "rules" ]] && has_rules=1
-    done
-    if [[ "$QUICK" -eq 1 && "$has_rules" -eq 0 ]]; then
-      targets+=("test/rules/boundaries")
-    fi
-    run_dune runtest "${targets[@]}"
-  elif [[ "$QUICK" -eq 0 ]]; then
-    run_dune runtest
-  else
-    run_dune runtest test/rules/boundaries
+OCAML_TARGETS=()
+if [[ "${#PKGS[@]}" -gt 0 ]]; then
+  has_rules=0
+  for pkg in "${PKGS[@]}"; do
+    OCAML_TARGETS+=("test/${pkg}")
+    [[ "$pkg" == "rules" ]] && has_rules=1
+  done
+  if [[ "$QUICK" -eq 1 && "$has_rules" -eq 0 ]]; then
+    OCAML_TARGETS+=("test/rules/boundaries")
   fi
-}
+elif [[ "$QUICK" -eq 1 ]]; then
+  OCAML_TARGETS+=("test/rules/boundaries")
+fi
 
-run_web_checks() {
-  cd "$ROOT_DIR/web"
+WEB_BUILD_BUNDLE=0
+if [[ "$QUICK" -eq 0 && "${#PKGS[@]}" -eq 0 ]]; then
+  WEB_BUILD_BUNDLE=1
+fi
+
+export VERIFY_TMPDIR DUNE_RETRY_SLEEP DUNE_LOCK_PATTERN
+export -f run_dune
+
+step "5 & 6. Running OCaml tests and Web frontend verification in parallel"
+if [[ "${#OCAML_TARGETS[@]}" -gt 0 ]]; then
+  python3 -c "$PGRP_LAUNCHER" bash -euo pipefail -c 'run_dune runtest "$@"' _ "${OCAML_TARGETS[@]}" >"$OCAML_LOG" 2>&1 &
+else
+  python3 -c "$PGRP_LAUNCHER" bash -euo pipefail -c 'run_dune runtest' >"$OCAML_LOG" 2>&1 &
+fi
+OCAML_PID=$!
+
+python3 -c "$PGRP_LAUNCHER" bash -euo pipefail -c '
+  cd "$1"
   if [[ ! -d node_modules ]]; then
     npm ci --prefer-offline || npm ci
   fi
   npm run typecheck
   npm test
-  if [[ "$QUICK" -eq 0 && "${#PKGS[@]}" -eq 0 ]]; then
+  if [[ "$2" -eq 1 ]]; then
     # Typecheck already passed above; run Vite bundle directly instead of a second tsc pass.
     npm run build:bundle
   fi
-}
-
-step "5 & 6. Running OCaml tests and Web frontend verification in parallel"
-run_ocaml_tests >"$OCAML_LOG" 2>&1 &
-OCAML_PID=$!
-run_web_checks >"$WEB_LOG" 2>&1 &
+' _ "$ROOT_DIR/web" "$WEB_BUILD_BUNDLE" >"$WEB_LOG" 2>&1 &
 WEB_PID=$!
 
 OCAML_RC=0

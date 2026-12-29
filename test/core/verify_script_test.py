@@ -73,6 +73,8 @@ class VerifyScriptTest(unittest.TestCase):
             "FAIL: blocker test failed (deadlock check)",
             "FAIL: timed out waiting for lock on test database",
             "Error: permission denied: _build/.lock",
+            'FAIL: expected "Another instance of dune is already running"',
+            'FAIL: expected "A running dune (pid: 99) instance has locked the build directory"',
         ):
             with self.subTest(msg=msg):
                 opam = f"""#!/usr/bin/env bash
@@ -221,6 +223,7 @@ exit 0
             stderr=subprocess.PIPE,
             text=True,
         )
+        grandchild_pid: int | None = None
         try:
             deadline = time.monotonic() + 5.0
             while not pid_file.exists() or not pid_file.read_text(encoding="utf-8").strip():
@@ -229,29 +232,32 @@ exit 0
             grandchild_pid = int(pid_file.read_text(encoding="utf-8").strip())
             proc.send_signal(signal.SIGTERM)
             proc.communicate(timeout=5)
+            self.assertEqual(proc.returncode, 143)
+            self.assertEqual(list(work_tmp.iterdir()), [])
+            # Wait briefly for kernel to reap terminated grandchild
+            deadline = time.monotonic() + 2.0
+            alive = True
+            while time.monotonic() < deadline:
+                try:
+                    os.kill(grandchild_pid, 0)
+                except ProcessLookupError:
+                    alive = False
+                    break
+                time.sleep(0.05)
+            self.assertFalse(alive, f"grandchild PID {grandchild_pid} survived SIGTERM")
         finally:
             if proc.poll() is None:
                 proc.kill()
                 proc.wait()
-
-        self.assertEqual(proc.returncode, 143)
-        self.assertEqual(list(work_tmp.iterdir()), [])
-        # Wait briefly for kernel to reap terminated grandchild
-        deadline = time.monotonic() + 2.0
-        alive = True
-        while time.monotonic() < deadline:
-            try:
-                os.kill(grandchild_pid, 0)
-            except ProcessLookupError:
-                alive = False
-                break
-            time.sleep(0.05)
-        if alive:
-            try:
-                os.kill(grandchild_pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-        self.assertFalse(alive, f"grandchild PID {grandchild_pid} survived SIGTERM")
+            if grandchild_pid is None and pid_file.exists():
+                raw_pid = pid_file.read_text(encoding="utf-8").strip()
+                if raw_pid.isdigit():
+                    grandchild_pid = int(raw_pid)
+            if grandchild_pid is not None:
+                try:
+                    os.kill(grandchild_pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
 
 
 if __name__ == "__main__":
