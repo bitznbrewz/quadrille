@@ -4111,6 +4111,26 @@ let%test_unit "padded raw extra_defs lookup and fallback partner_with cache stay
       oracle_text = "Vigilance (Not Partner with anything)"
     }
   in
-  assert (List.is_empty (Dsl.lookup reminder_only).triggers)
+  assert (List.is_empty (Dsl.lookup reminder_only).triggers);
+  (* Same name and same oracle_text with different effect_spec must not return stale cached def *)
+  let spec_a =
+    mk_oracle
+      ~name:"Cache Spec Discriminator"
+      ~mana_cost:(Card.Mana_cost.make ~generic:2 [ U ])
+      ~types:[ Sorcery ]
+      ~effect_spec:Vanilla_creature
+      ()
+  in
+  let spec_b = { spec_a with effect_spec = Draw_cards 2 } in
+  let def_a = Dsl.lookup spec_a in
+  let def_b = Dsl.lookup spec_b in
+  assert (
+    match def_a.spell with
+    | Resolve (Core Nop) -> true
+    | _ -> false);
+  assert (
+    match def_b.spell with
+    | Resolve (Core (Draw (Controller, Const 2))) -> true
+    | _ -> false)
 ;;
 ;;

@@ -379,39 +379,30 @@ let resolve ?extra_defs (oracle : Card.Oracle_card.t) : Resolution.t =
      | None -> Fallback (fallback_def oracle))
 ;;
 
-(* Domain-local two-generation memoization for non-exact-builtin lookups with empty
+(* Lock-free direct-mapped memoization for non-exact-builtin lookups with empty
    [extra_defs] and standard rules. [lookup] is a pure function of
-   [(name, oracle_text, effect_spec)]; these tables are domain-local and never iterated,
-   so generational rotation preserves thread safety and strict determinism without
-   whole-cache thrashing. *)
+   [(name, oracle_text, effect_spec)]. Each fixed slot holds an immutable
+   [fallback_cache_entry option] behind [Stdlib.Atomic.t], so reads and updates are
+   safe under both OCaml 5 domains and same-domain systhreads without locks,
+   resizing, whole-cache clearing, or table iteration. *)
 type fallback_cache_entry =
-  { cached_text : string
+  { cached_name : string
+  ; cached_text : string
   ; cached_spec : Card.Effect_spec.t
   ; cached_def : Card_def.t
   }
 
-type fallback_cache =
-  { mutable curr : fallback_cache_entry String.Table.t
-  ; mutable prev : fallback_cache_entry String.Table.t
-  }
+let default_lookup_cache_slots = 4096
+let default_lookup_cache_mask = default_lookup_cache_slots - 1
 
-let default_lookup_cache_gen_limit = 2048
-
-let make_fallback_cache () =
-  { curr = String.Table.create ~size:256 ()
-  ; prev = String.Table.create ~size:16 ()
-  }
-;;
-
-(* Each domain constructs its own fresh, unshared [fallback_cache] (no [split_from_parent]),
-   so accesses via [DLS.get] are strictly domain-local and race-free. *)
-let default_lookup_cache_key : fallback_cache Stdlib.Domain.DLS.key =
-  (Stdlib.Domain.DLS.new_key [@alert "-unsafe_multidomain"]) make_fallback_cache
+let default_lookup_cache : fallback_cache_entry option Stdlib.Atomic.t array =
+  Array.init default_lookup_cache_slots ~f:(fun _ -> Stdlib.Atomic.make None)
 ;;
 
 let entry_matches (oracle : Card.Oracle_card.t) (entry : fallback_cache_entry) =
-  (phys_equal oracle.oracle_text entry.cached_text
-   || String.equal oracle.oracle_text entry.cached_text)
+  (phys_equal oracle.name entry.cached_name || String.equal oracle.name entry.cached_name)
+  && (phys_equal oracle.oracle_text entry.cached_text
+      || String.equal oracle.oracle_text entry.cached_text)
   && (phys_equal oracle.effect_spec entry.cached_spec
       || Card.Effect_spec.equal oracle.effect_spec entry.cached_spec)
 ;;
@@ -429,37 +420,21 @@ let lookup_default (oracle : Card.Oracle_card.t) =
   match Hashtbl.find lookup_exact_registry oracle.name with
   | Some def -> def
   | None ->
-    let cache =
-      (Stdlib.Domain.DLS.get [@alert "-unsafe_multidomain"]) default_lookup_cache_key
-    in
-    (match Hashtbl.find cache.curr oracle.name with
+    let slot = String.hash oracle.name land default_lookup_cache_mask in
+    let cell = default_lookup_cache.(slot) in
+    (match Stdlib.Atomic.get cell with
      | Some entry when entry_matches oracle entry -> entry.cached_def
      | _ ->
-       (match Hashtbl.find cache.prev oracle.name with
-        | Some entry when entry_matches oracle entry ->
-          if (not (Hashtbl.mem cache.curr oracle.name))
-             && Hashtbl.length cache.curr >= default_lookup_cache_gen_limit
-          then (
-            cache.prev <- cache.curr;
-            cache.curr <- String.Table.create ~size:256 ());
-          Hashtbl.set cache.curr ~key:oracle.name ~data:entry;
-          entry.cached_def
-        | _ ->
-          let def = lookup_default_uncached oracle in
-          if (not (Hashtbl.mem cache.curr oracle.name))
-             && Hashtbl.length cache.curr >= default_lookup_cache_gen_limit
-          then (
-            cache.prev <- cache.curr;
-            cache.curr <- String.Table.create ~size:256 ());
-          Hashtbl.set
-            cache.curr
-            ~key:oracle.name
-            ~data:
-              { cached_text = oracle.oracle_text
-              ; cached_spec = oracle.effect_spec
-              ; cached_def = def
-              };
-          def))
+       let def = lookup_default_uncached oracle in
+       Stdlib.Atomic.set
+         cell
+         (Some
+            { cached_name = oracle.name
+            ; cached_text = oracle.oracle_text
+            ; cached_spec = oracle.effect_spec
+            ; cached_def = def
+            });
+       def)
 ;;
 
 (* Gameplay also looks up generated objects and alternate faces. These are
