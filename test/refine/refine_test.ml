@@ -376,6 +376,80 @@ let%expect_test "Session_store persistence, immutable revisions, and ID sanitiza
     |}]
 ;;
 
+let with_session_to_save ~f =
+  let store_dir =
+    Core_unix.mkdtemp (Filename.concat Filename.temp_dir_name "refine-save")
+  in
+  Exn.protect
+    ~finally:(fun () ->
+      List.iter (Sys_unix.ls_dir store_dir) ~f:(fun name ->
+        Core_unix.remove (Filename.concat store_dir name));
+      Core_unix.rmdir store_dir)
+    ~f:(fun () ->
+      let decklist = load_prosper () in
+      let session =
+        Refine.Session_store.create_session
+          ~store_dir
+          ~id:"prosper"
+          ~decklist
+          ~target_bracket:Bracket_2
+          ()
+        |> Result.ok_or_failwith
+      in
+      let path = Filename.concat store_dir (session.id ^ ".json") in
+      Core_unix.unlink path;
+      f ~store_dir ~path ~decklist session)
+;;
+
+let%test_unit "Session_store.save atomically compacts a pretty session without data loss" =
+  let module Session = Refine.Types.Session in
+  let module Store = Refine.Session_store in
+  with_session_to_save ~f:(fun ~store_dir ~path ~decklist session ->
+    let report =
+      Refine.Evaluator.run_stage_0
+        ~catalog:(Catalog.empty ())
+        ~target_bracket:Bracket_2
+        decklist
+    in
+    let report =
+      { report with
+        bracket = { report.bracket with power_score = Float.nan }
+      ; catalog_audit = { report.catalog_audit with coverage_rate = Float.infinity }
+      ; dsl_coverage = { report.dsl_coverage with coverage_ratio = Float.neg_infinity }
+      }
+    in
+    let first = Session.current_revision session in
+    let next =
+      { first with version = 1; note = "A \"quote\"\n→"; stage_0 = Some report }
+    in
+    let json =
+      Session.yojson_of_t
+        { session with current_version = 1; revisions = [ first; next ] }
+    in
+    let pretty = Yojson.Safe.pretty_to_string json ^ "\n" in
+    Out_channel.write_all path ~data:pretty;
+    let mode = (Core_unix.stat path).st_perm in
+    let load () = Store.load ~store_dir ~id:session.id |> Result.ok_or_failwith in
+    In_channel.with_file path ~f:(fun old_reader ->
+      Store.save ~store_dir (load ()) |> Result.ok_or_failwith;
+      [%test_eq: string] pretty (In_channel.input_all old_reader));
+    [%test_eq: int] mode (Core_unix.stat path).st_perm;
+    let compact = Yojson.Safe.to_string json in
+    [%test_eq: string] (compact ^ "\n") (In_channel.read_all path);
+    [%test_eq: string] compact (Yojson.Safe.to_string (Session.yojson_of_t (load ()))))
+;;
+
+let%test_unit "Session_store.save cleans up its temporary file on a failed rename" =
+  with_session_to_save ~f:(fun ~store_dir ~path ~decklist:_ session ->
+    Core_unix.mkdir path;
+    (match Refine.Session_store.save ~store_dir session with
+     | Ok () -> failwith "Replaced a directory with a file"
+     | Error msg ->
+       assert (String.is_prefix msg ~prefix:"Failed to save session prosper: "));
+    assert (Sys_unix.is_directory_exn path);
+    [%test_eq: string list] [ Filename.basename path ] (Sys_unix.ls_dir store_dir))
+;;
+
 let%expect_test "H1/H4/M2/M6: Colorless commander, off-color basics, MDFC normalization, extra turns, combos, and in-place CRN" =
   let catalog = load_catalog () in
   let prosper = load_prosper () in

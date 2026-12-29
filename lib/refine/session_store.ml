@@ -97,8 +97,8 @@ let save ~store_dir (session : Types.Session.t) =
       (next_random_int 0x3fffffff)
   in
   try
-    let data = Types.Session.yojson_of_t session |> Yojson.Safe.pretty_to_string in
-    Out_channel.write_all tmp ~data:(data ^ "\n");
+    let json = Types.Session.yojson_of_t session in
+    Out_channel.with_file tmp ~f:(fun oc -> Yojson.Safe.to_channel ~suf:"\n" oc json);
     Core_unix.rename ~src:tmp ~dst:path;
     Ok ()
   with
