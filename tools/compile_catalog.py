@@ -36,6 +36,7 @@ import http.client
 import json
 import os
 import re
+import select
 import ssl
 import sys
 import threading
@@ -728,6 +729,7 @@ def deterministic_abilities(card_json: dict[str, Any]) -> tuple[list[dict[str, A
     if (
         "Creature" in card_types
         and "Land" not in card_types
+        and "//" not in type_line
         and "//" not in oracle
         and not card_json.get("card_faces")
     ):
@@ -788,7 +790,7 @@ def extract_json_object(text: str) -> dict[str, Any]:
     start = text.find("{")
     end = text.rfind("}")
     if start == -1 or end == -1 or end < start:
-        raise ValueError(f"No JSON object found in model response: {text[:200]!r}")
+        raise ValueError("No JSON object found in model response")
     return json.loads(text[start : end + 1])
 
 
@@ -843,6 +845,19 @@ FRENCH_VANILLA_KEYWORDS = frozenset({
 })
 
 _THREAD_LOCAL_HTTP = threading.local()
+_OPEN_CONNECTIONS_LOCK = threading.Lock()
+_OPEN_CONNECTIONS: set[http.client.HTTPConnection] = set()
+
+
+def _discard_connection(conn: http.client.HTTPConnection | None) -> None:
+    if conn is None:
+        return
+    with _OPEN_CONNECTIONS_LOCK:
+        _OPEN_CONNECTIONS.discard(conn)
+    try:
+        conn.close()
+    except OSError:
+        pass
 
 
 def close_thread_connection() -> None:
@@ -850,11 +865,54 @@ def close_thread_connection() -> None:
     conn = getattr(_THREAD_LOCAL_HTTP, "conn", None)
     _THREAD_LOCAL_HTTP.conn = None
     _THREAD_LOCAL_HTTP.key = None
-    if conn is not None:
+    _discard_connection(conn)
+
+
+def close_all_connections() -> None:
+    """Close all pooled HTTP(S) connections across worker threads."""
+    close_thread_connection()
+    with _OPEN_CONNECTIONS_LOCK:
+        conns = list(_OPEN_CONNECTIONS)
+        _OPEN_CONNECTIONS.clear()
+    for conn in conns:
         try:
             conn.close()
         except OSError:
             pass
+
+
+def _path_fingerprint(path_str: str | None) -> tuple[str | None, int | None, int | None]:
+    if not path_str:
+        return None, None, None
+    try:
+        st = os.stat(path_str)
+        return path_str, st.st_mtime_ns, st.st_size
+    except OSError:
+        return path_str, None, None
+
+
+def _is_connection_idle_healthy(conn: http.client.HTTPConnection) -> bool:
+    """Return True only if an idle keep-alive socket has no pending EOF/close/error."""
+    sock = conn.sock
+    if sock is None:
+        return False
+    try:
+        if isinstance(sock, ssl.SSLSocket) and sock.pending() > 0:
+            return False
+        readable, _, errored = select.select([sock], [], [sock], 0.0)
+        return not readable and not errored
+    except (OSError, ValueError):
+        return False
+
+
+def _contains_secret(obj: Any, secret: str) -> bool:
+    if isinstance(obj, str):
+        return secret in obj
+    if isinstance(obj, dict):
+        return any(_contains_secret(k, secret) or _contains_secret(v, secret) for k, v in obj.items())
+    if isinstance(obj, list):
+        return any(_contains_secret(item, secret) for item in obj)
+    return False
 
 
 def _open_model_connection(
@@ -870,8 +928,19 @@ def _open_model_connection(
 
 
 def post_model_json(base_url: str, api_key: str | None, timeout: float, payload: dict[str, Any]) -> dict[str, Any]:
+    """POST JSON to the validated model endpoint with thread-local keep-alive reuse.
+
+    Pooling is disabled whenever SSLKEYLOGFILE is set. Replacing a CA bundle
+    in-place inside SSL_CERT_DIR without changing the directory's metadata
+    requires calling close_all_connections() to force fresh TLS contexts.
+    """
     scheme, host, port, path = model_endpoint(base_url, api_key)
-    headers = {"Content-Type": "application/json", "Connection": "keep-alive"}
+    keylog = os.environ.get("SSLKEYLOGFILE") if scheme == "https" else None
+    allow_pool = not bool(keylog)
+    headers = {
+        "Content-Type": "application/json",
+        "Connection": "keep-alive" if allow_pool else "close",
+    }
     # Add credentials only on the verified TLS branch.
     if scheme == "https" and api_key is not None:
         headers["Authorization"] = f"Bearer {api_key}"
@@ -881,55 +950,66 @@ def post_model_json(base_url: str, api_key: str | None, timeout: float, payload:
         host,
         port,
         timeout,
-        os.environ.get("SSL_CERT_FILE") if scheme == "https" else None,
-        os.environ.get("SSL_CERT_DIR") if scheme == "https" else None,
+        _path_fingerprint(os.environ.get("SSL_CERT_FILE")) if scheme == "https" else None,
+        _path_fingerprint(os.environ.get("SSL_CERT_DIR")) if scheme == "https" else None,
+        keylog,
     )
 
-    reused = getattr(_THREAD_LOCAL_HTTP, "conn", None) is not None and getattr(_THREAD_LOCAL_HTTP, "key", None) == conn_key
-    for attempt in range(2):
-        if attempt == 0 and reused:
-            conn = _THREAD_LOCAL_HTTP.conn
-        else:
-            close_thread_connection()
-            conn = _open_model_connection(scheme, host, port, timeout)
-            reused = False
-        try:
-            conn.request("POST", path, body=body, headers=headers)
-            response = conn.getresponse()
-            try:
-                if not 200 <= response.status < 300:
-                    close_thread_connection()
-                    conn.close()
-                    raise ValueError(f"Model returned HTTP {response.status}")
-                raw = response.read()
-                keep_open = not response.will_close
-            finally:
-                response.close()
-        except (OSError, http.client.HTTPException):
-            close_thread_connection()
-            try:
-                conn.close()
-            except OSError:
-                pass
-            if reused and attempt == 0:
-                reused = False
-                continue
-            raise ValueError("Model connection or certificate verification failed") from None
+    # Check cached connection health BEFORE sending any bytes. Never retry a POST
+    # after bytes may have been transmitted to avoid duplicating paid inference.
+    cached_conn = getattr(_THREAD_LOCAL_HTTP, "conn", None)
+    cached_key = getattr(_THREAD_LOCAL_HTTP, "key", None)
+    if allow_pool and cached_conn is not None and cached_key == conn_key and _is_connection_idle_healthy(cached_conn):
+        conn = cached_conn
+        _THREAD_LOCAL_HTTP.conn = None
+        _THREAD_LOCAL_HTTP.key = None
+        with _OPEN_CONNECTIONS_LOCK:
+            _OPEN_CONNECTIONS.discard(conn)
+    else:
+        close_thread_connection()
+        conn = _open_model_connection(scheme, host, port, timeout)
 
-        if keep_open:
-            _THREAD_LOCAL_HTTP.conn = conn
-            _THREAD_LOCAL_HTTP.key = conn_key
-        else:
-            close_thread_connection()
-            try:
-                conn.close()
-            except OSError:
-                pass
-        break
+    try:
+        conn.request("POST", path, body=body, headers=headers)
+        response = conn.getresponse()
+        try:
+            status = response.status
+            if not 200 <= status < 300:
+                raw = b""
+                keep_open = False
+            else:
+                raw = response.read()
+                keep_open = allow_pool and not response.will_close
+        finally:
+            response.close()
+    except (OSError, http.client.HTTPException):
+        _discard_connection(conn)
+        raise ValueError("Model connection or certificate verification failed") from None
+
+    if not 200 <= status < 300:
+        _discard_connection(conn)
+        raise ValueError(f"Model returned HTTP {status}")
 
     if api_key and api_key.encode() in raw:
+        _discard_connection(conn)
         raise ValueError("Model endpoint echoed a credential")
-    return json.loads(raw)
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        _discard_connection(conn)
+        raise ValueError("Model returned invalid JSON") from None
+    if api_key and _contains_secret(data, api_key):
+        _discard_connection(conn)
+        raise ValueError("Model endpoint echoed a credential")
+
+    if keep_open:
+        _THREAD_LOCAL_HTTP.conn = conn
+        _THREAD_LOCAL_HTTP.key = conn_key
+        with _OPEN_CONNECTIONS_LOCK:
+            _OPEN_CONNECTIONS.add(conn)
+    else:
+        _discard_connection(conn)
+    return data
 
 
 def classify_with_llm(
@@ -1285,30 +1365,33 @@ def process_card(
 def run_benchmark(args: argparse.Namespace) -> int:
     t0 = time.perf_counter()
     results = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=args.concurrency) as ex:
-        futs = [
-            (
-                card,
-                expected_kinds,
-                ex.submit(
-                    process_card,
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=args.concurrency) as ex:
+            futs = [
+                (
                     card,
-                    rules_only=args.rules_only,
-                    base_url=args.base_url,
-                    model=args.model,
-                    api_key=args.api_key,
-                    timeout=args.timeout,
-                    max_tokens=args.max_tokens,
-                    reasoning_effort=args.reasoning_effort,
-                ),
-            )
-            for card, expected_kinds in BENCHMARK_CARDS
-        ]
-        for card, expected_kinds, fut in futs:
-            sexp, abilities, toks, err = fut.result()
-            got_kinds = {str(a.get("kind", "")).lower() for a in abilities}
-            hit = expected_kinds.issubset(got_kinds) and err is None
-            results.append((card["name"], expected_kinds, got_kinds, toks, err, hit, sexp))
+                    expected_kinds,
+                    ex.submit(
+                        process_card,
+                        card,
+                        rules_only=args.rules_only,
+                        base_url=args.base_url,
+                        model=args.model,
+                        api_key=args.api_key,
+                        timeout=args.timeout,
+                        max_tokens=args.max_tokens,
+                        reasoning_effort=args.reasoning_effort,
+                    ),
+                )
+                for card, expected_kinds in BENCHMARK_CARDS
+            ]
+            for card, expected_kinds, fut in futs:
+                sexp, abilities, toks, err = fut.result()
+                got_kinds = {str(a.get("kind", "")).lower() for a in abilities}
+                hit = expected_kinds.issubset(got_kinds) and err is None
+                results.append((card["name"], expected_kinds, got_kinds, toks, err, hit, sexp))
+    finally:
+        close_all_connections()
 
     elapsed = time.perf_counter() - t0
     total_toks = sum(r[3] for r in results)
@@ -1556,6 +1639,7 @@ def main() -> int:
                         flush=True,
                     )
     finally:
+        close_all_connections()
         if out_fh is not None:
             out_fh.close()
 

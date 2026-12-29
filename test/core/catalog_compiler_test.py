@@ -2,10 +2,11 @@
 
 import contextlib
 import hashlib
+import http.client
 import http.server
 import io
 import json
-import socket
+import os
 import socketserver
 import sys
 import tempfile
@@ -694,14 +695,18 @@ class CatalogCompilerTest(unittest.TestCase):
             {"name": "Eldrazi", "type_line": "Creature — Eldrazi", "oracle_text": "Annihilator 2"},
             {"name": "Land Creature", "type_line": "Land Creature — Forest Dryad", "oracle_text": "Flying"},
             {"name": "DFC", "type_line": "Creature // Creature", "oracle_text": "Flying\n//\nDraw a card."},
+            {"name": "Combined Type Line", "type_line": "Creature // Sorcery", "oracle_text": "Flying"},
+            {"name": "Nested Parens", "type_line": "Creature — Elf", "oracle_text": "Flying (outer (inner) text)"},
             {"name": "Trigger", "type_line": "Creature — Elf", "oracle_text": "Flying\nWhen this creature enters, draw a card."},
         ):
             with self.subTest(keep_llm=card["name"]):
                 _, needs_llm = compiler.deterministic_abilities(card)
                 self.assertTrue(needs_llm)
 
-    def test_post_model_json_reuses_keep_alive_connection_and_recovers_on_stale_socket(self):
-        accepted_sockets = []
+    def test_post_model_json_reuses_keep_alive_connection_and_recovers_on_idle_close(self):
+        accepted_count = 0
+        request_count = 0
+        closed_after_second = threading.Event()
 
         class KeepAliveHandler(http.server.BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
@@ -710,6 +715,8 @@ class CatalogCompilerTest(unittest.TestCase):
                 pass
 
             def do_POST(self):
+                nonlocal request_count
+                request_count += 1
                 length = int(self.headers.get("Content-Length", "0"))
                 self.rfile.read(length)
                 data = json.dumps({"choices": [{"message": {"content": '{"abilities":[]}'}}]}).encode()
@@ -718,6 +725,14 @@ class CatalogCompilerTest(unittest.TestCase):
                 self.send_header("Connection", "keep-alive")
                 self.end_headers()
                 self.wfile.write(data)
+                if request_count == 2:
+                    # Simulate server idle-closing socket after sending response with keep-alive header.
+                    self.close_connection = True
+
+            def finish(self):
+                super().finish()
+                if request_count == 2:
+                    closed_after_second.set()
 
         class TrackingServer(http.server.ThreadingHTTPServer):
             def server_bind(self):
@@ -727,11 +742,11 @@ class CatalogCompilerTest(unittest.TestCase):
                 self.server_port = port
 
             def get_request(self):
-                sock, addr = super().get_request()
-                accepted_sockets.append(sock)
-                return sock, addr
+                nonlocal accepted_count
+                accepted_count += 1
+                return super().get_request()
 
-        compiler.close_thread_connection()
+        compiler.close_all_connections()
         with TrackingServer(("127.0.0.1", 0), KeepAliveHandler) as server:
             thread = threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True)
             thread.start()
@@ -741,17 +756,145 @@ class CatalogCompilerTest(unittest.TestCase):
                 for _ in range(2):
                     res = compiler.post_model_json(url, None, 5.0, {"messages": []})
                     self.assertIn("choices", res)
-                self.assertEqual(len(accepted_sockets), 1)
-                # Simulate server-side idle close; next call transparently reconnects once.
-                accepted_sockets[0].shutdown(socket.SHUT_RDWR)
-                accepted_sockets[0].close()
+                self.assertEqual(accepted_count, 1)
+                self.assertTrue(closed_after_second.wait(timeout=2.0))
+                # Pre-send liveness probe detects server FIN and opens a fresh socket without retrying POST.
                 res = compiler.post_model_json(url, None, 5.0, {"messages": []})
                 self.assertIn("choices", res)
-                self.assertEqual(len(accepted_sockets), 2)
+                self.assertEqual(accepted_count, 2)
+                self.assertEqual(request_count, 3)
             finally:
-                compiler.close_thread_connection()
+                compiler.close_all_connections()
                 server.shutdown()
                 thread.join()
+
+    def test_post_model_json_never_retries_post_on_timeout_or_incomplete_read(self):
+        for failure in (
+            TimeoutError("timed out"),
+            http.client.IncompleteRead(b'{"choices":'),
+            http.client.RemoteDisconnected("closed mid-response"),
+        ):
+            with self.subTest(failure=type(failure).__name__):
+                compiler.close_all_connections()
+                calls = {"requests": 0, "opened": 0, "closed": 0}
+
+                class FakeResp:
+                    def __init__(self, fail_read=False):
+                        self.status = 200
+                        self.will_close = False
+                        self._fail_read = fail_read
+
+                    def read(self):
+                        if self._fail_read:
+                            raise failure
+                        return b'{"choices":[{"message":{"content":"{\\"abilities\\":[]}"}}]}'
+
+                    def close(self):
+                        pass
+
+                class FakeConn:
+                    def __init__(self):
+                        self.sock = object()
+
+                    def request(self, *_args, **_kwargs):
+                        calls["requests"] += 1
+
+                    def getresponse(self):
+                        if calls["requests"] == 1:
+                            return FakeResp(fail_read=False)
+                        if isinstance(failure, http.client.IncompleteRead):
+                            return FakeResp(fail_read=True)
+                        raise failure
+
+                    def close(self):
+                        calls["closed"] += 1
+                        self.sock = None
+
+                def opener(*_args, **_kwargs):
+                    calls["opened"] += 1
+                    return FakeConn()
+
+                with mock.patch.object(compiler, "_open_model_connection", side_effect=opener), \
+                        mock.patch.object(compiler, "_is_connection_idle_healthy", return_value=True):
+                    compiler.post_model_json("http://127.0.0.1:18655/v1", None, 5.0, {"messages": []})
+                    self.assertEqual(calls["requests"], 1)
+                    with self.assertRaisesRegex(ValueError, "connection or certificate"):
+                        compiler.post_model_json("http://127.0.0.1:18655/v1", None, 5.0, {"messages": []})
+                    # Exactly 1 POST for the failed call (total 2), never retried!
+                    self.assertEqual(calls["requests"], 2)
+                    self.assertEqual(calls["opened"], 1)
+                    self.assertEqual(calls["closed"], 1)
+                    self.assertIsNone(getattr(compiler._THREAD_LOCAL_HTTP, "conn", None))
+
+    def test_post_model_json_rejects_escaped_credential_echo_and_sslkeylogfile_pooling(self):
+        secret = "secret_token_123"
+        # JSON-escaped version of secret ("s" -> \u0073) bypasses raw-bytes check but not decoded check.
+        escaped = "\\u0073" + secret[1:]
+        escaped_body = f'{{"choices":[{{"message":{{"content":"{escaped}"}}}}]}}'.encode()
+
+        class FakeConn:
+            def __init__(self, body, status=200):
+                self.sock = object()
+                self._body = body
+                self._status = status
+                self.closed = False
+
+            def request(self, *_args, **_kwargs):
+                pass
+
+            def getresponse(self):
+                conn = self
+
+                class Resp:
+                    status = conn._status
+                    will_close = False
+
+                    def read(self):
+                        return conn._body
+
+                    def close(self):
+                        pass
+
+                return Resp()
+
+            def close(self):
+                self.closed = True
+                self.sock = None
+
+        compiler.close_all_connections()
+        echo_conn = FakeConn(escaped_body)
+        with mock.patch.object(compiler, "_open_model_connection", return_value=echo_conn):
+            with self.assertRaisesRegex(ValueError, "echoed a credential"):
+                compiler.post_model_json("https://models.example.com/v1", secret, 5.0, {"messages": []})
+        self.assertTrue(echo_conn.closed)
+        self.assertIsNone(getattr(compiler._THREAD_LOCAL_HTTP, "conn", None))
+
+        # Non-2xx discards pooled connection
+        err_conn = FakeConn(b"bad", status=500)
+        with mock.patch.object(compiler, "_open_model_connection", return_value=err_conn):
+            with self.assertRaisesRegex(ValueError, "HTTP 500"):
+                compiler.post_model_json("https://models.example.com/v1", secret, 5.0, {"messages": []})
+        self.assertTrue(err_conn.closed)
+        self.assertIsNone(getattr(compiler._THREAD_LOCAL_HTTP, "conn", None))
+
+        # SSLKEYLOGFILE disables pooling so TLS debug session is never reused after unsetting.
+        ok_body = b'{"choices":[{"message":{"content":"{\\"abilities\\":[]}"}}]}'
+        conns = [FakeConn(ok_body), FakeConn(ok_body)]
+        with mock.patch.object(compiler, "_open_model_connection", side_effect=conns), \
+                mock.patch.object(compiler, "_is_connection_idle_healthy", return_value=True):
+            with mock.patch.dict(os.environ, {"SSLKEYLOGFILE": "/tmp/keylog.txt"}):
+                compiler.post_model_json("https://models.example.com/v1", secret, 5.0, {"messages": []})
+            self.assertTrue(conns[0].closed)
+            self.assertIsNone(getattr(compiler._THREAD_LOCAL_HTTP, "conn", None))
+            compiler.post_model_json("https://models.example.com/v1", secret, 5.0, {"messages": []})
+            self.assertFalse(conns[1].closed)
+        compiler.close_all_connections()
+        self.assertTrue(conns[1].closed)
+
+        # extract_json_object error never echoes untrusted response text
+        with self.assertRaises(ValueError) as ctx:
+            compiler.extract_json_object(f"not json {secret}")
+        self.assertNotIn(secret, str(ctx.exception))
 
 
 if __name__ == "__main__":
