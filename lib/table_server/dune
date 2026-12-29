@@ -5,6 +5,7 @@
   browser_origin
   private_token
   playtest_access
+  static_encoding
   card_compiler_fast_path
   card_compiler_ir
   rules_token

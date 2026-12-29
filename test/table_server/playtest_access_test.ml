@@ -138,6 +138,11 @@ let%test_unit "playtest access covers the whole host and requires the invited br
           rejected ~reason:"exactly one HTTPS" (fun () -> start ~allowed_origins ()))
     in
     let%bind server = start () in
+    let asset = "assets/ui-12345678.js" in
+    Core_unix.mkdir_p (Filename.concat dir "assets");
+    let%bind () = Writer.save (Filename.concat dir asset) ~contents:"script" in
+    let%bind () = Writer.save (Filename.concat dir (asset ^ ".br")) ~contents:"brotli" in
+    let accept = "accept-encoding", "br" in
     let%bind cookie =
       Monitor.protect
         ~finally:(fun () -> Quadrille_table_server.close server)
@@ -157,6 +162,7 @@ let%test_unit "playtest access covers the whole host and requires the invited br
               ~f:(fun path -> check server [] path 403)
           in
           let ws = [ "sec-websocket-key", "test"; "upgrade", "websocket" ] in
+          let%bind () = check server [ accept ] ("/" ^ asset) 403 in
           let%bind () = check server (right_origin :: ws) "/ws" 403 in
           let%bind () = check server ~meth:`POST [ bearer ] "/join" 403 in
           let%bind () =
@@ -193,6 +199,10 @@ let%test_unit "playtest access covers the whole host and requires the invited br
               "/api/health"
           in
           [%test_eq: int] 403 rejected_host;
+          let%bind status, headers, body = req server ~headers:[ cookie; accept ] ("/" ^ asset) in
+          [%test_eq: int * string] (200, "brotli") (status, body);
+          [%test_eq: string option] (Some "br") (Cohttp.Header.get headers "content-encoding");
+          [%test_eq: string option] (Some "Accept-Encoding") (Cohttp.Header.get headers "vary");
           let%bind () = check server [ cookie ] "/api/health" 200 in
           let%bind () = check server [ cookie ] "/api/bot-presets" 200 in
           let%bind () = check server (cookie :: ws) "/ws" 403 in

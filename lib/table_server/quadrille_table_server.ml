@@ -79,14 +79,44 @@ let static_relative_path url_path =
   | _ -> "index.html"
 ;;
 
-let static_file_exists ~static_dir relative_path =
+let static_file ~static_dir ~encodings relative_path =
   In_thread.run (fun () ->
-    try
-      let candidate = Filename.concat (Filename_unix.realpath static_dir) relative_path in
-      String.equal (Filename_unix.realpath candidate) candidate
-      && Poly.equal (Core_unix.stat candidate).st_kind Core_unix.S_REG
-    with
-    | _ -> false)
+    let checked_stat path =
+      try
+        if not (String.equal (Filename_unix.realpath path) path)
+        then None
+        else (
+          let stat = Core_unix.stat path in
+          Option.some_if (Poly.equal stat.st_kind Core_unix.S_REG) stat)
+      with
+      | _ -> None
+    in
+    let original =
+      let%bind.Option root = Option.try_with (fun () -> Filename_unix.realpath static_dir) in
+      let path = Filename.concat root relative_path in
+      let%map.Option stat = checked_stat path in
+      path, stat
+    in
+    match original with
+    | None -> `Missing
+    | Some (path, _) when Result.is_error (Core_unix.access path [ `Read ]) -> `Unreadable
+    | Some (path, original) ->
+      (* Never serve an orphan, symlink or older copy, even during a rebuild. *)
+      let sidecar suffix encoding =
+        let path = path ^ suffix in
+        match checked_stat path with
+        | Some stat
+          when Float.(stat.st_mtime >= original.st_mtime)
+               && Int64.(stat.st_size > 0L)
+               && Result.is_ok (Core_unix.access path [ `Read ]) ->
+          Some (`File (path, stat.st_size, Some encoding))
+        | _ -> None
+      in
+      List.find_map encodings ~f:(function
+        | `Br -> sidecar ".br" "br"
+        | `Gzip -> sidecar ".gz" "gzip"
+        | `Identity -> Some (`File (path, original.st_size, None)))
+      |> Option.value ~default:`Not_acceptable)
 ;;
 
 let is_hashed_asset relative_path =
@@ -140,18 +170,38 @@ let serve_static ~static_dir ~room_manager ~playtest req =
     in
     Cohttp_async.Server.respond_string ~headers:json_headers ~status:`OK payload)
   else (
-    let relative_path = static_relative_path url_path in
-    let candidate = Filename.concat static_dir relative_path in
-    let%bind exists = static_file_exists ~static_dir relative_path in
-    if exists
-    then Cohttp_async.Server.respond_with_file ~headers:(static_headers relative_path) candidate
-    else (
-      let index_path = Filename.concat static_dir "index.html" in
-      let headers = static_headers "index.html" in
-      match%bind static_file_exists ~static_dir "index.html" with
-      | true -> Cohttp_async.Server.respond_with_file ~headers index_path
-      | false ->
-        Cohttp_async.Server.respond_string ~headers ~status:`OK fallback_html))
+    let rec serve_file relative_path =
+      let headers = static_headers relative_path in
+      let headers, encodings =
+        match Filename.split_extension relative_path |> snd with
+        | Some ("js" | "css") when is_hashed_asset relative_path ->
+          ( Cohttp.Header.add headers "vary" "Accept-Encoding"
+          , Static_encoding.preferences (Cohttp.Request.headers req) )
+        | _ -> headers, [ `Identity ]
+      in
+      match%bind static_file ~static_dir ~encodings relative_path with
+      | `Missing when not (String.equal relative_path "index.html") -> serve_file "index.html"
+      | `Missing -> Cohttp_async.Server.respond_string ~headers ~status:`OK fallback_html
+      | `Unreadable ->
+        let headers = Cohttp.Header.replace headers "cache-control" "private, no-store" in
+        Cohttp_async.Server.respond ~headers `Not_found
+      | `Not_acceptable ->
+        let headers = Cohttp.Header.replace headers "cache-control" "private, no-store" in
+        Cohttp_async.Server.respond ~headers `Not_acceptable
+      | `File (path, size, encoding) ->
+        let headers =
+          Option.value_map
+            encoding
+            ~default:headers
+            ~f:(Cohttp.Header.add headers "content-encoding")
+        in
+        (match Cohttp.Request.meth req with
+         | `HEAD ->
+           let headers = Cohttp.Header.add headers "content-length" (Int64.to_string size) in
+           Cohttp_async.Server.respond ~headers `OK
+         | _ -> Cohttp_async.Server.respond_with_file ~headers path)
+    in
+    serve_file (static_relative_path url_path))
 ;;
 
 let check_origin = Browser_origin.check
