@@ -2570,9 +2570,10 @@ button.btn-hold:hover:not(:disabled) {
   flex: 1;
   overflow-y: auto;
   padding: 8px;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
+}
+
+.log-item:not(:first-child) {
+  margin-top: 4px;
 }
 
 .log-item {
