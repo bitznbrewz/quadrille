@@ -8,6 +8,19 @@ QUICK=0
 FMT_CHANGED=0
 FMT_FILES=()
 PKGS=()
+DUNE_RETRY_SLEEP="${VERIFY_DUNE_RETRY_SLEEP:-2}"
+
+validate_pkg() {
+  case "$1" in
+    core|goldfish|pod|refine|rules|table|table_server)
+      return 0
+      ;;
+    *)
+      echo "Invalid --pkg value: '$1' (expected one of: core, goldfish, pod, refine, rules, table, table_server)" >&2
+      exit 2
+      ;;
+  esac
+}
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -30,6 +43,7 @@ while [[ $# -gt 0 ]]; do
         echo "Option --pkg requires a package name argument (e.g. rules, pod, table)" >&2
         exit 2
       fi
+      validate_pkg "$2"
       PKGS+=("$2")
       shift
       ;;
@@ -46,8 +60,10 @@ Local-only verification runner for Quadrille.
                      HEAD plus untracked files). Modified legacy files are skipped
                      while `(formatting disabled)` is active in dune-project.
   --fmt-file <path>  Check ocamlformat on a specific .ml/.mli file (repeatable).
-  --pkg <pkg>        Scope `dune runtest` to `test/<pkg>` (repeatable; e.g.
-                     `--pkg rules --pkg table`) and skip web production bundle.
+  --pkg <pkg>        Scope `dune runtest` to `test/<pkg>` (repeatable; allowed:
+                     core, goldfish, pod, refine, rules, table, table_server) and
+                     skip web production bundle. When combined with `--quick`,
+                     `test/rules/boundaries` is also retained.
 EOF
       exit 0
       ;;
@@ -59,29 +75,70 @@ EOF
   shift
 done
 
+VERIFY_TMPDIR="$(mktemp -d)"
+OCAML_PID=""
+WEB_PID=""
+
+stop_workers() {
+  local pids=()
+  [[ -n "$OCAML_PID" ]] && pids+=("$OCAML_PID")
+  [[ -n "$WEB_PID" ]] && pids+=("$WEB_PID")
+  if [[ "${#pids[@]}" -gt 0 ]]; then
+    for pid in "${pids[@]}"; do
+      pkill -TERM -P "$pid" 2>/dev/null || true
+      kill -TERM "$pid" 2>/dev/null || true
+    done
+    for pid in "${pids[@]}"; do
+      wait "$pid" 2>/dev/null || true
+    done
+  fi
+}
+
+cleanup() {
+  rm -rf "$VERIFY_TMPDIR"
+}
+
+on_signal() {
+  local sig="$1"
+  trap - EXIT INT TERM
+  stop_workers
+  cleanup
+  if [[ "$sig" == "INT" ]]; then
+    exit 130
+  fi
+  exit 143
+}
+
+trap cleanup EXIT
+trap 'on_signal INT' INT
+trap 'on_signal TERM' TERM
+
 step() {
   printf '\n==> %s\n' "$1"
 }
 
+DUNE_LOCK_PATTERN='A running dune \(pid: [0-9]+\) instance has locked the build directory|Error: Server returned error: Build requests require a watch-mode server|waiting for lock|_build/\.lock|another instance of dune'
+
 run_dune() {
   local attempt=1
   local max_attempts=5
-  local err_log
-  err_log="$(mktemp)"
+  local dune_log
+  dune_log="$(mktemp "$VERIFY_TMPDIR/dune.XXXXXX")"
   while true; do
-    if opam exec --switch=oxcaml -- dune "$@" 2>"$err_log"; then
-      cat "$err_log" >&2
-      rm -f "$err_log"
+    local rc=0
+    opam exec --switch=oxcaml -- dune "$@" >"$dune_log" 2>&1 || rc=$?
+    if [[ "$rc" -eq 0 ]]; then
+      cat "$dune_log"
+      rm -f "$dune_log"
       return 0
     fi
-    local rc=$?
-    if [[ "$attempt" -lt "$max_attempts" ]] && grep -Eqi "lock|watch-mode server|another instance of dune" "$err_log"; then
-      echo "Dune build lock contention (attempt ${attempt}/${max_attempts}); retrying in 2s..." >&2
-      sleep 2
+    if [[ "$attempt" -lt "$max_attempts" ]] && grep -Eqi "$DUNE_LOCK_PATTERN" "$dune_log"; then
+      echo "Dune build lock contention (attempt ${attempt}/${max_attempts}); retrying in ${DUNE_RETRY_SLEEP}s..." >&2
+      sleep "$DUNE_RETRY_SLEEP"
       attempt=$((attempt + 1))
     else
-      cat "$err_log" >&2
-      rm -f "$err_log"
+      cat "$dune_log" >&2
+      rm -f "$dune_log"
       return "$rc"
     fi
   done
@@ -149,17 +206,30 @@ fi
 
 # Step 2 already built gen_wire_fixtures.exe, so web checks and OCaml tests are
 # independent and can overlap cleanly to reduce wall-clock verification time.
-VERIFY_TMPDIR="$(mktemp -d)"
-trap 'rm -rf "$VERIFY_TMPDIR"' EXIT
 OCAML_LOG="$VERIFY_TMPDIR/ocaml.log"
 WEB_LOG="$VERIFY_TMPDIR/web.log"
+
+if [[ "${#PKGS[@]}" -gt 0 && "$QUICK" -eq 1 ]]; then
+  OCAML_STEP_LABEL="5. Scoped OCaml tests (${PKGS[*]} + rules/boundaries)"
+elif [[ "${#PKGS[@]}" -gt 0 ]]; then
+  OCAML_STEP_LABEL="5. Scoped OCaml tests (${PKGS[*]})"
+elif [[ "$QUICK" -eq 0 ]]; then
+  OCAML_STEP_LABEL="5. OCaml test suite (dune runtest)"
+else
+  OCAML_STEP_LABEL="5. Rules engine AST & type boundaries (test/rules/boundaries)"
+fi
 
 run_ocaml_tests() {
   if [[ "${#PKGS[@]}" -gt 0 ]]; then
     local targets=()
+    local has_rules=0
     for pkg in "${PKGS[@]}"; do
       targets+=("test/${pkg}")
+      [[ "$pkg" == "rules" ]] && has_rules=1
     done
+    if [[ "$QUICK" -eq 1 && "$has_rules" -eq 0 ]]; then
+      targets+=("test/rules/boundaries")
+    fi
     run_dune runtest "${targets[@]}"
   elif [[ "$QUICK" -eq 0 ]]; then
     run_dune runtest
@@ -181,6 +251,7 @@ run_web_checks() {
   fi
 }
 
+step "5 & 6. Running OCaml tests and Web frontend verification in parallel"
 run_ocaml_tests >"$OCAML_LOG" 2>&1 &
 OCAML_PID=$!
 run_web_checks >"$WEB_LOG" 2>&1 &
@@ -189,15 +260,11 @@ WEB_PID=$!
 OCAML_RC=0
 WEB_RC=0
 wait "$OCAML_PID" || OCAML_RC=$?
+OCAML_PID=""
 wait "$WEB_PID" || WEB_RC=$?
+WEB_PID=""
 
-if [[ "${#PKGS[@]}" -gt 0 ]]; then
-  step "5. Scoped OCaml tests (${PKGS[*]})"
-elif [[ "$QUICK" -eq 0 ]]; then
-  step "5. OCaml test suite (dune runtest)"
-else
-  step "5. Rules engine AST & type boundaries (test/rules/boundaries)"
-fi
+step "$OCAML_STEP_LABEL"
 cat "$OCAML_LOG"
 
 step "6. Web frontend verification"
