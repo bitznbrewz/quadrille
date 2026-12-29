@@ -1443,16 +1443,19 @@ let has_active_static t ?eval ?controller (pred : Dsl.Static_def.t -> bool) =
       | _ -> false)
 ;;
 
+(* Prefilters for [iter_statics] must match its snapshot semantics regardless of
+   whether [eval] hits [t.eval_cache]; on a cache miss return [true] conservatively
+   so [iter_statics] always executes its exact [Map.find eval id] scan. *)
 let has_spell_rule t ~eval =
   match statics_summary_for t ~eval with
   | Some s -> s.has_cost_modifier || s.has_grant_cast_keyword
-  | None -> has_active_static t ~eval is_spell_rule_static
+  | None -> true
 ;;
 
 let has_grant_cast_keyword t ~eval =
   match statics_summary_for t ~eval with
   | Some s -> s.has_grant_cast_keyword
-  | None -> has_active_static t ~eval is_grant_cast_keyword_static
+  | None -> true
 ;;
 
 let has_krrik t ~eval seat =
@@ -1471,13 +1474,13 @@ let has_spend_as_any_color t ~eval seat =
 let has_activation_discount t ~eval =
   match statics_summary_for t ~eval with
   | Some s -> s.has_activation_discount
-  | None -> has_active_static t ~eval is_activation_discount_static
+  | None -> true
 ;;
 
 let has_library_top t ~eval =
   match statics_summary_for t ~eval with
   | Some s -> s.has_library_top
-  | None -> has_active_static t ~eval is_library_top_static
+  | None -> true
 ;;
 
 let has_paying_for_mana t ~eval =
