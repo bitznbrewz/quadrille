@@ -650,26 +650,21 @@ module Deed_tracker = struct
     | _ -> ()
   ;;
 
-  let advance t (events : event list) =
-    let rec drop_prefix n xs =
-      if n <= 0
-      then xs
-      else (
-        match xs with
-        | [] -> []
-        | _ :: tl -> drop_prefix (n - 1) tl)
-    in
-    let deeds_rev = ref [] in
-    let newly = drop_prefix t.processed_count events in
-    let count = ref 0 in
-    List.iter newly ~f:(fun ev ->
-      incr count;
-      process_event
-        t
-        ~emit:(fun _resolve_seq deed -> deeds_rev := deed :: !deeds_rev)
-        ev);
-    t.processed_count <- t.processed_count + !count;
-    t.max_seq, List.rev !deeds_rev
+  let advance_new t (events : event list) =
+    match events with
+    | [] -> []
+    | _ :: _ ->
+      let deeds_rev = ref [] in
+      let emit _resolve_seq deed = deeds_rev := deed :: !deeds_rev in
+      List.iter events ~f:(fun ev ->
+        process_event t ~emit ev;
+        t.processed_count <- t.processed_count + 1);
+      List.rev !deeds_rev
+  ;;
+
+  let advance t events =
+    let deeds = advance_new t (List.drop events t.processed_count) in
+    t.max_seq, deeds
   ;;
 end
 

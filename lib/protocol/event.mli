@@ -251,6 +251,13 @@ module Deed_tracker : sig
   type t
 
   val create : unit -> t
+
+  (** Consume only the next unprocessed events, in chronological order.
+      This also advances the prefix counted by [advance]. *)
+  val advance_new : t -> event list -> Table_talk.Public_deed.t list
+
+  (** Given the full chronological history, skip the processed prefix and
+      return the highest event sequence seen and any newly resolved deeds. *)
   val advance : t -> event list -> int * Table_talk.Public_deed.t list
 end
 

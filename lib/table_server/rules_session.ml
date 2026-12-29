@@ -211,7 +211,7 @@ type t =
   ; on_bots_changed : unit -> unit
   ; mutable on_persist_event : Persist_event.t -> unit
   ; mutable phase : Protocol.Rules_game_phase.t
-  ; mutable last_event_seq : int
+  ; mutable last_event_seq : P_ids.Event_seq.t
   ; mutable log_entries_rev : Log_entry.t list
   ; mutable next_log_id : int
   ; mutable next_decision_id : P_ids.Decision_id.t
@@ -326,12 +326,11 @@ let record_stack_names_from_engine t =
       ~data:item.card_name)
 ;;
 
+let last_event_seq_int t = P_ids.Event_seq.to_int t.last_event_seq
+
 let flush_events ?on_after_event_seq t : Log_entry.t list =
   record_stack_names_from_engine t;
-  let all_events = Cr_engine.events t.engine in
-  let new_events =
-    List.filter all_events ~f:(fun ev -> P_ids.Event_seq.to_int ev.seq > t.last_event_seq)
-  in
+  let new_events = Cr_engine.events_since t.engine ~after_seq:t.last_event_seq in
   let object_name id =
     Cr_engine.Inspect.find_object t.engine id
     |> Option.map ~f:(fun o ->
@@ -348,8 +347,7 @@ let flush_events ?on_after_event_seq t : Log_entry.t list =
   let seat_names = seat_name_fn t in
   let new_logs =
     List.filter_map new_events ~f:(fun ev ->
-      let ev_seq = P_ids.Event_seq.to_int ev.seq in
-      t.last_event_seq <- Int.max t.last_event_seq ev_seq;
+      t.last_event_seq <- ev.seq;
       (match ev.payload with
        | Spell_cast { stack_id; card_name; _ } ->
          Hashtbl.set
@@ -368,13 +366,13 @@ let flush_events ?on_after_event_seq t : Log_entry.t list =
           t.log_entries_rev <- entry :: t.log_entries_rev;
           Some entry
       in
-      Option.iter on_after_event_seq ~f:(fun f -> f ev_seq);
+      Option.iter on_after_event_seq ~f:(fun f -> f (last_event_seq_int t));
       entry_opt)
   in
   (* Reconcile tracked social deeds and turn-expired deals for bot agents.
      Track [deed_max_seq] strictly from actual deed sequence numbers so live vs restored
      [last_reconciled_seq] never depends on how events were batched into [flush_events]. *)
-  let _tracker_max_seq, deeds = P_event.Deed_tracker.advance t.deed_tracker all_events in
+  let deeds = P_event.Deed_tracker.advance_new t.deed_tracker new_events in
   let deed_max_seq =
     List.fold deeds ~init:0 ~f:(fun acc d -> Int.max acc (P_talk.Public_deed.seq d))
   in
@@ -863,7 +861,7 @@ let rec advance_loop t : unit Deferred.t =
                           ; turn_made = turn
                           ; expires_turn = turn + Int.max 1 duration_turns
                           ; status = P_talk.Deal_status.Active
-                          ; created_seq = t.last_event_seq
+                          ; created_seq = last_event_seq_int t
                           }
                         in
                         record_public_deal_in_session t deal
@@ -1289,7 +1287,7 @@ let create
           ; on_bots_changed
           ; on_persist_event
           ; phase = Protocol.Rules_game_phase.Active
-          ; last_event_seq = 0
+          ; last_event_seq = P_ids.Event_seq.zero
           ; log_entries_rev = []
           ; next_log_id = initial_log_id
           ; next_decision_id = P_ids.Decision_id.of_int 1
@@ -1967,7 +1965,7 @@ let public_rules_snapshot t : Public_rules_snapshot.t =
   in
   { owner_session = t
   ; version = t.version
-  ; last_event_seq = t.last_event_seq
+  ; last_event_seq = last_event_seq_int t
   ; engine_events_len = Cr_engine.Inspect.event_revision t.engine
   ; players
   ; raw_attackers
@@ -1990,7 +1988,7 @@ let project_rules_state
     | Some (s : Public_rules_snapshot.t) ->
       if (not (phys_equal s.owner_session t))
          || s.version <> t.version
-         || s.last_event_seq <> t.last_event_seq
+         || s.last_event_seq <> last_event_seq_int t
          || s.engine_events_len <> Cr_engine.Inspect.event_revision t.engine
       then
         invalid_arg
@@ -2396,7 +2394,7 @@ let add_chat_message t ~seat ~message : (unit, string) Result.t =
     else (
       let entry = append_chat_entry_internal t ~seat ~message:clean in
       let after_step_count = t.step_count in
-      let after_engine_event_seq = Some t.last_event_seq in
+      let after_engine_event_seq = Some (last_event_seq_int t) in
       t.chat_messages_rev
       <- { Persisted_state.Chat_message.after_step_count
          ; after_engine_event_seq
@@ -2532,7 +2530,7 @@ let replay_recorded_steps_into_session
   in
   let on_after_event_seq ev_seq = emit_chats_up_to_event_seq ev_seq in
   (* Note: [create] already flushed initial engine events (Game_started, etc.). *)
-  emit_chats_up_to_event_seq t.last_event_seq;
+  emit_chats_up_to_event_seq (last_event_seq_int t);
   emit_chats_at_step 0;
   let in_talk_window = ref false in
   (* Track open deal proposals while replaying persisted Talk_steps so restored
@@ -2573,7 +2571,7 @@ let replay_recorded_steps_into_session
               ; turn_made = turn
               ; expires_turn = turn + Int.max 1 duration_turns
               ; status = P_talk.Deal_status.Active
-              ; created_seq = t.last_event_seq
+              ; created_seq = last_event_seq_int t
               }
             in
             record_public_deal_in_session t deal)
@@ -2712,7 +2710,8 @@ let replay_recorded_steps_into_session
           Quadrille_pod.Replay_journal.engine_event_trace (Cr_engine.events t.engine)
         in
         let has_pending_future_chat =
-          Hashtbl.existsi chats_by_event_seq ~f:(fun ~key:k ~data:_ -> k > t.last_event_seq)
+          Hashtbl.existsi chats_by_event_seq ~f:(fun ~key:k ~data:_ ->
+            k > last_event_seq_int t)
         in
         let need_advance_to_snap =
           Option.is_none (Cr_engine.Inspect.pending_prompt t.engine)

@@ -26,6 +26,7 @@ val determinize_for_seat
   -> t
 
 val events : t -> Event.t list
+val events_since : t -> after_seq:Ids.Event_seq.t -> Event.t list
 val stats : t -> Engine_intf.Engine_stats.t
 
 val create

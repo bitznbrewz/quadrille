@@ -15,6 +15,10 @@ include Invariant.S with type t := t
     (off by default for batch benchmark throughput; enable in tests/dev). *)
 val set_check_invariants : t -> bool -> unit
 
+(** Events strictly after [after_seq], oldest first. Reads only the new
+    events and at most one older event. Use [Ids.Event_seq.zero] to start. *)
+val events_since : t -> after_seq:Ids.Event_seq.t -> Event.t list
+
 (** Firewall-safe hidden-information determinization for [observer]. Returns a
     fresh detached clone of [t] where every opponent's unrevealed hand, library,
     exile, and wishboard cards are overwritten strictly using [sample_opponent_cards]

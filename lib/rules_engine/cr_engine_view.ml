@@ -858,6 +858,15 @@ let project_for_seat t for_seat : View.Seat_view.t =
 
 let events t = List.rev t.events_rev
 
+let events_since t ~after_seq =
+  let rec collect acc = function
+    | (ev : Event.t) :: rest when Ids.Event_seq.(ev.seq > after_seq) ->
+      collect (ev :: acc) rest
+    | _ -> acc
+  in
+  collect [] t.events_rev
+;;
+
 let neutral_hidden_oracle : Card.Oracle_card.t =
   { name = "Hidden Card"
   ; mana_cost = Card.Mana_cost.make ~generic:3 []

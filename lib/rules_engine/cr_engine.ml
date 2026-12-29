@@ -1112,6 +1112,7 @@ let reveal_card_to_seat = Cr_engine_view.reveal_card_to_seat
 let project_for_seat = Cr_engine_view.project_for_seat
 let determinize_for_seat = Cr_engine_view.determinize_for_seat
 let events = Cr_engine_view.events
+let events_since = Cr_engine_view.events_since
 let stats = Cr_engine_view.stats
 let invariant = Cr_engine_view.invariant
 let set_check_invariants = Cr_engine_view.set_check_invariants
