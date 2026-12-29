@@ -18,6 +18,8 @@ export type Panel =
   | { kind: 'stack-card'; id: number }
   | { kind: 'spell' | 'moves' | 'targets' | 'menu' | 'stack' | 'mana' };
 
+export type HoverTarget = { target: RulesTarget; anchor: HTMLButtonElement };
+
 export interface Board {
   view: TableView;
   rules: RulesStateView;
@@ -36,7 +38,7 @@ export interface Board {
   begin: (list: Play[]) => void;
   aim: (target: RulesTarget) => void;
   pin: (seat: number | null) => void;
-  hoverTarget: (target: RulesTarget | null) => void;
+  hoverTarget: (hover: HoverTarget | null) => void;
 }
 export const ArenaContext = createContext<Board | null>(null);
 export function useBoard() {

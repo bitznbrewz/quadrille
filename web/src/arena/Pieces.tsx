@@ -126,7 +126,7 @@ export function SeatTile({ player, bot }: { player: PlayerView; bot?: BotSeatInf
       {...hovering}
       onPointerEnter={(e) => {
         if (focusFirst) return;
-        if (targeting || defending) hoverTarget(['Player', n]);
+        if (targeting || defending) hoverTarget({ target: ['Player', n], anchor: e.currentTarget });
         else hovering.onPointerEnter(e);
       }}
       onPointerLeave={() => {
@@ -257,7 +257,7 @@ export function CardButton({
       style={handStyle}
       onPointerEnter={(e) => {
         hover.onPointerEnter(e);
-        if (eligible) hoverTarget(t);
+        if (eligible) hoverTarget({ target: t, anchor: e.currentTarget });
       }}
       onPointerLeave={() => {
         hover.onPointerLeave();
@@ -332,7 +332,7 @@ function StackCard({ item }: { item: VisibleStackItem }) {
       aria-label={item.label + ' · On stack' + (legal ? ' · eligible' : ' · target')}
       onPointerEnter={(e) => {
         hover.onPointerEnter(e);
-        if (legal) hoverTarget(t);
+        if (legal) hoverTarget({ target: t, anchor: e.currentTarget });
       }}
       onPointerLeave={() => {
         hover.onPointerLeave();

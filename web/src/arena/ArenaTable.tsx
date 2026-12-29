@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type Ref } from 'react';
 import type {
   BotControlAction,
   BotSeatInfo,
@@ -12,7 +12,7 @@ import type {
 } from '../protocol';
 import { tableStore } from '../store/tableStore';
 import { sfx } from '../engine/sfx';
-import { ArenaContext, type Board, type Panel } from './arenaContext';
+import { ArenaContext, useBoard, type Board, type HoverTarget, type Panel } from './arenaContext';
 import { autoOpponent, targetOf, targetSeat, toTarget, visibleCard, type Catalog, type Play } from './model';
 import { camera } from './projection';
 import { Observatory } from './Observatory';
@@ -112,6 +112,20 @@ function wires(board: Board, hover: RulesTarget | null) {
   return pairs;
 }
 
+// Only the wires need the pointer target. Keep it below the provider so moving
+// between eligible cards doesn't invalidate every piece on the board.
+function BoardWires({ ref }: { ref: Ref<Board['hoverTarget']> }) {
+  const board = useBoard();
+  const [hover, setHover] = useState<HoverTarget | null>(null);
+  useImperativeHandle(ref, () => setHover, []);
+  useLayoutEffect(() => {
+    // An anchor can unmount without a pointerleave. Only committed wires
+    // should fall back to the controller's seat or stack navigation.
+    if (hover && (!hover.anchor.isConnected || hover.anchor.id !== targetAnchor(hover.target))) setHover(null);
+  }, [board, hover]);
+  return <Wires pairs={wires(board, hover?.target ?? null)} camera={board.camera} />;
+}
+
 export function ArenaTable(props: Props) {
   const { rules, seat, room, catalog, previewPayment, onAction, onDetails } = props;
   const [pitch, setPitch] = useState(() => {
@@ -128,7 +142,7 @@ export function ArenaTable(props: Props) {
   const [pinned, setPinned] = useState<Seat | null>(null);
   const [panel, setPanel] = useState<Panel | null>(null);
   const [drawer, setDrawer] = useState<Seat | null>(null);
-  const [hover, hoverTarget] = useState<RulesTarget | null>(null);
+  const wireHover = useRef<Board['hoverTarget']>(null);
   const { ref, lens } = useCamera(pitch);
   const { impact, skip } = useImpact(props.view, rules, pause);
   const view = impact ?? props.view;
@@ -144,6 +158,9 @@ export function ArenaTable(props: Props) {
     : d.current
       ? []
       : (view.stack[0]?.targets.map(toTarget) ?? []);
+  const hoverTarget: Board['hoverTarget'] = (target) => {
+    if (!target || d.intent.kind === 'target' || d.fight.selected != null) wireHover.current?.(target);
+  };
   const close = () => {
     setPanel(null);
     setDrawer(null);
@@ -235,7 +252,6 @@ export function ArenaTable(props: Props) {
 
   useEffect(() => {
     setDrawer(null);
-    hoverTarget(null);
     setPanel((prev) =>
       prev?.kind === 'spell' ||
       prev?.kind === 'mana' ||
@@ -503,7 +519,7 @@ export function ArenaTable(props: Props) {
             )}
           </div>
           <Ribbon skip={skip} pass={pass} />
-          <Wires pairs={wires(board, hover)} camera={lens} />
+          <BoardWires key={`${rules.decision_id}:${prompt?.[0]}`} ref={wireHover} />
           <Panels panel={panel} menu={menu} />
         </section>
       </div>

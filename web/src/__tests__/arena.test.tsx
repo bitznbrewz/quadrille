@@ -79,7 +79,7 @@ function cast(
 const priority = (choices: RulesLegalChoice[]): RulesStateView['pending_prompt'] => ['Priority', { choices }];
 
 async function start(t: TestContext, angle?: string) {
-  const { sockets, document, window, cleanup } = await mountTable();
+  const { sockets, document, window, tableStore, cleanup } = await mountTable();
   t.after(cleanup);
   if (angle != null) window.localStorage.setItem('quadrille-table:observatory:angle', angle);
   const socket = sockets[0];
@@ -138,7 +138,40 @@ async function start(t: TestContext, angle?: string) {
   });
   view();
   rules(4, priority([cast(3)]));
-  return { window, socket, sockets, document, button, click, view, rules, reply, sent };
+  return { window, socket, sockets, document, tableStore, button, click, view, rules, reply, sent };
+}
+
+const cool = '#39ccff', hot = '#ff7139';
+
+async function startWires(t: TestContext) {
+  const table = await start(t, '0');
+  const { window, document, button } = table;
+  // jsdom has no layout. Give the anchors distinct positions even when a spell
+  // switches from the targeting ribbon to the payment ribbon.
+  const positions: Record<string, [number, number]> = {
+    spell: [400, 300],
+    p22: [100, 500],
+    p23: [700, 500],
+    p101: [300, 100],
+    seat1: [0, 100],
+    'stack-card-58': [800, 100],
+    stackNav: [900, 100],
+  };
+  t.mock.method(window.HTMLElement.prototype, 'getBoundingClientRect', function (this: HTMLElement) {
+    if (this.id === 'arena') return new window.DOMRect(0, 0, 1024, 768);
+    const at = positions[this.id];
+    return at ? new window.DOMRect(...at, 100, 100) : new window.DOMRect();
+  });
+  const move = (from: string | null, to: string | null) => act(() => {
+    button(from ?? to!).dispatchEvent(new window.PointerEvent(from ? 'pointerout' : 'pointerover', {
+      bubbles: true, pointerType: 'mouse', relatedTarget: from && to ? button(to) : null,
+    }));
+  });
+  const wires = () => Array.from(document.querySelectorAll('#curve g > path:first-child'), (path) => {
+    const d = path.getAttribute('d')!.split(' ');
+    return [d[0], d.at(-1), path.getAttribute('stroke')];
+  });
+  return { ...table, move, wires };
 }
 
 test('one focused opponent, full hand and shared perspective across sizes', async (t) => {
@@ -219,6 +252,96 @@ test('cancelled, rejected, and old payment replies cannot enable a new cast', as
     'Rules_action',
     { seq: 5, decision_id: 8, action: ['Choose_legal_index', { index: 17 }] },
   ]);
+});
+
+test('target hover moves the wire and zoom without resolving the board again', async (t) => {
+  const { click, view, rules, move, wires, tableStore, document, button } = await startWires(t);
+  const permanent = { ...obj(22, creature), card: null, card_id: data.card_catalog![0].card_id };
+  view({ players: seats.map((p) => p.seat === 0 ? { ...p, battlefield: [permanent, obj(23, creature)] } : p) });
+  const reads = t.mock.method(tableStore.getViewSnap().catalog, 'get');
+  rules(8, priority([cast(8, ['Permanent', 22]), cast(9, ['Permanent', 23]), cast(10, ['Player', 1])]));
+  click('#hand-card-12');
+  assert.ok(reads.mock.callCount() > 0);
+  reads.mock.resetCalls();
+  move(null, '#p22');
+  assert.deepEqual(wires(), [['M418,388', '150,499', cool]]);
+  assert.equal(button('.card-zoom img').getAttribute('alt'), data.card_catalog![0].card.name);
+  move('#p22', '#p23');
+  assert.deepEqual(wires(), [['M482,388', '750,499', cool]]);
+  assert.equal(button('.card-zoom-meta .card-zoom-title-row span').textContent, creature.name);
+  move('#p23', '#seat1');
+  assert.deepEqual(wires(), [['M406,349', '95,151', cool]]);
+  assert.equal(document.querySelector('.card-zoom'), null);
+  move('#seat1', null);
+  assert.deepEqual(wires(), []);
+  assert.equal(reads.mock.callCount(), 0);
+  move(null, '#p22');
+  click('#p22');
+  assert.deepEqual(wires(), [['M418,388', '150,499', hot]]);
+  assert.equal(document.querySelector('.card-zoom'), null);
+  move('#p22', null);
+  assert.deepEqual(wires(), [['M418,388', '150,499', hot]]);
+});
+
+test('hover follows the camera and repeated prompt, then clears on cancel or a new decision', async (t) => {
+  const { click, rules, move, wires, window, button } = await startWires(t);
+  const prompt = priority([cast(8, ['Permanent', 22])]);
+  rules(8, prompt);
+  click('#hand-card-12');
+  move(null, '#p22');
+  rules(8, prompt);
+  assert.deepEqual(wires(), [['M418,388', '150,499', cool]]);
+  act(() => {
+    button('#pitch').dispatchEvent(new window.MouseEvent('dblclick', { bubbles: true }));
+  });
+  const { x0, k } = camera(window.innerWidth, window.innerHeight, 14, 39);
+  const x = 150 + (150 - x0) * k * 100 * -0.45;
+  assert.deepEqual(wires(), [['M418,388', x + ',499', cool]]);
+  click('#middle .close');
+  assert.deepEqual(wires(), []);
+  click('#hand-card-12');
+  assert.deepEqual(wires(), []);
+  move(null, '#p22');
+  assert.equal(wires().length, 1);
+  rules(9, prompt);
+  assert.deepEqual(wires(), []);
+  click('#hand-card-12');
+  assert.deepEqual(wires(), []);
+});
+
+test('combat hover previews only a valid pair and leaves assigned wires intact', async (t) => {
+  const { click, rules, move, wires, document, window } = await startWires(t);
+  rules(8, ['Declare_attackers', { eligible_attackers: [22, 23], legal_defenders: [1] }]);
+  move(null, '#p22');
+  assert.ok(document.querySelector('.card-zoom'));
+  assert.deepEqual(wires(), []);
+  click('#p22');
+  move('#p22', '#seat1');
+  const attack = ['M150,507', '95,151', hot];
+  assert.deepEqual(wires(), [attack]);
+  click('#seat1');
+  move('#seat1', null);
+  assert.deepEqual(wires(), [attack]);
+  click('#p23');
+  move(null, '#seat1');
+  assert.deepEqual(wires(), [attack, ['M750,507', '95,151', hot]]);
+  move('#seat1', null);
+  assert.deepEqual(wires(), [attack]);
+  rules(9, ['Declare_blockers', { incoming_attackers: [101], eligible_blockers: [22, 23] }]);
+  click('#p22');
+  move(null, '#p23');
+  assert.deepEqual(wires(), []);
+  move('#p23', '#p101');
+  assert.deepEqual(wires(), [['M150,507', '350,208', cool]]);
+  act(() => {
+    document.body.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+  });
+  assert.deepEqual(wires(), []);
+  click('#p101');
+  move('#p101', '#p23');
+  assert.deepEqual(wires(), [['M350,188', '750,499', cool]]);
+  click('#p23');
+  assert.deepEqual(wires(), [['M750,507', '350,208', cool]]);
 });
 
 test('changing focus lets the player target a permanent across the table before confirmation', async (t) => {
@@ -492,22 +615,35 @@ test('adjusting a payment invalidates the original estimate and commits only the
 });
 
 test('a spell on the stack is a physical target, with the wire retained on review', async (t) => {
-  const { view, rules, button, click, reply, sent, document } = await start(t);
+  const { view, rules, button, click, reply, sent, document, move, wires } = await startWires(t);
   const top = { ...data.view.stack[0], card: instant, card_id: null, id: 58, controller: 1, targets: [] };
   view({ stack: [top] });
   rules(6, priority([cast(4, ['Stack_item', 58])]));
   click('#hand-card-12');
+  move(null, '#stack-card-58');
+  assert.deepEqual(wires(), [['M482,312', '850,201', cool]]);
+  // An anchor with the same ID outside this board cannot prolong a pointer preview.
+  const other = document.createElement('button');
+  other.id = 'stack-card-58';
+  document.body.append(other);
+  view();
+  assert.deepEqual(wires(), []);
+  other.remove();
+  view({ stack: [top] });
+  assert.deepEqual(wires(), []);
+  move(null, '#stack-card-58');
   click('#opField #stack-card-58.eligible');
   assert.deepEqual(sent(), [
     ['Preview_payment', { seq: 1, decision_id: 6, payment: { index: 4, leave_open: [] } }],
   ]);
   reply(1, 6);
   assert.ok(button('#stack-card-58.victim'));
-  assert.equal(document.querySelectorAll('#curve g').length, 1);
+  assert.deepEqual(wires(), [['M482,312', '850,201', hot]]);
   click('#stack-card-58');
   assert.ok(button('dialog .arena-inspect'));
   view();
   assert.equal(document.querySelector('dialog'), null);
+  assert.deepEqual(wires(), [['M482,312', '950,201', hot]]);
 });
 
 test('all plays and each card keep prompt order across modes and untargeted choices', async (t) => {
