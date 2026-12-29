@@ -62,7 +62,7 @@ function uniqueTags(items: ReadonlyArray<readonly [string, ...unknown[]]>): Set<
 
 describe('OCaml-generated wire fixture coverage', () => {
   it('covers every ServerMsg, ClientMsg, Command, WireTableEvent, RulesPrompt, and RulesAction constructor', () => {
-    assert.equal(uniqueTags(OCAML_SERVER_MSG_FIXTURES).size, 12);
+    assert.equal(uniqueTags(OCAML_SERVER_MSG_FIXTURES).size, 13);
     assert.equal(uniqueTags(OCAML_CLIENT_MSG_FIXTURES).size, 20);
     assert.equal(uniqueTags(OCAML_COMMAND_FIXTURES).size, 59);
     assert.equal(uniqueTags(OCAML_TABLE_EVENT_FIXTURES).size, 13);

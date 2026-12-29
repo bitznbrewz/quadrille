@@ -252,11 +252,21 @@ let start
       ~should_process_request:(fun _ _ ~is_websocket_request:_ -> Deferred.Or_error.return ())
       ~non_ws_request:(fun ~body:_ _ _ ->
         Cohttp_async.Server.respond_string ~status:`Bad_request "WebSocket upgrade required")
-      (fun ~inet:_ ~subprotocol:_ _req ->
+      (fun ~inet:_ ~subprotocol:_ req ->
+        (* Keep Hello unchanged for older servers. Only an unambiguous opt-in
+           enables the additional message on this connection. *)
+        let manual_chat_delta =
+          match
+            List.filter (Uri.query (Cohttp.Request.uri req)) ~f:(fun (key, _) ->
+              String.equal key "manual_chat_delta")
+          with
+          | [ _, [ "1" ] ] -> true
+          | _ -> false
+        in
         return
           (Cohttp_async_websocket.Server.On_connection.create (fun ws ->
              let reader, writer = Websocket.pipes ws in
-             Room.Manager.handle_connection room_manager ~reader ~writer)))
+             Room.Manager.handle_connection ~manual_chat_delta room_manager ~reader ~writer)))
   in
   let handler ~body inet req =
     let path = Cohttp.Request.uri req |> Uri.path in

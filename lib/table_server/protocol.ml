@@ -711,6 +711,13 @@ module Server_msg = struct
         ; decision_id : int
         ; preview : Payment_preview.t
         }
+    | Manual_chat_delta of
+        { version : int
+        ; can_undo : bool
+        ; ack_seq : int option
+        ; log : Visible_log_entry.t list
+        ; events : Table_event.t list
+        }
   [@@deriving sexp_of, compare, equal, yojson]
 end
 

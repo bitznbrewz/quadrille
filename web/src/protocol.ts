@@ -675,6 +675,15 @@ export interface ServerViewPayload {
   events?: TableEvent[];
 }
 
+// Opted-in sockets only. No catalog, board or reset changes since version - 1.
+export interface ManualChatDelta {
+  version: number;
+  can_undo: boolean;
+  ack_seq: number | null;
+  log: VisibleLogEntry[];
+  events: WireTableEvent[];
+}
+
 export interface DeckBracketSummary {
   minimum_bracket: number;
   estimated_bracket: number;
@@ -777,6 +786,7 @@ export interface CompiledCardReport {
 export type ServerMsg =
   | ['Welcome', { room: string; viewer: Viewer; token: string | null; max_seats: number }]
   | ['View', ServerViewPayload]
+  | ['Manual_chat_delta', ManualChatDelta]
   | ['Log', { entries: VisibleLogEntry[] }]
   | [
       'Bots',

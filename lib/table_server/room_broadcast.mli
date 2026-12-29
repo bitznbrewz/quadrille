@@ -55,6 +55,7 @@ val send_view_to_client
 
 val broadcast_room
   :  ?ack_by_conn:int Int.Map.t
+  -> ?applied_command:Command.t
   -> Room_types.room
   -> new_logs:Log_entry.t list
   -> new_events:Table_event.t list
