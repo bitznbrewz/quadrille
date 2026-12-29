@@ -2535,6 +2535,13 @@ button.btn-hold:hover:not(:disabled) {
   min-height: 0;
 }
 
+/* Size the docked panel from the workspace so WebKit doesn't remeasure
+   the entire log on each chat edit. Fixed drawers use their own insets. */
+.ff-desktop:not(.has-arena) .side-panel {
+  height: 100%;
+  min-width: 0;
+}
+
 .side-tabs {
   display: flex;
   border-bottom: 1px solid var(--hairline);
