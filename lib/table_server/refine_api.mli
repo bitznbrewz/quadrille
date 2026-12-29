@@ -35,7 +35,12 @@ val store_dir : t -> string
 (** Returns [true] if [url_path] should be handled by [Refine_api]. *)
 val handles_path : string -> bool
 
-(** Handle an HTTP request routed to [/api/refine/*]. *)
+(** Handle an HTTP request routed to [/api/refine/*].
+    [GET /api/refine/sessions] returns full sessions by default. With
+    [?summary=1], [sessions] contains just [id], [deck_name], [target_bracket]
+    and [current_version] for sessions addressable by ID under their canonical
+    filenames. [active_session] holds the first such session in ID order, or
+    JSON null if there are none. *)
 val handle_request
   :  t
   -> body:Cohttp_async.Body.t

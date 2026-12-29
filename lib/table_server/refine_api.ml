@@ -962,6 +962,48 @@ let handle_apply t ~id body =
              respond_json ~status:`OK (Refine.Types.Session.yojson_of_t updated))))
 ;;
 
+let session_summary (session : Refine.Types.Session.t) =
+  `Assoc
+    [ "id", `String session.id
+    ; "deck_name", `String session.deck_name
+    ; "target_bracket", Bracket.Tier.yojson_of_t session.target_bracket
+    ; "current_version", `Int session.current_version
+    ]
+;;
+
+let handle_list_sessions t uri =
+  let defaults =
+    let host = if t.allow_spark_host_override then t.sparky_config.host else "" in
+    [ "sparky_default_host", `String host
+    ; "sparky_default_port", `Int t.sparky_config.port
+    ; "sparky_default_model", `String t.sparky_config.model
+    ]
+  in
+  let summary = Uri.get_query_param uri "summary" in
+  (* Keep encoding even a long first history or a legacy full listing off the
+     Async thread. *)
+  let%bind body =
+    In_thread.run (fun () ->
+      let store_dir = t.store_dir in
+      let fields =
+        match summary with
+        | Some "1" ->
+          let sessions, first =
+            Refine.Session_store.list_summaries ~store_dir ~summarize:session_summary
+          in
+          let active =
+            Option.value_map first ~default:`Null ~f:Refine.Types.Session.yojson_of_t
+          in
+          [ "sessions", `List sessions; "active_session", active ]
+        | Some _ | None ->
+          let sessions = Refine.Session_store.list ~store_dir in
+          [ "sessions", `List (List.map sessions ~f:Refine.Types.Session.yojson_of_t) ]
+      in
+      Yojson.Safe.to_string (`Assoc (fields @ defaults)))
+  in
+  Cohttp_async.Server.respond_string ~headers:json_headers ~status:`OK body
+;;
+
 let handle_request t ~body req =
   let meth = Cohttp.Request.meth req in
   let headers = Cohttp.Request.headers req in
@@ -974,28 +1016,15 @@ let handle_request t ~body req =
   | Some _ when Result.is_error (Browser_origin.check ~allowed_origins:t.allowed_origins headers) ->
     respond_error ~status:`Forbidden "Forbidden browser origin"
   | Some _ ->
-    let url_path = Cohttp.Request.uri req |> Uri.path in
+    let uri = Cohttp.Request.uri req in
+    let url_path = Uri.path uri in
     let segments =
       String.lstrip url_path ~drop:(Char.equal '/')
       |> String.split ~on:'/'
       |> List.filter ~f:(fun s -> not (String.is_empty s))
     in
     (match meth, segments with
-     | `GET, [ "api"; "refine"; "sessions" ] ->
-       let%bind sessions =
-         In_thread.run (fun () -> Refine.Session_store.list ~store_dir:t.store_dir)
-       in
-       let exposed_host =
-         if t.allow_spark_host_override then t.sparky_config.host else ""
-       in
-       respond_json
-         ~status:`OK
-         (`Assoc
-           [ "sessions", `List (List.map sessions ~f:Refine.Types.Session.yojson_of_t)
-           ; "sparky_default_host", `String exposed_host
-           ; "sparky_default_port", `Int t.sparky_config.port
-           ; "sparky_default_model", `String t.sparky_config.model
-           ])
+     | `GET, [ "api"; "refine"; "sessions" ] -> handle_list_sessions t uri
      | `POST, [ "api"; "refine"; "sessions" ] -> handle_create_session t body
      | `GET, [ "api"; "refine"; "sessions"; raw_id ] ->
        with_validated_id raw_id (fun id ->

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { BotPresetDeck } from '../protocol';
 
 type BracketTierTag =
@@ -179,14 +179,17 @@ interface Revision {
   proposals: SwapProposal[];
 }
 
-interface RefineSession {
+interface SessionSummary {
   id: string;
   deck_name: string;
   target_bracket: BracketTierTag;
+  current_version: number;
+}
+
+interface RefineSession extends SessionSummary {
   locked_cards: string[];
   benchmark_pod_path: string | null;
   engine: EngineKindTag;
-  current_version: number;
   revisions: Revision[];
 }
 
@@ -274,17 +277,129 @@ function signedNum(x: number): string {
 }
 
 interface SessionIndex {
-  sessions: RefineSession[];
+  sessions: (SessionSummary | RefineSession)[];
+  active_session?: RefineSession | null;
   sparky_default_model?: string;
+}
+
+type Selection =
+  | { state: 'loading'; id: string }
+  | { state: 'failed'; id: string; message: string }
+  | { state: 'ready'; session: RefineSession };
+
+interface SessionList {
+  sessions: SessionSummary[];
+  selected: Selection | null;
+}
+
+type EditList = (list: SessionList) => SessionList;
+type ChangeList = (edit: EditList) => void;
+
+function selectedId(selected: Selection | null) {
+  return selected?.state === 'ready' ? selected.session.id : selected?.id;
+}
+
+function validSummary(row: SessionSummary) {
+  return typeof row?.id === 'string' && /^[A-Za-z0-9_-]{1,80}$/.test(row.id) &&
+    typeof row.deck_name === 'string' && Number.isInteger(row.current_version) &&
+    Array.isArray(row.target_bracket) && row.target_bracket.length === 1 && !!tierToInt(row.target_bracket);
+}
+
+function summary({ id, deck_name, target_bracket, current_version }: SessionSummary): SessionSummary {
+  return { id, deck_name, target_bracket, current_version };
+}
+
+function validDetail(session: RefineSession) {
+  return validSummary(session) && Array.isArray(session.locked_cards) &&
+    session.locked_cards.every(card => typeof card === 'string') &&
+    Array.isArray(session.revisions) && session.revisions.length > 0 &&
+    session.revisions.every(r => Number.isInteger(r?.version) && typeof r.deck_text === 'string' &&
+      Array.isArray(r.proposals) && r.proposals.every(p => typeof p?.id === 'string'));
+}
+
+function checkDetail(session: RefineSession, expectedId?: string) {
+  if (!validDetail(session) || (expectedId !== undefined && session.id !== expectedId)) {
+    throw new Error('Invalid session detail from the refinement server.');
+  }
+}
+
+function initialList(index: SessionIndex): SessionList {
+  if (!Array.isArray(index.sessions)) throw new Error('Invalid session list.');
+  // An older server can list backups with the same embedded ID. Without
+  // filenames there is no way to tell which of those rows is addressable.
+  const unique = new Map<string, SessionSummary | RefineSession | null>();
+  let hasInlineDetails = false;
+  for (const row of index.sessions) {
+    if (typeof row?.id !== 'string') continue;
+    if ('revisions' in row) hasInlineDetails = true;
+    unique.set(row.id, unique.has(row.id) ? null : row);
+  }
+  const fullList = hasInlineDetails && !('active_session' in index);
+  const sessions: SessionSummary[] = [];
+  for (const row of unique.values()) {
+    if (!row) continue;
+    if ('revisions' in row) {
+      if (!validDetail(row)) continue;
+    } else if (fullList || !validSummary(row)) continue;
+    sessions.push(summary(row));
+  }
+  const first = sessions[0];
+  if (!first) return { sessions, selected: null };
+  const inline = unique.get(first.id);
+  const detail = index.active_session ?? (inline && 'revisions' in inline ? inline : null);
+  if (detail?.id !== first.id || !validDetail(detail)) {
+    return { sessions, selected: { state: 'loading', id: first.id } };
+  }
+  sessions[0] = summary(detail);
+  return { sessions, selected: { state: 'ready', session: detail } };
+}
+
+// React can keep the previous render's state after a same-version edit. Keep
+// one list per owner and subscribe to its generation, never the history itself.
+function sessionStore(index: SessionIndex, owner: AbortSignal) {
+  let list = initialList(index);
+  let generation = 0;
+  const listeners = new Set<() => void>();
+  // A superseded fetch can still hold its completion callback after unmount.
+  // Drop the private data even if that request never settles.
+  owner.addEventListener('abort', () => {
+    list = { sessions: [], selected: null };
+    listeners.clear();
+  }, { once: true });
+  function subscribe(listener: () => void) {
+    listeners.add(listener);
+    return () => { listeners.delete(listener); };
+  }
+  function changeList(edit: EditList) {
+    if (owner.aborted) return;
+    const next = edit(list);
+    if (next === list) return;
+    list = next;
+    generation++;
+    for (const listener of listeners) listener();
+  }
+  function revision() {
+    if (list.selected?.state !== 'ready') return null;
+    const { revisions, current_version } = list.selected.session;
+    return revisions.find(r => r.version === current_version) ?? revisions[revisions.length - 1];
+  }
+  return { subscribe, changeList, revision, snapshot: () => generation, read: () => list };
 }
 
 // Scope the bearer to this modal and these same-origin API requests. Keep the
 // Access cookie for the tunnel, but never follow a redirect with the bearer.
-function ownerClient(token: string, signal: AbortSignal, lock: (reason: string) => void) {
+function ownerClient(token: string, owner: AbortSignal, lock: (reason: string) => void) {
   return async function apiJson<T>(
     url: `/api/refine/${string}`,
-    init?: Pick<RequestInit, 'method' | 'body'>,
+    init?: Pick<RequestInit, 'method' | 'body' | 'signal'>,
   ): Promise<T> {
+    // Detail reads have a shorter lifetime. Their effect aborts the request
+    // on selection change or unmount. Check both lifetimes before committing.
+    const signal = init?.signal ?? owner;
+    const checkActive = () => {
+      if (owner.aborted || signal.aborted) throw new DOMException('Request cancelled', 'AbortError');
+    };
+    checkActive();
     const resp = await fetch(url, {
       ...init,
       signal,
@@ -298,6 +413,8 @@ function ownerClient(token: string, signal: AbortSignal, lock: (reason: string) 
         Authorization: `Bearer ${token}`,
       },
     });
+    // A superseded request must not lock a newer selection or owner.
+    checkActive();
     if (resp.status === 401 || resp.status === 403) {
       const reason = resp.status === 401
         ? 'The server rejected the owner token. Try again.'
@@ -306,6 +423,7 @@ function ownerClient(token: string, signal: AbortSignal, lock: (reason: string) 
       throw new Error(reason);
     }
     const data = await resp.json().catch(() => null);
+    checkActive();
     if (!resp.ok) {
       throw new Error(typeof data?.error === 'string' ? data.error : `Request failed (${resp.status})`);
     }
@@ -314,18 +432,49 @@ function ownerClient(token: string, signal: AbortSignal, lock: (reason: string) 
   };
 }
 
+type SessionAction = 'config' | 'run' | 'propose' | 'proposals' | 'apply' | 'delete';
+
+function sessionWriter(apiJson: ReturnType<typeof ownerClient>, legacy: boolean) {
+  return async function writeSession<T>(id: string, action: SessionAction, body?: unknown) {
+    const path = `/api/refine/sessions/${encodeURIComponent(id)}` as const;
+    // Legacy listings give no guarantee that <id>.json belongs to this ID.
+    // Check the target before a write, including deletion of an inactive row.
+    if (legacy) checkDetail(await apiJson<RefineSession>(path), id);
+    return action === 'delete'
+      ? apiJson<T>(path, { method: 'DELETE' })
+      : apiJson<T>(`${path}/${action}`, { method: 'POST', body: JSON.stringify(body) });
+  };
+}
+
 interface OwnerAccess {
-  index: SessionIndex;
+  store: ReturnType<typeof sessionStore>;
+  model?: string;
   apiJson: ReturnType<typeof ownerClient>;
+  writeSession: ReturnType<typeof sessionWriter>;
 }
 
 export const RefineWorkbenchModal: React.FC<RefineWorkbenchModalProps> = (props) => {
+  // A denial unmounts the entire owner, including its client and session store.
+  const [gate, setGate] = useState({ attempt: 0, reason: null as string | null });
+  const lock = useCallback((reason: string) => {
+    setGate(previous => ({ attempt: previous.attempt + 1, reason }));
+  }, []);
+  return <WorkbenchOwner key={gate.attempt} {...props} reason={gate.reason} lock={lock} />;
+};
+
+const WorkbenchOwner: React.FC<RefineWorkbenchModalProps & {
+  reason: string | null;
+  lock: (reason: string) => void;
+}> = ({ reason, lock, ...props }) => {
   const [access, setAccess] = useState<OwnerAccess | null>(null);
   const [checking, setChecking] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState(reason);
   const input = useRef<HTMLInputElement>(null);
   const pending = useRef<AbortController | null>(null);
-  useEffect(() => () => pending.current?.abort(), []);
+  useEffect(() => () => {
+    pending.current?.abort();
+    pending.current = null;
+  }, []);
 
   const { protocol, hostname } = window.location;
   const secure = protocol === 'https:' ||
@@ -342,20 +491,24 @@ export const RefineWorkbenchModal: React.FC<RefineWorkbenchModalProps> = (props)
     }
     setError(null);
     setChecking(true);
+    pending.current?.abort();
     const controller = new AbortController();
     pending.current = controller;
     const apiJson = ownerClient(token, controller.signal, (reason) => {
-      setAccess(null);
-      setError(reason);
+      controller.abort();
+      lock(reason);
     });
     try {
-      const index = await apiJson<SessionIndex>('/api/refine/sessions');
-      if (!Array.isArray(index.sessions)) throw new Error('Invalid session list.');
-      if (!controller.signal.aborted) setAccess({ index, apiJson });
+      const index = await apiJson<SessionIndex>('/api/refine/sessions?summary=1');
+      if (!controller.signal.aborted) {
+        const writeSession = sessionWriter(apiJson, !('active_session' in index));
+        const store = sessionStore(index, controller.signal);
+        setAccess({ store, model: index.sparky_default_model, apiJson, writeSession });
+      }
     } catch (err) {
       if (!controller.signal.aborted) setError(err instanceof Error ? err.message : 'Unable to unlock.');
     } finally {
-      setChecking(false);
+      if (pending.current === controller) setChecking(false);
     }
   }
 
@@ -406,20 +559,172 @@ export const RefineWorkbenchModal: React.FC<RefineWorkbenchModalProps> = (props)
   );
 };
 
+// Loading and then displaying a detail should only redraw the affected rows.
+const SessionItem = React.memo(function SessionItem({ session, active, busy, onSelect, onDelete }: {
+  session: SessionSummary;
+  active: boolean;
+  busy: boolean;
+  onSelect: (id: string) => void;
+  onDelete: (id: string) => void;
+}) {
+  return (
+    <div
+      className={`refine-session-item ${active ? 'is-active' : ''}`}
+      onClick={() => onSelect(session.id)}
+    >
+      <button type="button" className="refine-session-title" aria-current={active} disabled={busy}>
+        <span>{session.deck_name}</span>
+        <span
+          className={`bracket-badge b${tierToInt(session.target_bracket)}`}
+          title={formatBracketLabel(session.target_bracket)}
+        >
+          {tierLabel(session.target_bracket)}
+        </span>
+      </button>
+      <div className="refine-session-meta">
+        <span>v{session.current_version} · CR</span>
+        <button
+          type="button"
+          className="refine-del-btn"
+          title="Delete session"
+          disabled={busy}
+          onClick={(e) => {
+            e.stopPropagation();
+            onDelete(session.id);
+          }}
+        >
+          ✕
+        </button>
+      </div>
+    </div>
+  );
+});
+
+// Keep memoized row handlers in a scope that never captures a full history.
+// Rows live across selections and would otherwise keep old revisions alive.
+function useSessionActions(
+  apiJson: OwnerAccess['apiJson'],
+  writeSession: OwnerAccess['writeSession'],
+  changeList: ChangeList,
+  pendingId: string | null,
+) {
+  const [showNewForm, setShowNewForm] = useState(false);
+  const [busyLabel, setBusyLabel] = useState<string | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [infoMsg, setInfoMsg] = useState<string | null>(null);
+  const copyRequest = useRef(0);
+
+  const upsertSession = useCallback((session: RefineSession, expectedId?: string) => {
+    checkDetail(session, expectedId);
+    const entry = summary(session);
+    changeList(current => {
+      if (expectedId !== undefined && selectedId(current.selected) !== expectedId) return current;
+      const sessions = [...current.sessions];
+      const idx = sessions.findIndex(s => s.id === entry.id);
+      if (idx === -1) sessions.unshift(entry);
+      else sessions[idx] = entry;
+      return { sessions, selected: { state: 'ready', session } };
+    });
+  }, [changeList]);
+
+  // Reads can be superseded by another selection. Pause them during writes so
+  // a late read cannot restore a deleted session or overwrite a new one.
+  const loadingId = !showNewForm && !busyLabel ? pendingId : null;
+  useEffect(() => {
+    if (loadingId === null) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    void apiJson<RefineSession>(`/api/refine/sessions/${encodeURIComponent(loadingId)}`, { signal })
+      .then(session => {
+        if (!signal.aborted) upsertSession(session, loadingId);
+      })
+      .catch(err => {
+        if (signal.aborted) return;
+        const message = err instanceof Error ? err.message : String(err);
+        changeList(current => selectedId(current.selected) === loadingId
+          ? { sessions: current.sessions, selected: { state: 'failed', id: loadingId, message } }
+          : current);
+      });
+    return () => controller.abort();
+  }, [loadingId, apiJson, upsertSession, changeList]);
+
+  const selectSession = useCallback((id: string) => {
+    if (busyLabel !== null) return;
+    setShowNewForm(false);
+    setErrorMsg(null);
+    setInfoMsg(null);
+    changeList(current => {
+      if (id === selectedId(current.selected) && current.selected?.state !== 'failed') return current;
+      return { sessions: current.sessions, selected: { state: 'loading', id } };
+    });
+  }, [busyLabel, changeList]);
+
+  const handleDeleteSession = useCallback(async (id: string) => {
+    if (busyLabel !== null) return;
+    copyRequest.current++;
+    setErrorMsg(null);
+    setInfoMsg(null);
+    setBusyLabel(`Deleting session ${id}…`);
+    try {
+      const result = await writeSession<{ deleted: string }>(id, 'delete');
+      if (result.deleted !== id) throw new Error('Invalid deletion response from the refinement server.');
+      changeList(current => {
+        const sessions = current.sessions.filter(s => s.id !== id);
+        let selected = current.selected;
+        if (selectedId(selected) === id) {
+          selected = sessions.length ? { state: 'loading', id: sessions[0].id } : null;
+        }
+        return { sessions, selected };
+      });
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyLabel(null);
+    }
+  }, [writeSession, busyLabel, changeList]);
+
+  return {
+    showNewForm, setShowNewForm, busyLabel, setBusyLabel, errorMsg, setErrorMsg, infoMsg, setInfoMsg,
+    upsertSession, selectSession, handleDeleteSession, copyRequest,
+  };
+}
+
+// Keep a pending clipboard operation independent of the owner and the rendered session.
+async function copyDecklist(
+  text: string,
+  version: number,
+  copyRequest: React.RefObject<number>,
+  setInfoMsg: (message: string) => void,
+  setErrorMsg: (message: string) => void,
+) {
+  if (!navigator.clipboard?.writeText) {
+    setErrorMsg('Clipboard API unavailable in this browser context.');
+    return;
+  }
+  const request = ++copyRequest.current;
+  try {
+    await navigator.clipboard.writeText(text);
+    if (copyRequest.current === request) setInfoMsg(`Copied v${version} decklist to clipboard.`);
+  } catch {
+    if (copyRequest.current === request) setErrorMsg('Failed to copy decklist to clipboard.');
+  }
+}
+
 const Workbench: React.FC<RefineWorkbenchModalProps & OwnerAccess> = ({
   onClose,
   presets,
   onLoadDeckIntoSeat,
-  index,
+  store,
+  model = 'NemoChonk-Nano-95B-A7B-Preview',
   apiJson,
+  writeSession,
 }) => {
-  const [sessions, setSessions] = useState(index.sessions);
-  const [activeId, setActiveId] = useState<string | null>(index.sessions[0]?.id ?? null);
-  const [showNewForm, setShowNewForm] = useState(index.sessions.length === 0);
-  const [busyLabel, setBusyLabel] = useState<string | null>(null);
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [infoMsg, setInfoMsg] = useState<string | null>(null);
-  const model = index.sparky_default_model ?? 'NemoChonk-Nano-95B-A7B-Preview';
+  const generation = useSyncExternalStore(store.subscribe, store.snapshot);
+  const { sessions, selected } = store.read();
+  const {
+    showNewForm, setShowNewForm, busyLabel, setBusyLabel, errorMsg, setErrorMsg, infoMsg, setInfoMsg,
+    upsertSession, selectSession, handleDeleteSession, copyRequest,
+  } = useSessionActions(apiJson, writeSession, store.changeList, selected?.state === 'loading' ? selected.id : null);
 
   // New session form
   const [newSource, setNewSource] = useState<'preset' | 'paste'>(presets.length > 0 ? 'preset' : 'paste');
@@ -445,32 +750,24 @@ const Workbench: React.FC<RefineWorkbenchModalProps & OwnerAccess> = ({
   const [showTranscript, setShowTranscript] = useState(false);
   const [showHistory, setShowHistory] = useState(false);
 
-  const activeSession = useMemo(
-    () => sessions.find((s) => s.id === activeId) ?? null,
-    [sessions, activeId],
-  );
+  // Earlier render callbacks can survive a write. Capture only the IDs and
+  // control values they need, and read the current deck at click time.
+  const activeId = selectedId(selected);
+  const failed = selected?.state === 'failed' ? selected : null;
+  const activeSession = selected?.state === 'ready' ? selected.session : null;
+  const readyId = activeSession?.id;
+  const activeRev = store.revision();
 
-  const activeRev: Revision | null = useMemo(() => {
-    if (!activeSession) return null;
-    return (
-      activeSession.revisions.find((r) => r.version === activeSession.current_version) ??
-      activeSession.revisions[activeSession.revisions.length - 1] ??
-      null
-    );
-  }, [activeSession]);
+  useEffect(() => () => { copyRequest.current++; }, [generation, showNewForm, copyRequest]);
 
-  const upsertSession = useCallback((sess: RefineSession, select = false) => {
-    setSessions((prev) => {
-      const idx = prev.findIndex((s) => s.id === sess.id);
-      if (idx === -1) return [sess, ...prev];
-      const next = [...prev];
-      next[idx] = sess;
-      return next;
-    });
-    if (select) {
-      setActiveId(sess.id);
-    }
-  }, []);
+  useEffect(() => {
+    setCustomCut('');
+    setCustomAdd('');
+    setCustomReason('');
+    setLockInput('');
+    setShowTranscript(false);
+    setShowHistory(false);
+  }, [activeId]);
 
   // Sync preset selection when presets arrive asynchronously from /api/bot-presets
   useEffect(() => {
@@ -483,25 +780,24 @@ const Workbench: React.FC<RefineWorkbenchModalProps & OwnerAccess> = ({
     );
   }, [presets]);
 
-  const proposalIdsKey = useMemo(
-    () => (activeRev ? activeRev.proposals.map((p) => p.id).join('\0') : ''),
-    [activeRev],
-  );
+  const proposalIds = activeRev?.proposals.map(p => p.id) ?? [];
+  const proposalIdsKey = proposalIds.join('\0');
 
-  // Reset selected proposal checkboxes when revision or proposal IDs change
+  // Reset selected proposal checkboxes when revision or proposal IDs change.
   useEffect(() => {
-    if (!activeRev) {
-      setSelectedIds({});
-      return;
-    }
     const next: Record<string, boolean> = {};
-    for (const p of activeRev.proposals) {
-      next[p.id] = true;
-    }
+    for (const id of proposalIds) next[id] = true;
     setSelectedIds(next);
-  }, [activeSession?.id, activeRev?.version, proposalIdsKey]);
+  }, [readyId, activeRev?.version, proposalIdsKey]);
+
+  function updateLocks(change: (cards: string[]) => string[]) {
+    const { selected } = store.read();
+    if (selected?.state !== 'ready' || selected.session.id !== readyId) return;
+    void handleUpdateConfig({ locked_cards: change(selected.session.locked_cards) });
+  }
 
   async function handleCreateSession() {
+    if (busyLabel !== null) return;
     setErrorMsg(null);
     setInfoMsg(null);
     setBusyLabel('Creating session & running Stage 0 audit…');
@@ -525,28 +821,9 @@ const Workbench: React.FC<RefineWorkbenchModalProps & OwnerAccess> = ({
         method: 'POST',
         body: JSON.stringify(body),
       });
-      upsertSession(sess, true);
+      upsertSession(sess);
       setShowNewForm(false);
       setInfoMsg(`Created session ${sess.id} and completed Stage 0 static audit.`);
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusyLabel(null);
-    }
-  }
-
-  async function handleDeleteSession(id: string) {
-    if (busyLabel !== null) return;
-    setErrorMsg(null);
-    setBusyLabel(`Deleting session ${id}…`);
-    try {
-      await apiJson(`/api/refine/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' });
-      const remaining = sessions.filter((s) => s.id !== id);
-      setSessions(remaining);
-      if (activeId === id) {
-        setActiveId(remaining[0]?.id ?? null);
-        if (remaining.length === 0) setShowNewForm(true);
-      }
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
@@ -559,15 +836,12 @@ const Workbench: React.FC<RefineWorkbenchModalProps & OwnerAccess> = ({
     locked_cards?: string[];
     engine?: 'cr';
   }) {
-    if (!activeSession || busyLabel !== null) return;
+    if (!readyId || busyLabel !== null) return;
     setErrorMsg(null);
     setBusyLabel('Updating session configuration…');
     try {
-      const updated = await apiJson<RefineSession>(
-        `/api/refine/sessions/${encodeURIComponent(activeSession.id)}/config`,
-        { method: 'POST', body: JSON.stringify(patch) },
-      );
-      upsertSession(updated);
+      const updated = await writeSession<RefineSession>(readyId, 'config', patch);
+      upsertSession(updated, readyId);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
@@ -576,7 +850,7 @@ const Workbench: React.FC<RefineWorkbenchModalProps & OwnerAccess> = ({
   }
 
   async function handleRunStage(stage: 0 | 1 | 2 | 3) {
-    if (!activeSession) return;
+    if (!readyId || busyLabel !== null) return;
     setErrorMsg(null);
     setInfoMsg(null);
     const labels: Record<number, string> = {
@@ -594,11 +868,8 @@ const Workbench: React.FC<RefineWorkbenchModalProps & OwnerAccess> = ({
         body.num_games = stage3Games;
         body.use_sparky = stage3UseSparky;
       }
-      const updated = await apiJson<RefineSession>(
-        `/api/refine/sessions/${encodeURIComponent(activeSession.id)}/run`,
-        { method: 'POST', body: JSON.stringify(body) },
-      );
-      upsertSession(updated);
+      const updated = await writeSession<RefineSession>(readyId, 'run', body);
+      upsertSession(updated, readyId);
       setInfoMsg(`Completed Stage ${stage}.`);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
@@ -608,7 +879,7 @@ const Workbench: React.FC<RefineWorkbenchModalProps & OwnerAccess> = ({
   }
 
   async function handlePropose(withLlm: boolean) {
-    if (!activeSession) return;
+    if (!readyId || busyLabel !== null) return;
     setErrorMsg(null);
     setInfoMsg(null);
     setBusyLabel(
@@ -617,14 +888,10 @@ const Workbench: React.FC<RefineWorkbenchModalProps & OwnerAccess> = ({
         : 'Generating catalog-grounded swap proposals & CRN goldfish deltas…',
     );
     try {
-      const resp = await apiJson<{ session: RefineSession; llm_warning: string | null }>(
-        `/api/refine/sessions/${encodeURIComponent(activeSession.id)}/propose`,
-        {
-          method: 'POST',
-          body: JSON.stringify({ max_swaps: 5, evaluate_deltas: true, delta_games: 200, with_llm: withLlm }),
-        },
+      const resp = await writeSession<{ session: RefineSession; llm_warning: string | null }>(
+        readyId, 'propose', { max_swaps: 5, evaluate_deltas: true, delta_games: 200, with_llm: withLlm },
       );
-      upsertSession(resp.session);
+      upsertSession(resp.session, readyId);
       if (resp.llm_warning) {
         setErrorMsg(`TensorFold LLM critique unavailable (${resp.llm_warning}); showing programmatic proposals.`);
       } else {
@@ -638,25 +905,19 @@ const Workbench: React.FC<RefineWorkbenchModalProps & OwnerAccess> = ({
   }
 
   async function handleAddCustomSwap() {
-    if (!activeSession || !customCut.trim() || !customAdd.trim()) return;
+    if (!readyId || busyLabel !== null || !customCut.trim() || !customAdd.trim()) return;
     setErrorMsg(null);
     setBusyLabel('Validating & CRN-scoring custom swap…');
     try {
-      const updated = await apiJson<RefineSession>(
-        `/api/refine/sessions/${encodeURIComponent(activeSession.id)}/proposals`,
-        {
-          method: 'POST',
-          body: JSON.stringify({
-            cut: customCut.trim(),
-            add: customAdd.trim(),
-            reason: customReason.trim() || 'Human workbench swap',
-            source: 'human',
-            category: 'human',
-            evaluate_delta: true,
-          }),
-        },
-      );
-      upsertSession(updated);
+      const updated = await writeSession<RefineSession>(readyId, 'proposals', {
+        cut: customCut.trim(),
+        add: customAdd.trim(),
+        reason: customReason.trim() || 'Human workbench swap',
+        source: 'human',
+        category: 'human',
+        evaluate_delta: true,
+      });
+      upsertSession(updated, readyId);
       setCustomCut('');
       setCustomAdd('');
       setCustomReason('');
@@ -669,21 +930,15 @@ const Workbench: React.FC<RefineWorkbenchModalProps & OwnerAccess> = ({
   }
 
   async function handleApplySelected() {
-    if (!activeSession || !activeRev) return;
-    const ids = activeRev.proposals.filter((p) => selectedIds[p.id]).map((p) => p.id);
+    if (!readyId || busyLabel !== null) return;
+    const ids = proposalIds.filter(id => selectedIds[id]);
     if (ids.length === 0) return;
     setErrorMsg(null);
     setInfoMsg(null);
     setBusyLabel(`Applying ${ids.length} swap(s) & re-running Stage 0…`);
     try {
-      const updated = await apiJson<RefineSession>(
-        `/api/refine/sessions/${encodeURIComponent(activeSession.id)}/apply`,
-        {
-          method: 'POST',
-          body: JSON.stringify({ proposal_ids: ids }),
-        },
-      );
-      upsertSession(updated);
+      const updated = await writeSession<RefineSession>(readyId, 'apply', { proposal_ids: ids });
+      upsertSession(updated, readyId);
       setInfoMsg(`Created revision v${updated.current_version} and updated Stage 0 audit.`);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
@@ -692,9 +947,7 @@ const Workbench: React.FC<RefineWorkbenchModalProps & OwnerAccess> = ({
     }
   }
 
-  const checkedCount = activeRev
-    ? activeRev.proposals.filter((p) => selectedIds[p.id]).length
-    : 0;
+  const checkedCount = proposalIds.filter(id => selectedIds[id]).length;
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
@@ -719,47 +972,21 @@ const Workbench: React.FC<RefineWorkbenchModalProps & OwnerAccess> = ({
               onClick={() => {
                 setShowNewForm(true);
                 setErrorMsg(null);
+                setInfoMsg(null);
               }}
             >
               + New Refinement Session
             </button>
             <div className="refine-session-list">
               {sessions.map((s) => (
-                <div
+                <SessionItem
                   key={s.id}
-                  className={`refine-session-item ${!showNewForm && s.id === activeId ? 'is-active' : ''}`}
-                  onClick={() => {
-                    if (busyLabel !== null) return;
-                    setActiveId(s.id);
-                    setShowNewForm(false);
-                    setErrorMsg(null);
-                  }}
-                >
-                  <div className="refine-session-title">
-                    <span>{s.deck_name}</span>
-                    <span
-                      className={`bracket-badge b${tierToInt(s.target_bracket)}`}
-                      title={formatBracketLabel(s.target_bracket)}
-                    >
-                      {tierLabel(s.target_bracket)}
-                    </span>
-                  </div>
-                  <div className="refine-session-meta">
-                    <span>v{s.current_version} · CR</span>
-                    <button
-                      type="button"
-                      className="refine-del-btn"
-                      title="Delete session"
-                      disabled={busyLabel !== null}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        void handleDeleteSession(s.id);
-                      }}
-                    >
-                      ✕
-                    </button>
-                  </div>
-                </div>
+                  session={s}
+                  active={!showNewForm && s.id === activeId}
+                  busy={busyLabel !== null}
+                  onSelect={selectSession}
+                  onDelete={handleDeleteSession}
+                />
               ))}
               {sessions.length === 0 && (
                 <div className="refine-empty-hint">No saved sessions yet. Create one to start hill-climbing.</div>
@@ -773,7 +1000,7 @@ const Workbench: React.FC<RefineWorkbenchModalProps & OwnerAccess> = ({
             {errorMsg && <div className="refine-banner is-error">{errorMsg}</div>}
             {infoMsg && !errorMsg && <div className="refine-banner is-info">{infoMsg}</div>}
 
-            {showNewForm || !activeSession || !activeRev ? (
+            {showNewForm || !selected ? (
               <div className="refine-new-form">
                 <h3>Start a New Refinement Session</h3>
                 <div className="refine-form-row">
@@ -877,11 +1104,18 @@ const Workbench: React.FC<RefineWorkbenchModalProps & OwnerAccess> = ({
                   >
                     Create Session & Run Stage 0
                   </button>
-                  {activeSession && (
-                    <button onClick={() => setShowNewForm(false)}>Cancel</button>
+                  {selected && (
+                    <button disabled={busyLabel !== null} onClick={() => setShowNewForm(false)}>Cancel</button>
                   )}
                 </div>
               </div>
+            ) : failed ? (
+              <div role="alert" className="refine-banner is-error">
+                Could not load session {failed.id}. {failed.message}{' '}
+                <button disabled={busyLabel !== null} onClick={() => selectSession(failed.id)}>Retry</button>
+              </div>
+            ) : !activeSession || !activeRev ? (
+              !busyLabel && <div role="status" className="refine-banner is-busy">Loading session {activeId}…</div>
             ) : (
               <>
                 {/* Active Session Header */}
@@ -924,16 +1158,11 @@ const Workbench: React.FC<RefineWorkbenchModalProps & OwnerAccess> = ({
                   </div>
                   <div className="refine-header-actions">
                     <button
-                      onClick={async () => {
-                        if (!navigator.clipboard?.writeText) {
-                          setErrorMsg('Clipboard API unavailable in this browser context.');
-                          return;
-                        }
-                        try {
-                          await navigator.clipboard.writeText(activeRev.deck_text);
-                          setInfoMsg(`Copied v${activeRev.version} decklist to clipboard.`);
-                        } catch {
-                          setErrorMsg('Failed to copy decklist to clipboard.');
+                      disabled={busyLabel !== null}
+                      onClick={() => {
+                        const current = store.revision();
+                        if (current) {
+                          void copyDecklist(current.deck_text, current.version, copyRequest, setInfoMsg, setErrorMsg);
                         }
                       }}
                     >
@@ -942,8 +1171,11 @@ const Workbench: React.FC<RefineWorkbenchModalProps & OwnerAccess> = ({
                     {onLoadDeckIntoSeat && (
                       <button
                         className="primary"
+                        disabled={busyLabel !== null}
                         onClick={() => {
-                          onLoadDeckIntoSeat(activeRev.deck_text);
+                          const current = store.revision();
+                          if (!current) return;
+                          onLoadDeckIntoSeat(current.deck_text);
                           onClose();
                         }}
                       >
@@ -962,11 +1194,7 @@ const Workbench: React.FC<RefineWorkbenchModalProps & OwnerAccess> = ({
                       <button
                         type="button"
                         disabled={busyLabel !== null}
-                        onClick={() =>
-                          void handleUpdateConfig({
-                            locked_cards: activeSession.locked_cards.filter((c) => c !== card),
-                          })
-                        }
+                        onClick={() => updateLocks(cards => cards.filter(c => c !== card))}
                       >
                         ×
                       </button>
@@ -979,9 +1207,7 @@ const Workbench: React.FC<RefineWorkbenchModalProps & OwnerAccess> = ({
                       if (busyLabel !== null) return;
                       const v = lockInput.trim();
                       if (!v) return;
-                      void handleUpdateConfig({
-                        locked_cards: [...activeSession.locked_cards, v],
-                      });
+                      updateLocks(cards => [...cards, v]);
                       setLockInput('');
                     }}
                   >

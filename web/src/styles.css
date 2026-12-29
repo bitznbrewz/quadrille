@@ -5172,7 +5172,15 @@ button.rules-status-chip {
   background: rgba(212, 166, 78, 0.12);
 }
 
-.refine-session-title {
+button.refine-session-title,
+button.refine-session-title:hover:not(:disabled) {
+  width: 100%;
+  padding: 0;
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+  color: inherit;
+  text-align: left;
   display: flex;
   justify-content: space-between;
   align-items: center;

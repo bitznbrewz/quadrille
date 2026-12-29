@@ -28,6 +28,14 @@ let validate_session_id id =
   else Error (sprintf "Invalid session ID %S (allowed: A-Z, a-z, 0-9, -, _)" id)
 ;;
 
+(* User input can be trimmed on creation. An existing record must already
+   identify its canonical file before it can be persisted or listed. *)
+let validate_stored_id id =
+  let open Result.Let_syntax in
+  let%bind clean = validate_session_id id in
+  if String.equal id clean then Ok id else Error "Session ID has surrounding whitespace"
+;;
+
 let ensure_dir dir =
   try
     Core_unix.mkdir_p dir;
@@ -86,7 +94,7 @@ let current_decklist (session : Types.Session.t) : (Decklist.t, string) Result.t
 
 let save ~store_dir (session : Types.Session.t) =
   let open Result.Let_syntax in
-  let%bind id = validate_session_id session.id in
+  let%bind id = validate_stored_id session.id in
   let%bind () = ensure_dir store_dir in
   let path = session_path ~store_dir ~id in
   let tmp =
@@ -117,7 +125,9 @@ let load ~store_dir ~id =
     try
       let json = Yojson.Safe.from_file path in
       let session = Types.Session.t_of_yojson json in
-      if List.is_empty session.revisions
+      if not (String.equal session.id clean_id)
+      then Error (sprintf "Corrupted session %S: ID does not match filename" clean_id)
+      else if List.is_empty session.revisions
       then Error (sprintf "Corrupted session %S: revisions list is empty" clean_id)
       else Ok session
     with
@@ -126,35 +136,76 @@ let load ~store_dir ~id =
 
 let delete ~store_dir ~id =
   let open Result.Let_syntax in
-  let%bind clean_id = validate_session_id id in
-  let path = session_path ~store_dir ~id:clean_id in
-  if not (Stdlib.Sys.file_exists path)
-  then Error (sprintf "Session %S not found" clean_id)
-  else (
-    try
-      Core_unix.unlink path;
-      Ok ()
-    with
-    | exn -> Error (sprintf "Failed to delete session %S: %s" clean_id (Exn.to_string exn)))
+  (* A file may have been replaced since the list was read. Apply the same
+     identity check as edits before removing it. *)
+  let%bind session = load ~store_dir ~id in
+  try
+    Core_unix.unlink (session_path ~store_dir ~id:session.id);
+    Ok ()
+  with
+  | exn -> Error (sprintf "Failed to delete session %S: %s" id (Exn.to_string exn))
+;;
+
+(* Yojson accepts NaN and infinities. A single such value in the first
+   history would make the whole index unreadable by Response.json(). *)
+let rec finite_numbers (json : Yojson.Safe.t) =
+  match json with
+  | `Float x -> Float.is_finite x
+  (* A numeric field such as a bracket score decodes integer literals as
+     floats, which can overflow even when the source contains only digits. *)
+  | `Intlit s -> Option.exists (Stdlib.float_of_string_opt s) ~f:Float.is_finite
+  | `Assoc fields -> List.for_all fields ~f:(fun (_, v) -> finite_numbers v)
+  | `List items | `Tuple items -> List.for_all items ~f:finite_numbers
+  | `Variant (_, Some v) -> finite_numbers v
+  | `Null | `Bool _ | `Int _ | `String _ | `Variant (_, None) -> true
+;;
+
+let addressable ~file ~id =
+  Result.is_ok (validate_stored_id id) && String.equal file (id ^ ".json")
+;;
+
+let map_sessions ~store_dir ~which ~f =
+  let files = try Sys_unix.ls_dir store_dir with _ -> [] in
+  List.filter_map files ~f:(fun file ->
+    if not (String.is_suffix file ~suffix:".json")
+    then None
+    else (
+      let session =
+        try
+          let path = Filename.concat store_dir file in
+          let json = Yojson.Safe.from_file path in
+          let s = Types.Session.t_of_yojson json in
+          if List.is_empty s.revisions
+          then None
+          else (
+            match which with
+            | `All -> Some s
+            | `Workbench -> Option.some_if (addressable ~file ~id:s.id && finite_numbers json) s)
+        with
+        | _ -> None
+      in
+      Option.map session ~f))
 ;;
 
 let list ~store_dir =
-  if not (Stdlib.Sys.file_exists store_dir)
-  then []
-  else (
-    try
-      Sys_unix.ls_dir store_dir
-      |> List.filter ~f:(fun f -> String.is_suffix f ~suffix:".json")
-      |> List.filter_map ~f:(fun f ->
-           let path = Filename.concat store_dir f in
-           try
-             let s = Yojson.Safe.from_file path |> Types.Session.t_of_yojson in
-             if List.is_empty s.revisions then None else Some s
-           with
-           | _ -> None)
-      |> List.sort ~compare:(fun a b -> String.compare a.id b.id)
-    with
-    | _ -> [])
+  map_sessions ~store_dir ~which:`All ~f:Fn.id
+  |> List.sort ~compare:(fun a b -> String.compare a.id b.id)
+;;
+
+let list_summaries ~store_dir ~summarize =
+  (* Only the canonical file can supply a row for an ID. Retain the first
+     detail in ID order without racing a second read. *)
+  let first : Types.Session.t option ref = ref None in
+  let rows =
+    map_sessions ~store_dir ~which:`Workbench ~f:(fun s ->
+      (match !first with
+       | Some current when String.compare current.id s.id <= 0 -> ()
+       | Some _ | None -> first := Some s);
+      s.id, summarize s)
+    |> List.sort ~compare:(fun (a, _) (b, _) -> String.compare a b)
+    |> List.map ~f:snd
+  in
+  rows, !first
 ;;
 
 let create_session

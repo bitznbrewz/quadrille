@@ -325,6 +325,13 @@ let%expect_test "Session_store persistence, immutable revisions, and ID sanitiza
           ()
         |> Result.ok_or_failwith
       in
+      (* Direct saves must not overwrite the canonical file with a session
+         whose embedded ID no longer matches it. *)
+      let path = Filename.concat tmp_dir "prosper_b2.json" in
+      let before = In_channel.read_all path in
+      let noncanonical = { sess with id = " prosper_b2 "; deck_name = "Wrong deck" } in
+      assert (Result.is_error (Refine.Session_store.save ~store_dir:tmp_dir noncanonical));
+      assert (String.equal before (In_channel.read_all path));
       let prop =
         Refine.Proposer.build_validated_proposal
           ~catalog
