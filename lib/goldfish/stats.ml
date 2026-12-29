@@ -31,45 +31,86 @@ module Distribution = struct
       max = 0.0;
     }
 
-  let percentile_sorted sorted p =
-    let n = Array.length sorted in
-    if n = 0 then 0.0
-    else if n = 1 then sorted.(0)
-    else
-      let pos = p *. Float.of_int (n - 1) in
-      let lo = Float.to_int (Float.round_down pos) in
-      let hi = Int.min (n - 1) (lo + 1) in
-      let frac = pos -. Float.of_int lo in
-      sorted.(lo) +. (frac *. (sorted.(hi) -. sorted.(lo)))
+  let singleton x =
+    {
+      count = 1;
+      mean = x;
+      std_dev = 0.0;
+      min = x;
+      p10 = x;
+      p25 = x;
+      median = x;
+      p75 = x;
+      p90 = x;
+      max = x;
+    }
 
-  let of_floats xs =
-    let arr = Array.of_list xs in
-    let n = Array.length arr in
-    if n = 0 then empty
-    else (
-      Array.sort arr ~compare:Float.compare;
-      let sum = Array.sum (module Float) arr ~f:Fn.id in
-      let mean = sum /. Float.of_int n in
+  (* Specialize the reduction at each call site so the histogram and the
+     sorted array use the same floating-point operations. *)
+  let[@inline always] of_sorted ~count ~get ~total ~sum =
+    if count = 0 then empty
+    else if count = 1 then singleton (get 0)
+    else
+      let percentile p =
+        let pos = p *. Float.of_int (count - 1) in
+        let lo = Float.to_int (Float.round_down pos) in
+        let hi = Int.min (count - 1) (lo + 1) in
+        let frac = pos -. Float.of_int lo in
+        let lower = get lo in
+        lower +. (frac *. (get hi -. lower))
+      in
+      let mean = total /. Float.of_int count in
       let sq_diff =
-        Array.sum (module Float) arr ~f:(fun x ->
+        sum (fun x ->
             let d = x -. mean in
             d *. d)
       in
-      let std_dev = Float.sqrt (sq_diff /. Float.of_int n) in
       {
-        count = n;
+        count;
         mean;
-        std_dev;
-        min = arr.(0);
-        p10 = percentile_sorted arr 0.10;
-        p25 = percentile_sorted arr 0.25;
-        median = percentile_sorted arr 0.50;
-        p75 = percentile_sorted arr 0.75;
-        p90 = percentile_sorted arr 0.90;
-        max = arr.(n - 1);
-      })
+        std_dev = Float.sqrt (sq_diff /. Float.of_int count);
+        min = get 0;
+        p10 = percentile 0.10;
+        p25 = percentile 0.25;
+        median = percentile 0.50;
+        p75 = percentile 0.75;
+        p90 = percentile 0.90;
+        max = get (count - 1);
+      }
 
-  let of_ints xs = of_floats (List.map xs ~f:Float.of_int)
+  let[@inline always] sum values ~f =
+    let acc = ref 0.0 in
+    for i = 0 to Array.length values - 1 do
+      acc := !acc +. f (Float.of_int values.(i))
+    done;
+    !acc
+
+  (* Every integer from -2^53 to 2^53 is exactly representable in binary64. *)
+  let exact_int_limit = 1 lsl 53
+
+  let of_array_inplace values =
+    (* Outside the exact range, compare the converted values so the sorter
+       can still recognize large runs that round to the same float. *)
+    let by_float x y = Float.compare (Float.of_int x) (Float.of_int y) in
+    let exact x = x >= -exact_int_limit && x <= exact_int_limit in
+    if not (Array.is_sorted values ~compare:by_float) then (
+      let compare = if Array.for_all values ~f:exact then Int.compare else by_float in
+      Array.sort values ~compare);
+    of_sorted ~count:(Array.length values) ~get:(fun i -> Float.of_int values.(i))
+      ~total:(sum values ~f:Fn.id) ~sum:(fun f -> sum values ~f)
+
+  let of_ints xs = of_array_inplace (Array.of_list xs)
+
+  let of_column scratch records ~f =
+    match Array.length records with
+    | 0 -> empty
+    | 1 -> singleton (Float.of_int (f records.(0)))
+    | _ ->
+        let values = Lazy.force scratch in
+        Array.iteri records ~f:(fun i r -> values.(i) <- f r);
+        of_array_inplace values
+
+  let of_hits records ~f = of_array_inplace (Array.filter_map records ~f)
 
   let to_string t =
     if t.count = 0 then "n/a"
@@ -155,70 +196,258 @@ end
 let rate num denom =
   if denom = 0 then 0.0 else Float.of_int num /. Float.of_int denom
 
+(* Count common values in one pass. Outliers mark the column for a rescan.
+   No per-observation storage survives the scan. *)
+module Histogram = struct
+  type t = { bins : int array; mutable needs_sort : bool }
+
+  let create ?(len = 64) () = { bins = Array.create ~len 0; needs_sort = false }
+
+  let[@inline always] add t x =
+    if x >= 0 && x < Array.length t.bins then t.bins.(x) <- t.bins.(x) + 1
+    else t.needs_sort <- true
+
+  (* Keep the variance reduction in sorted order. Multiplying a squared
+     difference by a frequency or precomputing it would change rounding. *)
+  let sum bins ~f =
+    Array.foldi bins ~init:0.0 ~f:(fun x acc n ->
+        let x = Float.of_int x in
+        let acc = ref acc in
+        for _ = 1 to n do
+          acc := !acc +. f x
+        done;
+        !acc)
+
+  let distribution { bins; needs_sort } ~fallback =
+    let count = Array.sum (module Int) bins ~f:Fn.id in
+    (* All nonnegative integer partial sums up to 2^53 are exact doubles.
+       Use the original sorted float reductions above that bound. *)
+    if needs_sort || count > Distribution.exact_int_limit / Array.length bins then
+      fallback ()
+    else
+      let rec select rank x =
+        let n = bins.(x) in
+        if rank < n then Float.of_int x else select (rank - n) (x + 1)
+      in
+      let total = Array.foldi bins ~init:0 ~f:(fun i acc n -> acc + (i * n)) in
+      Distribution.of_sorted ~count ~get:(fun i -> select i 0) ~total:(Float.of_int total)
+        ~sum:(fun f -> sum bins ~f)
+end
+
+module Turn_counts = struct
+  type t = {
+    lands : Histogram.t;
+    mana_available : Histogram.t;
+    mana_spent : Histogram.t;
+    cards_in_hand : Histogram.t;
+    mutable commander_out : int;
+    mutable interaction_held : int;
+  }
+
+  let create () =
+    {
+      lands = Histogram.create ();
+      mana_available = Histogram.create ();
+      mana_spent = Histogram.create ();
+      cards_in_hand = Histogram.create ();
+      commander_out = 0;
+      interaction_held = 0;
+    }
+
+  let[@inline always] add t (s : Turn_snapshot.t) =
+    Histogram.add t.lands s.lands;
+    Histogram.add t.mana_available s.mana_available;
+    Histogram.add t.mana_spent s.mana_spent;
+    Histogram.add t.cards_in_hand s.cards_in_hand;
+    if s.commander_in_play then t.commander_out <- t.commander_out + 1;
+    if s.mana_held_interaction > 0 then t.interaction_held <- t.interaction_held + 1
+
+  let summary ~n ~scratch ~snapshots idx counts : Turn_summary.t =
+    let dist get_bins (get_value : Turn_snapshot.t -> int) =
+      let fallback () = Distribution.of_column scratch (Lazy.force snapshots) ~f:get_value in
+      match counts with
+      | None -> fallback ()
+      | Some t -> Histogram.distribution (get_bins t) ~fallback
+    in
+    let fraction get_count test =
+      let count =
+        match counts with
+        | Some t -> get_count t
+        | None -> Array.count (Lazy.force snapshots) ~f:test
+      in
+      rate count n
+    in
+    {
+      turn = idx + 1;
+      lands = dist (fun t -> t.lands) (fun s -> s.lands);
+      mana_available = dist (fun t -> t.mana_available) (fun s -> s.mana_available);
+      mana_spent = dist (fun t -> t.mana_spent) (fun s -> s.mana_spent);
+      cards_in_hand = dist (fun t -> t.cards_in_hand) (fun s -> s.cards_in_hand);
+      commander_out_rate =
+        fraction (fun t -> t.commander_out) (fun s -> s.commander_in_play);
+      interaction_held_rate =
+        fraction (fun t -> t.interaction_held) (fun s -> s.mana_held_interaction > 0);
+    }
+
+  let empty idx : Turn_summary.t =
+    {
+      turn = idx + 1;
+      lands = Distribution.empty;
+      mana_available = Distribution.empty;
+      mana_spent = Distribution.empty;
+      cards_in_hand = Distribution.empty;
+      commander_out_rate = 0.0;
+      interaction_held_rate = 0.0;
+    }
+
+  (* For fewer games sorting small columns costs less than filling histograms.
+     Cap the number of simultaneous turns independently of the requested limit. *)
+  let min_games = 16
+  let max_buffered_turns = 64
+
+  let summarize (records : Game_record.t array) ~scratch ~turn_limit turns =
+    let n = Array.length records in
+    if n = 0 then Array.init turn_limit ~f:empty
+    else
+      (* Only materialize snapshots for a turn that needs sorting. All such
+         turns share one buffer, used only until their summary has been built. *)
+      let buffer = lazy (Array.create ~len:n records.(0).turns.(0)) in
+      let snapshots idx =
+        let snaps = Lazy.force buffer in
+        Array.iteri records ~f:(fun i r -> snaps.(i) <- r.turns.(idx));
+        snaps
+      in
+      (* Array.init evaluates index zero before allocating the result. Keep
+         this order for short records and impossible array lengths. *)
+      Array.init turn_limit ~f:(fun idx ->
+          let counts =
+            if n < min_games then None
+            else if not (Array.is_empty turns) then Some turns.(idx)
+            else (
+              let turn = create () in
+              Array.iter records ~f:(fun r -> add turn r.turns.(idx));
+              Some turn)
+          in
+          summary ~n ~scratch ~snapshots:(lazy (snapshots idx)) idx counts)
+end
+
+module Goal_counts = struct
+  type t = { turns : Histogram.t; mutable last_record : int }
+
+  (* Only index a bounded prefix. Later names can reuse an indexed histogram
+     or be summarized individually, without buffering every requested goal. *)
+  let max_indexed_goals = 1024
+
+  let first_hit entries name =
+    match List.Assoc.find_or_null entries ~equal:String.equal name with
+    | Null -> None
+    | This hit -> hit
+
+  let index goal_names ~turn_limit =
+    let by_name = String.Table.create () in
+    List.iter (List.take goal_names max_indexed_goals) ~f:(fun name ->
+        ignore
+          (Hashtbl.find_or_add by_name name ~default:(fun () ->
+               { turns = Histogram.create ~len:(turn_limit + 1) (); last_record = -1 })
+           : t));
+    let distinct = Hashtbl.length by_name in
+    let rec add i remaining entries =
+      match entries with
+      | [] -> ()
+      | (name, hit) :: rest ->
+          (match Hashtbl.find_or_null by_name name with
+          | This goal when goal.last_record <> i ->
+              (* The first match wins even if it records a miss. *)
+              goal.last_record <- i;
+              Option.iter hit ~f:(Histogram.add goal.turns);
+              if remaining > 1 then add i (remaining - 1) rest
+          | This _ | Null -> add i remaining rest)
+    in
+    let add_record =
+      match goal_names with
+      | name :: _ when distinct = 1 ->
+          (* Compare directly instead of hashing every entry for one label. *)
+          let goal = Hashtbl.find_exn by_name name in
+          fun _ entries ->
+            Option.iter (first_hit entries name) ~f:(Histogram.add goal.turns)
+      | _ -> fun i entries -> if distinct > 0 then add i distinct entries
+    in
+    by_name, add_record
+
+  let summary (records : Game_record.t array) ~turn_limit by_name goal_name
+      : Goal_summary.t =
+    let n = Array.length records in
+    let hit (r : Game_record.t) = first_hit r.goals_reached goal_name in
+    let cumulative_rates bins =
+      let cumulative = ref 0 in
+      Array.init turn_limit ~f:(fun i ->
+          cumulative := !cumulative + bins.(i + 1);
+          rate !cumulative n)
+    in
+    (* Out-of-range hits still count towards the distribution and overall rate. *)
+    let turn_reached, reached_by_turn =
+      match Hashtbl.find by_name goal_name with
+      | Some t ->
+          let fallback () = Distribution.of_hits records ~f:hit in
+          Histogram.distribution t.turns ~fallback, cumulative_rates t.turns.bins
+      | None ->
+          let hits = Array.filter_map records ~f:hit in
+          if Array.is_empty hits then Distribution.empty, Array.create ~len:turn_limit 0.
+          else
+            let bins = Array.create ~len:(turn_limit + 1) 0 in
+            Array.iter hits ~f:(fun x ->
+                if x >= 1 && x <= turn_limit then bins.(x) <- bins.(x) + 1);
+            Distribution.of_array_inplace hits, cumulative_rates bins
+    in
+    {
+      goal_name;
+      reached_count = turn_reached.count;
+      reached_rate = rate turn_reached.count n;
+      turn_reached;
+      reached_by_turn;
+    }
+end
+
 let summarize ~deck_name ~commander_name ~strategy_name ~turn_limit ~base_seed
     ~goal_names (records : Game_record.t array) : Simulation_summary.t =
   let n = Array.length records in
-  let rec_list = Array.to_list records in
-  let kept_seven = List.count rec_list ~f:(fun r -> r.kept_opening_seven) in
-  let kept_at_7 = List.count rec_list ~f:(fun r -> r.kept_at_seven_cards) in
-  let mulligans =
-    Distribution.of_ints (List.map rec_list ~f:(fun r -> r.mulligans_taken))
+  (* Validate the shape before building the goal index or reading goal lists.
+     Ragged inputs take the same turn-by-turn path as long games. *)
+  let batch =
+    n >= Turn_counts.min_games && turn_limit >= 0
+    && turn_limit <= Turn_counts.max_buffered_turns
+    && Array.for_all records ~f:(fun r -> Array.length r.turns >= turn_limit)
   in
-  let opening_hand_size =
-    Distribution.of_ints (List.map rec_list ~f:(fun r -> r.opening_hand_size))
+  (* Each fallback finishes sorting its column before the next one starts. *)
+  let scratch = lazy (Array.create ~len:n 0) in
+  let turns =
+    if batch then Array.init turn_limit ~f:(fun _ -> Turn_counts.create ()) else [||]
   in
-  let cmd_turns = List.filter_map rec_list ~f:(fun r -> r.commander_cast_turn) in
-  let commander_cast_count = List.length cmd_turns in
-  let by_turn =
-    Array.init turn_limit ~f:(fun idx ->
-        let turn = idx + 1 in
-        let snaps =
-          List.filter_map rec_list ~f:(fun r ->
-              Option.some_if (idx < Array.length r.turns) r.turns.(idx))
-        in
-        let total = List.length snaps in
-        let cmd_out = List.count snaps ~f:(fun s -> s.commander_in_play) in
-        let inter_held = List.count snaps ~f:(fun s -> s.mana_held_interaction > 0) in
-        {
-          Turn_summary.turn;
-          lands = Distribution.of_ints (List.map snaps ~f:(fun s -> s.lands));
-          mana_available =
-            Distribution.of_ints (List.map snaps ~f:(fun s -> s.mana_available));
-          mana_spent =
-            Distribution.of_ints (List.map snaps ~f:(fun s -> s.mana_spent));
-          cards_in_hand =
-            Distribution.of_ints (List.map snaps ~f:(fun s -> s.cards_in_hand));
-          commander_out_rate = rate cmd_out total;
-          interaction_held_rate = rate inter_held total;
-        })
+  let kept_opening_seven = ref 0 in
+  let kept_at_seven_cards = ref 0 in
+  let mulligans = Histogram.create () in
+  let opening_hand_size = Histogram.create () in
+  let cmd_turns = Histogram.create () in
+  let by_name, add_goals =
+    Goal_counts.index (if batch then goal_names else []) ~turn_limit
   in
-  let goals =
-    let len = Int.max 0 turn_limit in
-    List.map goal_names ~f:(fun goal_name ->
-        let turns =
-          List.filter_map rec_list ~f:(fun r ->
-              match List.Assoc.find r.goals_reached ~equal:String.equal goal_name with
-              | Some (Some t) -> Some t
-              | _ -> None)
-        in
-        let reached_count = List.length turns in
-        let on_turn = Array.create ~len 0 in
-        List.iter turns ~f:(fun t ->
-            if t >= 1 && t <= len then on_turn.(t - 1) <- on_turn.(t - 1) + 1);
-        let cum = ref 0 in
-        let reached_by_turn =
-          Array.init len ~f:(fun idx ->
-              cum := !cum + on_turn.(idx);
-              rate !cum n)
-        in
-        {
-          Goal_summary.goal_name;
-          reached_count;
-          reached_rate = rate reached_count n;
-          turn_reached = Distribution.of_ints turns;
-          reached_by_turn;
-        })
+  Array.iteri records ~f:(fun i r ->
+      if r.kept_opening_seven then Int.incr kept_opening_seven;
+      if r.kept_at_seven_cards then Int.incr kept_at_seven_cards;
+      Histogram.add mulligans r.mulligans_taken;
+      Histogram.add opening_hand_size r.opening_hand_size;
+      Option.iter r.commander_cast_turn ~f:(Histogram.add cmd_turns);
+      for idx = 0 to Array.length turns - 1 do
+        Turn_counts.add turns.(idx) r.turns.(idx)
+      done;
+      add_goals i r.goals_reached);
+  let by_turn = Turn_counts.summarize records ~scratch ~turn_limit turns in
+  let commander_cast_turn =
+    Histogram.distribution cmd_turns ~fallback:(fun () ->
+        Distribution.of_hits records ~f:(fun r -> r.commander_cast_turn))
   in
+  let commander_cast_count = commander_cast_turn.count in
+  let goals = List.map goal_names ~f:(Goal_counts.summary records ~turn_limit by_name) in
   {
     deck_name;
     commander_name;
@@ -226,13 +455,17 @@ let summarize ~deck_name ~commander_name ~strategy_name ~turn_limit ~base_seed
     num_games = n;
     turn_limit;
     base_seed;
-    keep_opening_seven_rate = rate kept_seven n;
-    keep_seven_cards_rate = rate kept_at_7 n;
-    mulligans;
-    opening_hand_size;
+    keep_opening_seven_rate = rate !kept_opening_seven n;
+    keep_seven_cards_rate = rate !kept_at_seven_cards n;
+    mulligans =
+      Histogram.distribution mulligans ~fallback:(fun () ->
+          Distribution.of_column scratch records ~f:(fun r -> r.mulligans_taken));
+    opening_hand_size =
+      Histogram.distribution opening_hand_size ~fallback:(fun () ->
+          Distribution.of_column scratch records ~f:(fun r -> r.opening_hand_size));
     commander_cast_count;
     commander_cast_rate = rate commander_cast_count n;
-    commander_cast_turn = Distribution.of_ints cmd_turns;
+    commander_cast_turn;
     by_turn;
     goals;
   }
