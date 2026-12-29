@@ -23,10 +23,25 @@ val proposed_spell
   -> Cr_object.t * Evaluated_characteristics.t
 val iter_statics
   :  ?controller:Seat.t
+  -> ?matches_static:(Cr_card_dsl.Static_def.t -> bool)
   -> t
   -> eval:Evaluated_characteristics.t Ids.Card_instance_id.Map.t
   -> f:(Eval_filter.context -> Cr_card_dsl.Static_def.t -> unit)
   -> unit
+val has_spell_rule
+  : t -> eval:Evaluated_characteristics.t Ids.Card_instance_id.Map.t -> bool
+val has_grant_cast_keyword
+  : t -> eval:Evaluated_characteristics.t Ids.Card_instance_id.Map.t -> bool
+val has_krrik
+  : t -> eval:Evaluated_characteristics.t Ids.Card_instance_id.Map.t -> Seat.t -> bool
+val has_spend_as_any_color
+  : t -> eval:Evaluated_characteristics.t Ids.Card_instance_id.Map.t -> Seat.t -> bool
+val has_activation_discount
+  : t -> eval:Evaluated_characteristics.t Ids.Card_instance_id.Map.t -> bool
+val has_library_top
+  : t -> eval:Evaluated_characteristics.t Ids.Card_instance_id.Map.t -> bool
+val has_paying_for_mana
+  : t -> eval:Evaluated_characteristics.t Ids.Card_instance_id.Map.t -> bool
 val grant_play
   :  ?mode:Play_permission.mode -> t -> player:Seat.t -> lands:bool -> zone:Zone.t -> scope:Play_permission.scope
   -> duration:Dsl.Permission_duration.t -> free_cast:bool -> stack_exit:Cr_object.stack_exit -> unit

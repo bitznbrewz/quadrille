@@ -70,18 +70,19 @@ let static_condition (ctx : Eval_filter.context) ~value (cond : Dsl.Static_condi
 let rec filter_world_for_bf t ~bf_lazy : Eval_filter.world =
   let n_players = Array.length t.players in
   let make_world ~graveyard : Eval_filter.world =
-    let gy_index_cache = Array.create ~len:n_players None in
+    let gy_index_cache = lazy (Array.create ~len:n_players None) in
     let graveyard_entry seat id =
+      let cache = Lazy.force gy_index_cache in
       let idx = Seat.to_int seat in
       let tbl =
-        match gy_index_cache.(idx) with
+        match cache.(idx) with
         | Some tbl -> tbl
         | None ->
           let entries = graveyard seat in
           let tbl = Ids.Card_instance_id.Table.create ~size:(List.length entries) () in
           List.iter entries ~f:(fun (((obj : Cr_object.t), _) as entry) ->
             Hashtbl.set tbl ~key:obj.id ~data:entry);
-          gy_index_cache.(idx) <- Some tbl;
+          cache.(idx) <- Some tbl;
           tbl
       in
       Hashtbl.find tbl id
@@ -107,7 +108,7 @@ let rec filter_world_for_bf t ~bf_lazy : Eval_filter.world =
     ; graveyard_size = (fun s -> List.length (player t s).graveyard)
     ; graveyard
     ; graveyard_entry
-    ; count_graveyard_cache = Hashtbl.Poly.create ~size:8 ()
+    ; count_graveyard_cache = lazy (Hashtbl.Poly.create ~size:8 ())
     ; commander_casts =
         (fun s ->
           Map.fold (player t s).commander_casts ~init:0 ~f:(fun ~key:_ ~data n -> n + data))
@@ -131,97 +132,95 @@ let rec filter_world_for_bf t ~bf_lazy : Eval_filter.world =
         per-seat: stabilized seats keep their converged values while oscillating seats run
         their own seat-local iteration budget [distinct_in_seat + 1] so unrelated CDAs in
         other seats never perturb an oscillating CDA. *)
-  let raw_gy_by_seat =
-    Array.init n_players ~f:(fun idx ->
-      lazy
-        (List.map t.players.(idx).graveyard ~f:(fun id ->
-           let obj = obj_exn t id in
-           obj, Cr_layers.outside_battlefield ~extra_defs:t.extra_defs obj)))
-  in
-  let distinct_cda_count entries =
-    List.fold
-      entries
-      ~init:String.Set.empty
-      ~f:(fun acc (_, (ev : Evaluated_characteristics.t)) ->
-        let def =
-          Dsl.rules_for_face
-            ~legacy_pre_track_b:t.legacy_pre_track_b_rules
-            ~extra_defs:t.extra_defs
-            ev.face
-        in
-        match Dsl.Static_def.self_cda_pt def.statics with
-        | Some _ -> Set.add acc ev.name
-        | None -> acc)
-    |> Set.length
-  in
-  let step_entries ~world entries =
-    let seat_changed = ref false in
-    let next_entries =
-      List.map entries ~f:(fun ((obj : Cr_object.t), (ev : Evaluated_characteristics.t)) ->
-        let def =
-          Dsl.rules_for_face
-            ~legacy_pre_track_b:t.legacy_pre_track_b_rules
-            ~extra_defs:t.extra_defs
-            ev.face
-        in
-        let updated =
-          List.fold def.statics ~init:ev ~f:(fun acc static_def ->
-            match continuous_grant_of_static static_def with
-            | Some { cond; filter = Self; mods } ->
-              let cda_ctx : Eval_filter.context =
-                { world
-                ; controller = obj.owner
-                ; source = Some obj
-                ; affected = None
-                ; x = 0
-                ; trigger_amount = 0
-                }
-              in
-              let value q = Eval_filter.quantity cda_ctx ~controller:obj.owner q in
-              if not (static_condition cda_ctx ~value cond)
-              then acc
-              else
-                List.fold mods ~init:acc ~f:(fun acc2 -> function
-                  | Set_cda_pt (pq, tq) ->
-                    let p = Some (value pq)
-                    and tg = Some (value tq) in
-                    { acc2 with
-                      base_power = p
-                    ; base_toughness = tg
-                    ; power = p
-                    ; toughness = tg
-                    }
-                  | Add_legendary
-                  | Remove_legendary
-                  | Add_type _
-                  | Add_subtype _
-                  | Set_types_and_subtypes _
-                  | Become_basic_land _
-                  | Add_basic_land_type _
-                  | Set_colors _
-                  | Add_color _
-                  | Remove_all_abilities
-                  | Add_keyword _
-                  | Grant_ability _
-                  | Restrict _
-                  | Cant_block
-                  | Set_base_stat _
-                  | Set_base_pt _
-                  | Modify_pt _
-                  | Switch_pt -> acc2)
-            | Some _ | None -> acc)
-        in
-        if not
-             (Option.equal Int.equal ev.power updated.power
-              && Option.equal Int.equal ev.toughness updated.toughness)
-        then seat_changed := true;
-        obj, updated)
-    in
-    next_entries, !seat_changed
-  in
   let resolved_all_gy =
     lazy
-      (let raw_arr = Array.map raw_gy_by_seat ~f:Lazy.force in
+      (let raw_arr =
+         Array.init n_players ~f:(fun idx ->
+           List.map t.players.(idx).graveyard ~f:(fun id ->
+             let obj = obj_exn t id in
+             obj, Cr_layers.outside_battlefield ~extra_defs:t.extra_defs obj))
+       in
+       let distinct_cda_count entries =
+         List.fold
+           entries
+           ~init:String.Set.empty
+           ~f:(fun acc (_, (ev : Evaluated_characteristics.t)) ->
+             let def =
+               Dsl.rules_for_face
+                 ~legacy_pre_track_b:t.legacy_pre_track_b_rules
+                 ~extra_defs:t.extra_defs
+                 ev.face
+             in
+             match Dsl.Static_def.self_cda_pt def.statics with
+             | Some _ -> Set.add acc ev.name
+             | None -> acc)
+         |> Set.length
+       in
+       let step_entries ~world entries =
+         let seat_changed = ref false in
+         let next_entries =
+           List.map entries ~f:(fun ((obj : Cr_object.t), (ev : Evaluated_characteristics.t)) ->
+             let def =
+               Dsl.rules_for_face
+                 ~legacy_pre_track_b:t.legacy_pre_track_b_rules
+                 ~extra_defs:t.extra_defs
+                 ev.face
+             in
+             let updated =
+               List.fold def.statics ~init:ev ~f:(fun acc static_def ->
+                 match continuous_grant_of_static static_def with
+                 | Some { cond; filter = Self; mods } ->
+                   let cda_ctx : Eval_filter.context =
+                     { world
+                     ; controller = obj.owner
+                     ; source = Some obj
+                     ; affected = None
+                     ; x = 0
+                     ; trigger_amount = 0
+                     }
+                   in
+                   let value q = Eval_filter.quantity cda_ctx ~controller:obj.owner q in
+                   if not (static_condition cda_ctx ~value cond)
+                   then acc
+                   else
+                     List.fold mods ~init:acc ~f:(fun acc2 -> function
+                       | Set_cda_pt (pq, tq) ->
+                         let p = Some (value pq)
+                         and tg = Some (value tq) in
+                         { acc2 with
+                           base_power = p
+                         ; base_toughness = tg
+                         ; power = p
+                         ; toughness = tg
+                         }
+                       | Add_legendary
+                       | Remove_legendary
+                       | Add_type _
+                       | Add_subtype _
+                       | Set_types_and_subtypes _
+                       | Become_basic_land _
+                       | Add_basic_land_type _
+                       | Set_colors _
+                       | Add_color _
+                       | Remove_all_abilities
+                       | Add_keyword _
+                       | Grant_ability _
+                       | Restrict _
+                       | Cant_block
+                       | Set_base_stat _
+                       | Set_base_pt _
+                       | Modify_pt _
+                       | Switch_pt -> acc2)
+                 | Some _ | None -> acc)
+             in
+             if not
+                  (Option.equal Int.equal ev.power updated.power
+                   && Option.equal Int.equal ev.toughness updated.toughness)
+             then seat_changed := true;
+             obj, updated)
+         in
+         next_entries, !seat_changed
+       in
        let per_seat_distinct = Array.map raw_arr ~f:distinct_cda_count in
        let total_distinct = Array.fold per_seat_distinct ~init:0 ~f:( + ) in
        if total_distinct = 0
@@ -844,6 +843,88 @@ let eval_cache_matches t (entry : eval_cache_entry) =
         check_objs 0)))
 ;;
 
+let compute_battlefield_statics t (map : Evaluated_characteristics.t Ids.Card_instance_id.Map.t)
+  : battlefield_statics
+  =
+  let active_rev = ref [] in
+  let has_cost_modifier = ref false in
+  let has_grant_cast_keyword = ref false in
+  let has_krrik = ref false in
+  let has_spend_as_any_color = ref false in
+  let has_urza = ref false in
+  let has_activation_discount = ref false in
+  let has_library_top = ref false in
+  let has_paying_for_mana = ref false in
+  List.iter t.battlefield ~f:(fun id ->
+    match Map.find map id with
+    | None -> ()
+    | Some ev ->
+      if (not !has_paying_for_mana)
+         && List.exists ev.granted_abilities ~f:(function
+           | Tap_for_spells _ -> true
+           | _ -> false)
+      then has_paying_for_mana := true;
+      if not ev.Evaluated_characteristics.abilities_removed
+      then (
+        let def = active_rules t ev in
+        if (not !has_paying_for_mana)
+           && List.exists def.mana_abilities ~f:(function
+             | Restricted _ -> true
+             | _ -> false)
+        then has_paying_for_mana := true;
+        match def.statics with
+        | [] -> ()
+        | statics ->
+          active_rev := (obj_exn t id, ev, statics) :: !active_rev;
+          List.iter statics ~f:(function
+            | Dsl.Static_def.Cost_modifier _ -> has_cost_modifier := true
+            | Grant_cast_keyword _ -> has_grant_cast_keyword := true
+            | Special Krrik_phyrexian_black -> has_krrik := true
+            | Mana_rule `Spend_as_any_color -> has_spend_as_any_color := true
+            | Special Urza_artifacts_tap_for_blue -> has_urza := true
+            | Activation_cost_modifier _ -> has_activation_discount := true
+            | Look_at_library_top _ | Play_from_top _ -> has_library_top := true
+            | Continuous_grant _
+            | Entry _
+            | Additional_spell_triggers _
+            | Mana_rule (`Retain _)
+            | Opening_hand_battlefield
+            | Max_hand_size _
+            | Attack_tax _
+            | Cant_be_countered _
+            | Channel_reduction _
+            | Untap_on_others_steps _
+            | Combat_requirement _
+            | Replace_tokens _
+            | Sacrifice_when_unattached
+            | Extra_modes_with_commander
+            | Replace _
+            | Skip_opp_extra_turns
+            | Doesnt_untap_in_untap_step
+            | Replace_graveyard_with_exile
+            | Additional_land_drops _
+            | Saga_chapters _
+            | Special _ -> ())));
+  { active_statics = List.rev !active_rev
+  ; has_cost_modifier = !has_cost_modifier
+  ; has_grant_cast_keyword = !has_grant_cast_keyword
+  ; has_krrik = !has_krrik
+  ; has_spend_as_any_color = !has_spend_as_any_color
+  ; has_urza = !has_urza
+  ; has_activation_discount = !has_activation_discount
+  ; has_library_top = !has_library_top
+  ; has_paying_for_mana = !has_paying_for_mana
+  }
+;;
+
+let statics_summary_for t ~eval : battlefield_statics option =
+  match t.eval_cache with
+  | Some entry
+    when phys_equal eval entry.map && phys_equal t.battlefield entry.battlefield_ref ->
+    Some (Lazy.force entry.statics_summary)
+  | _ -> None
+;;
+
 let build_eval_cache_entry t objects map : eval_cache_entry =
   let in_combat = is_combat_attack_phase t.phase in
   let has_attacks = in_combat && not (List.is_empty t.combat.attacks) in
@@ -933,6 +1014,7 @@ let build_eval_cache_entry t objects map : eval_cache_entry =
   ; obj_refs
   ; obj_keys
   ; effect_states
+  ; statics_summary = lazy (compute_battlefield_statics t map)
   }
 ;;
 
@@ -1056,28 +1138,127 @@ let evaluate_entry t (obj : Cr_object.t) =
 
 let has_active_static t ?eval ?controller (pred : Dsl.Static_def.t -> bool) =
   let eval = match eval with Some e -> e | None -> evaluate_battlefield t in
-  List.exists t.battlefield ~f:(fun id ->
-    match find_obj t id, Map.find eval id with
-    | Some obj, Some ev when (not obj.phased_out) && not ev.abilities_removed ->
+  match statics_summary_for t ~eval with
+  | Some summary ->
+    List.exists summary.active_statics ~f:(fun (_obj, ev, statics) ->
       let ctrl_ok =
         Option.value_map controller ~default:true ~f:(fun c -> Seat.equal ev.controller c)
       in
-      ctrl_ok && List.exists (active_rules t ev).statics ~f:pred
-    | _ -> false)
+      ctrl_ok && List.exists statics ~f:pred)
+  | None ->
+    List.exists t.battlefield ~f:(fun id ->
+      match find_obj t id, Map.find eval id with
+      | Some obj, Some ev when (not obj.phased_out) && not ev.abilities_removed ->
+        let ctrl_ok =
+          Option.value_map controller ~default:true ~f:(fun c -> Seat.equal ev.controller c)
+        in
+        ctrl_ok && List.exists (active_rules t ev).statics ~f:pred
+      | _ -> false)
 ;;
 
-let iter_statics ?controller t ~eval ~f =
-  List.iter t.battlefield ~f:(fun id ->
-    match Map.find eval id with
-    | Some ev when not ev.Evaluated_characteristics.abilities_removed
-                   && Option.value_map controller ~default:true ~f:(Seat.equal ev.controller) ->
-      (match (active_rules t ev).statics with
-       | [] -> ()
-       | statics ->
-         let source = obj_exn t id in
-         let ctx = filter_context ~source t ~eval ~controller:ev.controller in
-         List.iter statics ~f:(f ctx))
-    | _ -> ())
+let has_spell_rule t ~eval =
+  match statics_summary_for t ~eval with
+  | Some s -> s.has_cost_modifier || s.has_grant_cast_keyword
+  | None ->
+    has_active_static t ~eval (function
+      | Cost_modifier _ | Grant_cast_keyword _ -> true
+      | _ -> false)
+;;
+
+let has_grant_cast_keyword t ~eval =
+  match statics_summary_for t ~eval with
+  | Some s -> s.has_grant_cast_keyword
+  | None ->
+    has_active_static t ~eval (function
+      | Grant_cast_keyword _ -> true
+      | _ -> false)
+;;
+
+let has_krrik t ~eval seat =
+  match statics_summary_for t ~eval with
+  | Some s when not s.has_krrik -> false
+  | _ ->
+    has_active_static t ~eval ~controller:seat (function
+      | Special Krrik_phyrexian_black -> true
+      | _ -> false)
+;;
+
+let has_spend_as_any_color t ~eval seat =
+  match statics_summary_for t ~eval with
+  | Some s when not s.has_spend_as_any_color -> false
+  | _ ->
+    has_active_static t ~eval ~controller:seat (Dsl.Static_def.equal (Mana_rule `Spend_as_any_color))
+;;
+
+let has_activation_discount t ~eval =
+  match statics_summary_for t ~eval with
+  | Some s -> s.has_activation_discount
+  | None ->
+    has_active_static t ~eval (function
+      | Activation_cost_modifier _ -> true
+      | _ -> false)
+;;
+
+let has_library_top t ~eval =
+  match statics_summary_for t ~eval with
+  | Some s -> s.has_library_top
+  | None ->
+    has_active_static t ~eval (function
+      | Look_at_library_top _ | Play_from_top _ -> true
+      | _ -> false)
+;;
+
+let has_paying_for_mana t ~eval =
+  match statics_summary_for t ~eval with
+  | Some s -> s.has_paying_for_mana
+  | None -> true
+;;
+
+let iter_statics ?controller ?matches_static t ~eval ~f =
+  let world = lazy (filter_world t eval) in
+  let visit source (ev : Evaluated_characteristics.t) statics =
+    let ctrl_ok =
+      Option.value_map controller ~default:true ~f:(Seat.equal ev.controller)
+    in
+    if ctrl_ok
+    then (
+      let ctx = ref None in
+      let get_ctx () =
+        match !ctx with
+        | Some c -> c
+        | None ->
+          let c : Eval_filter.context =
+            { world = Lazy.force world
+            ; controller = ev.controller
+            ; source = Some source
+            ; affected = None
+            ; x = 0
+            ; trigger_amount = 0
+            }
+          in
+          ctx := Some c;
+          c
+      in
+      List.iter statics ~f:(fun st ->
+        let ok =
+          match matches_static with
+          | None -> true
+          | Some pred -> pred st
+        in
+        if ok then f (get_ctx ()) st))
+  in
+  match statics_summary_for t ~eval with
+  | Some summary ->
+    List.iter summary.active_statics ~f:(fun (source, ev, statics) ->
+      visit source ev statics)
+  | None ->
+    List.iter t.battlefield ~f:(fun id ->
+      match Map.find eval id with
+      | Some ev when not ev.Evaluated_characteristics.abilities_removed ->
+        (match (active_rules t ev).statics with
+         | [] -> ()
+         | statics -> visit (obj_exn t id) ev statics)
+      | _ -> ())
 ;;
 
 let grant_play ?(mode = Play_permission.Normal) t ~player ~lands ~zone ~scope ~duration ~free_cast ~stack_exit =
@@ -1506,17 +1687,22 @@ let untapped_mana_sources
   =
   let eval = match eval with Some e -> e | None -> evaluate_battlefield t in
   let p = player t seat in
+  let check_urza =
+    match statics_summary_for t ~eval with
+    | Some s -> s.has_urza
+    | None -> true
+  in
   let has_urza = ref false in
   let controls_artifact = ref false in
   let own_basic_mask = ref 0 in
   List.iter t.battlefield ~f:(fun id ->
-    match find_obj t id, Map.find eval id with
-    | Some obj, Some ev when (not obj.phased_out) && Seat.equal ev.controller seat ->
+    match Map.find eval id with
+    | Some ev when Seat.equal ev.controller seat ->
       if Evaluated_characteristics.is_artifact ev then controls_artifact := true;
       List.iter ev.subtypes ~f:(function
         | Subtype.Basic blt -> own_basic_mask := !own_basic_mask lor basic_land_bit blt
         | _ -> ());
-      if (not !has_urza) && not ev.abilities_removed
+      if check_urza && (not !has_urza) && not ev.abilities_removed
       then (
         match (active_rules t ev).statics with
         | [] -> ()

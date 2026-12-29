@@ -16,7 +16,9 @@ let attack_tax_against_target ~attacking_planeswalker t ~defender ~num_attackers
   else (
     let eval = evaluate_battlefield t in
     let tax = ref 0 in
-    iter_statics t ~eval ~f:(fun ctx -> function
+    iter_statics ~controller:defender
+      ~matches_static:(function Attack_tax _ -> true | _ -> false)
+      t ~eval ~f:(fun ctx -> function
       | Attack_tax { amount; planeswalkers }
         when Seat.equal ctx.controller defender && (planeswalkers || not attacking_planeswalker) ->
         tax := !tax + Int.max 0 (Eval_filter.quantity ctx ~controller:defender amount)
