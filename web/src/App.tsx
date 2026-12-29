@@ -173,7 +173,7 @@ interface CompactLogItem {
   title?: string;
 }
 
-function compactLogEntries(entries: VisibleLogEntry[]): CompactLogItem[] {
+function compactLogEntries(entries: readonly VisibleLogEntry[]): CompactLogItem[] {
   // Pass 1: drop empty phase-transition lines (a phase header immediately followed by
   // another Turn/phase header, where zero gameplay actions occurred in between).
   const trimmed: VisibleLogEntry[] = [];
@@ -248,26 +248,20 @@ function compactLogEntries(entries: VisibleLogEntry[]): CompactLogItem[] {
   return out;
 }
 
-const ChatLogPanel: React.FC<{
-  mySeat: Seat | null;
-  onCommand: (c: Command) => number;
-  onClose?: () => void;
-}> = React.memo(({ mySeat, onCommand, onClose }) => {
+type LogTab = 'all' | 'actions' | 'chat';
+
+// Only a tab change or a new log snapshot should revisit the rows while typing.
+const LogList = React.memo(function LogList({ sideTab }: { sideTab: LogTab }) {
   const logEntries = useLogEntries();
-  const [sideTab, setSideTab] = useState<'all' | 'actions' | 'chat'>('all');
-  const [chatText, setChatText] = useState('');
   const logListRef = useRef<HTMLDivElement | null>(null);
 
-  const displayLogs = useMemo<CompactLogItem[]>(() => {
-    const filtered = logEntries.filter((entry) => {
-      if (sideTab === 'all') return true;
-      if (sideTab === 'chat') return entry.kind[0] === 'Chat';
-      return entry.kind[0] !== 'Chat';
-    });
-    return sideTab === 'chat'
-      ? filtered.map((entry) => ({ key: String(entry.id), entry, text: entry.text }))
-      : compactLogEntries(filtered);
-  }, [logEntries, sideTab]);
+  const displayLogs: CompactLogItem[] = sideTab === 'chat'
+    ? logEntries
+        .filter((entry) => entry.kind[0] === 'Chat')
+        .map((entry) => ({ key: String(entry.id), entry, text: entry.text }))
+    : compactLogEntries(
+        sideTab === 'all' ? logEntries : logEntries.filter((entry) => entry.kind[0] !== 'Chat'),
+      );
 
   useEffect(() => {
     const el = logListRef.current;
@@ -275,6 +269,31 @@ const ChatLogPanel: React.FC<{
       el.scrollTop = el.scrollHeight;
     }
   }, [displayLogs.length]);
+
+  return (
+    <div className="log-list" ref={logListRef}>
+      {displayLogs.map(({ key, entry, text, title }) => {
+        const tone = classifyLogTone(entry);
+        return (
+          <div key={key} className={`log-item kind-${entry.kind[0]} ${tone}`} title={title}>
+            {tone === 'log-tone-damage' && <span className="log-tone-glyph" aria-hidden="true">⚔</span>}
+            {tone === 'log-tone-heal' && <span className="log-tone-glyph" aria-hidden="true">+</span>}
+            {tone === 'log-tone-spell' && <span className="log-tone-glyph" aria-hidden="true">✦</span>}
+            <span>{text}</span>
+          </div>
+        );
+      })}
+    </div>
+  );
+});
+
+const ChatLogPanel: React.FC<{
+  mySeat: Seat | null;
+  onCommand: (c: Command) => number;
+  onClose?: () => void;
+}> = React.memo(({ mySeat, onCommand, onClose }) => {
+  const [sideTab, setSideTab] = useState<LogTab>('all');
+  const [chatText, setChatText] = useState('');
 
   return (
     <aside className="side-panel">
@@ -300,19 +319,7 @@ const ChatLogPanel: React.FC<{
           </button>
         )}
       </div>
-      <div className="log-list" ref={logListRef}>
-        {displayLogs.map(({ key, entry, text, title }) => {
-          const tone = classifyLogTone(entry);
-          return (
-            <div key={key} className={`log-item kind-${entry.kind[0]} ${tone}`} title={title}>
-              {tone === 'log-tone-damage' && <span className="log-tone-glyph" aria-hidden="true">⚔</span>}
-              {tone === 'log-tone-heal' && <span className="log-tone-glyph" aria-hidden="true">+</span>}
-              {tone === 'log-tone-spell' && <span className="log-tone-glyph" aria-hidden="true">✦</span>}
-              <span>{text}</span>
-            </div>
-          );
-        })}
-      </div>
+      <LogList sideTab={sideTab} />
       <form
         className="chat-form"
         onSubmit={(e) => {
