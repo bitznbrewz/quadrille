@@ -247,6 +247,14 @@ let filter_readiness_for_viewer
     { r with coverage })
 ;;
 
+(* Manual lobbies never expose readiness. Skip deck coverage before either a
+   direct projection or the shared computation for a broadcast. *)
+let rules_state_readiness (t : manager_state) (room : room) =
+  match room.rules_session, room.rules_mode with
+  | None, Manual -> []
+  | Some _, _ | None, Rules_enforced -> compute_seats_readiness t room
+;;
+
 let project_room_rules_state_with
   ?base_readiness
   ?recovery_notice
@@ -259,7 +267,7 @@ let project_room_rules_state_with
   let base_readiness =
     match base_readiness with
     | Some r -> r
-    | None -> compute_seats_readiness t room
+    | None -> rules_state_readiness t room
   in
   let seats_readiness = filter_readiness_for_viewer t room ~viewer base_readiness in
   let recovery_notice =
@@ -381,7 +389,7 @@ let send_rules_state_to_client
 ;;
 
 let broadcast_rules_state (t : manager_state) (room : room) =
-  let base_readiness = compute_seats_readiness t room in
+  let base_readiness = rules_state_readiness t room in
   let recovery_notice = effective_recovery_notice room in
   let public_snapshot =
     Option.map room.rules_session ~f:Rules_session.public_rules_snapshot
