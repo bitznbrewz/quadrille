@@ -32,7 +32,11 @@ async function openChat(t: TestContext, board: 'classic' | 'observatory') {
     setValue.call(input, draft);
     input.dispatchEvent(new window.Event('input', { bubbles: true }));
   });
-  return { ...table, socket, input, send, type };
+  const tab = (name: string) => act(() => {
+    Array.from(document.querySelectorAll<HTMLButtonElement>('.side-tabs button'))
+      .find(button => button.textContent === name)!.click();
+  });
+  return { ...table, socket, input, send, type, tab };
 }
 
 test('editing and sending a draft never reclassifies the displayed log', async t => {
@@ -65,14 +69,10 @@ test('editing and sending a draft never reclassifies the displayed log', async t
 });
 
 test('tabs, incremental entries and same-length resets update the list without losing a draft', async t => {
-  const { document, socket, input, type } = await openChat(t, 'classic');
+  const { document, socket, input, type, tab } = await openChat(t, 'classic');
   const list = document.querySelector<HTMLElement>('.log-list')!;
   Object.defineProperty(list, 'scrollHeight', { value: 500 });
   const rows = () => Array.from(list.children, row => row.textContent);
-  const tab = (name: string) => act(() => {
-    Array.from(document.querySelectorAll<HTMLButtonElement>('.side-tabs button'))
-      .find(button => button.textContent === name)!.click();
-  });
   const draws: VisibleLogEntry[] = [
     { id: 1, actor: 0, kind: ['Action'], text: 'Alice draws a card.' },
     { id: 2, actor: 0, kind: ['Action'], text: 'Alice draws a card.' },
@@ -144,4 +144,29 @@ test('reconnect clears rows and only a seated viewer can send the retained draft
   assert.equal(socket.sent.length, 1);
   assert.deepEqual(JSON.parse(fresh.sent[1]), ['Command', { seq: 1, command: ['Chat', { message: 'draft' }] }]);
   assert.equal(input.value, '');
+});
+
+test('a full reset stays readable across tabs until the first delta trims it to 400 rows', async t => {
+  const { document, socket, tab } = await openChat(t, 'classic');
+  const list = document.querySelector<HTMLElement>('.log-list')!;
+  const rows = () => Array.from(list.querySelectorAll('.log-item'), row => row.textContent);
+  const history: VisibleLogEntry[] = Array.from({ length: 512 }, (_, i) => ({
+    id: i + 1, actor: 0, kind: i % 7 === 0 ? ['Chat'] : ['Action'], text: `Entry ${i + 1}`,
+  }));
+
+  assert.equal(list.textContent, '');
+  act(() => socket.receive(['View', { ...emptyView, log_reset: true, log: history }]));
+  assert.deepEqual(rows(), history.map(entry => entry.text));
+  const firstChat = list.firstElementChild;
+  tab('Chat');
+  assert.deepEqual(rows(), history.filter(entry => entry.kind[0] === 'Chat').map(entry => entry.text));
+  assert.ok(list.firstElementChild === firstChat, 'filtering should retain matching rows');
+  tab('All');
+  assert.deepEqual(rows(), history.map(entry => entry.text));
+
+  const last = list.lastElementChild;
+  const next: VisibleLogEntry = { id: history.length + 1, actor: 1, kind: ['Chat'], text: 'Latest' };
+  act(() => socket.receive(['View', { ...emptyView, log_reset: false, log: [next] }]));
+  assert.deepEqual(rows(), [...history.slice(-399), next].map(entry => entry.text));
+  assert.ok(list.lastElementChild?.previousElementSibling === last, 'the retained tail should stay mounted');
 });

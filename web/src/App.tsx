@@ -248,6 +248,18 @@ function compactLogEntries(entries: readonly VisibleLogEntry[]): CompactLogItem[
   return out;
 }
 
+function renderLogRow({ key, entry, text, title }: CompactLogItem) {
+  const tone = classifyLogTone(entry);
+  return (
+    <div key={key} className={`log-item kind-${entry.kind[0]} ${tone}`} title={title}>
+      {tone === 'log-tone-damage' && <span className="log-tone-glyph" aria-hidden="true">⚔</span>}
+      {tone === 'log-tone-heal' && <span className="log-tone-glyph" aria-hidden="true">+</span>}
+      {tone === 'log-tone-spell' && <span className="log-tone-glyph" aria-hidden="true">✦</span>}
+      <span>{text}</span>
+    </div>
+  );
+}
+
 type LogTab = 'all' | 'actions' | 'chat';
 
 // Only a tab change or a new log snapshot should revisit the rows while typing.
@@ -272,17 +284,11 @@ const LogList = React.memo(function LogList({ sideTab }: { sideTab: LogTab }) {
 
   return (
     <div className="log-list" ref={logListRef}>
-      {displayLogs.map(({ key, entry, text, title }) => {
-        const tone = classifyLogTone(entry);
-        return (
-          <div key={key} className={`log-item kind-${entry.kind[0]} ${tone}`} title={title}>
-            {tone === 'log-tone-damage' && <span className="log-tone-glyph" aria-hidden="true">⚔</span>}
-            {tone === 'log-tone-heal' && <span className="log-tone-glyph" aria-hidden="true">+</span>}
-            {tone === 'log-tone-spell' && <span className="log-tone-glyph" aria-hidden="true">✦</span>}
-            <span>{text}</span>
-          </div>
-        );
-      })}
+      {/* Mount the first batch as a unit. React flattens an unkeyed fragment
+          and would scan the remaining siblings once for each inserted row. */}
+      {displayLogs.length > 0 && (
+        <React.Fragment key="rows">{displayLogs.map(renderLogRow)}</React.Fragment>
+      )}
     </div>
   );
 });
