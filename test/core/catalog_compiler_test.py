@@ -2,10 +2,16 @@
 
 import contextlib
 import hashlib
+import http.client
+import http.server
 import io
 import json
+import os
+import select
+import socketserver
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -668,6 +674,273 @@ class CatalogCompilerTest(unittest.TestCase):
                 compiler.card_to_sexp(cards[0], [draw, mana, {"kind": "enters_tapped"}]),
                 compiler.card_to_sexp(cards[1], []),
             ])
+
+    def test_french_vanilla_creatures_skip_llm_while_defensive_or_triggered_cards_do_not(self):
+        for text, expected in (
+            ("Flying, vigilance", []),
+            ("Flying\nDeathtouch, lifelink", []),
+            ("Trample (This creature can deal excess combat damage to the player it's attacking.)\nHaste", [{"kind": "haste"}]),
+            ("First strike, menace, prowess", []),
+        ):
+            with self.subTest(skip=text):
+                card = {"name": "Test Creature", "type_line": "Creature — Angel", "oracle_text": text}
+                abilities, needs_llm = compiler.deterministic_abilities(card)
+                self.assertFalse(needs_llm)
+                self.assertEqual(abilities, expected)
+
+        for card in (
+            {"name": "Baneslayer", "type_line": "Creature — Angel", "oracle_text": "Flying, protection from Demons"},
+            {"name": "Protected", "type_line": "Creature — Beast", "oracle_text": "Hexproof, trample"},
+            {"name": "Indest", "type_line": "Creature — Golem", "oracle_text": "Indestructible"},
+            {"name": "Flanker", "type_line": "Creature — Knight", "oracle_text": "Flanking"},
+            {"name": "Eldrazi", "type_line": "Creature — Eldrazi", "oracle_text": "Annihilator 2"},
+            {"name": "Land Creature", "type_line": "Land Creature — Forest Dryad", "oracle_text": "Flying"},
+            {"name": "DFC", "type_line": "Creature // Creature", "oracle_text": "Flying\n//\nDraw a card."},
+            {"name": "Combined Type Line", "type_line": "Creature // Sorcery", "oracle_text": "Flying"},
+            {"name": "Nested Parens", "type_line": "Creature — Elf", "oracle_text": "Flying (outer (inner) text)"},
+            {"name": "Trigger", "type_line": "Creature — Elf", "oracle_text": "Flying\nWhen this creature enters, draw a card."},
+        ):
+            with self.subTest(keep_llm=card["name"]):
+                _, needs_llm = compiler.deterministic_abilities(card)
+                self.assertTrue(needs_llm)
+
+    def test_post_model_json_reuses_keep_alive_connection_and_recovers_on_idle_close(self):
+        accepted_count = 0
+        request_count = 0
+        closed_after_second = threading.Event()
+
+        class KeepAliveHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *_args):
+                pass
+
+            def do_POST(self):
+                nonlocal request_count
+                request_count += 1
+                length = int(self.headers.get("Content-Length", "0"))
+                self.rfile.read(length)
+                data = json.dumps({"choices": [{"message": {"content": '{"abilities":[]}'}}]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Connection", "keep-alive")
+                self.end_headers()
+                self.wfile.write(data)
+                if request_count == 2:
+                    # Simulate server idle-closing socket after sending response with keep-alive header.
+                    self.close_connection = True
+
+        class TrackingServer(http.server.ThreadingHTTPServer):
+            def server_bind(self):
+                socketserver.TCPServer.server_bind(self)
+                host, port = self.server_address[:2]
+                self.server_name = host
+                self.server_port = port
+
+            def get_request(self):
+                nonlocal accepted_count
+                accepted_count += 1
+                return super().get_request()
+
+            def shutdown_request(self, request):
+                super().shutdown_request(request)
+                if request_count == 2:
+                    closed_after_second.set()
+
+        compiler.close_all_connections()
+        with TrackingServer(("127.0.0.1", 0), KeepAliveHandler) as server:
+            thread = threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True)
+            thread.start()
+            try:
+                url = f"http://127.0.0.1:{server.server_port}/v1"
+                # Two back-to-back calls on the same thread reuse a single TCP connection.
+                for _ in range(2):
+                    res = compiler.post_model_json(url, None, 5.0, {"messages": []})
+                    self.assertIn("choices", res)
+                self.assertEqual(accepted_count, 1)
+                self.assertTrue(closed_after_second.wait(timeout=2.0))
+                cached = getattr(compiler._THREAD_LOCAL_HTTP, "conn", None)
+                self.assertIsNotNone(cached)
+                readable, _, _ = select.select([cached.sock], [], [], 2.0)
+                self.assertTrue(readable, "client socket did not observe server FIN in time")
+                # Pre-send liveness probe detects server FIN and opens a fresh socket without retrying POST.
+                res = compiler.post_model_json(url, None, 5.0, {"messages": []})
+                self.assertIn("choices", res)
+                self.assertEqual(accepted_count, 2)
+                self.assertEqual(request_count, 3)
+            finally:
+                compiler.close_all_connections()
+                server.shutdown()
+                thread.join()
+
+    def test_post_model_json_never_retries_post_on_timeout_or_incomplete_read(self):
+        for failure in (
+            TimeoutError("timed out"),
+            http.client.IncompleteRead(b'{"choices":'),
+            http.client.RemoteDisconnected("closed mid-response"),
+        ):
+            with self.subTest(failure=type(failure).__name__):
+                compiler.close_all_connections()
+                calls = {"requests": 0, "opened": 0, "closed": 0}
+
+                class FakeResp:
+                    def __init__(self, fail_read=False):
+                        self.status = 200
+                        self.will_close = False
+                        self._fail_read = fail_read
+
+                    def read(self):
+                        if self._fail_read:
+                            raise failure
+                        return b'{"choices":[{"message":{"content":"{\\"abilities\\":[]}"}}]}'
+
+                    def close(self):
+                        pass
+
+                class FakeConn:
+                    def __init__(self):
+                        self.sock = object()
+
+                    def request(self, *_args, **_kwargs):
+                        calls["requests"] += 1
+
+                    def getresponse(self):
+                        if calls["requests"] == 1:
+                            return FakeResp(fail_read=False)
+                        if isinstance(failure, http.client.IncompleteRead):
+                            return FakeResp(fail_read=True)
+                        raise failure
+
+                    def close(self):
+                        calls["closed"] += 1
+                        self.sock = None
+
+                def opener(*_args, **_kwargs):
+                    calls["opened"] += 1
+                    return FakeConn()
+
+                with mock.patch.object(compiler, "_open_model_connection", side_effect=opener), \
+                        mock.patch.object(compiler, "_is_connection_idle_healthy", return_value=True):
+                    compiler.post_model_json("http://127.0.0.1:18655/v1", None, 5.0, {"messages": []})
+                    self.assertEqual(calls["requests"], 1)
+                    with self.assertRaisesRegex(ValueError, "connection or certificate"):
+                        compiler.post_model_json("http://127.0.0.1:18655/v1", None, 5.0, {"messages": []})
+                    # Exactly 1 POST for the failed call (total 2), never retried!
+                    self.assertEqual(calls["requests"], 2)
+                    self.assertEqual(calls["opened"], 1)
+                    self.assertEqual(calls["closed"], 1)
+                    self.assertIsNone(getattr(compiler._THREAD_LOCAL_HTTP, "conn", None))
+
+    def test_post_model_json_rejects_escaped_credential_echo_and_sslkeylogfile_pooling(self):
+        secret = "secret_token_123"
+        # JSON-escaped version of secret ("s" -> \u0073) bypasses raw-bytes check but not decoded check.
+        escaped = "\\u0073" + secret[1:]
+        escaped_body = f'{{"choices":[{{"message":{{"content":"{escaped}"}}}}]}}'.encode()
+
+        class FakeConn:
+            def __init__(self, body, status=200):
+                self.sock = object()
+                self._body = body
+                self._status = status
+                self.closed = False
+
+            def request(self, *_args, **_kwargs):
+                pass
+
+            def getresponse(self):
+                conn = self
+
+                class Resp:
+                    status = conn._status
+                    will_close = False
+
+                    def read(self):
+                        return conn._body
+
+                    def close(self):
+                        pass
+
+                return Resp()
+
+            def close(self):
+                self.closed = True
+                self.sock = None
+
+        compiler.close_all_connections()
+        echo_conn = FakeConn(escaped_body)
+        with mock.patch.object(compiler, "_open_model_connection", return_value=echo_conn):
+            with self.assertRaisesRegex(ValueError, "echoed a credential"):
+                compiler.post_model_json("https://models.example.com/v1", secret, 5.0, {"messages": []})
+        self.assertTrue(echo_conn.closed)
+        self.assertIsNone(getattr(compiler._THREAD_LOCAL_HTTP, "conn", None))
+
+        # Non-2xx discards pooled connection
+        err_conn = FakeConn(b"bad", status=500)
+        with mock.patch.object(compiler, "_open_model_connection", return_value=err_conn):
+            with self.assertRaisesRegex(ValueError, "HTTP 500"):
+                compiler.post_model_json("https://models.example.com/v1", secret, 5.0, {"messages": []})
+        self.assertTrue(err_conn.closed)
+        self.assertIsNone(getattr(compiler._THREAD_LOCAL_HTTP, "conn", None))
+
+        # Non-UTF-8 body (UnicodeDecodeError, not UTF-16 BOM) discards connection cleanly via finally
+        bad_utf8_conn = FakeConn(b'{"x":"\xff"}')
+        with mock.patch.object(compiler, "_open_model_connection", return_value=bad_utf8_conn):
+            with self.assertRaisesRegex(ValueError, "invalid JSON"):
+                compiler.post_model_json("https://models.example.com/v1", secret, 5.0, {"messages": []})
+        self.assertTrue(bad_utf8_conn.closed)
+        self.assertIsNone(getattr(compiler._THREAD_LOCAL_HTTP, "conn", None))
+
+        # Double-JSON-escaped credential inside message.content is rejected by classify_with_llm
+        # and drops the pooled connection.
+        inner_escaped = f'{{"abilities": "{escaped}"}}'
+        envelope = json.dumps({"choices": [{"message": {"content": inner_escaped}}]}).encode()
+        double_conn = FakeConn(envelope)
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("SSLKEYLOGFILE", None)
+            with mock.patch.object(compiler, "_open_model_connection", return_value=double_conn):
+                with self.assertRaisesRegex(ValueError, "echoed a credential"):
+                    compiler.classify_with_llm(
+                        {"name": "Test"},
+                        base_url="https://models.example.com/v1",
+                        model="test",
+                        api_key=secret,
+                        timeout=5.0,
+                        max_tokens=256,
+                        reasoning_effort=None,
+                    )
+        self.assertTrue(double_conn.closed)
+        self.assertIsNone(getattr(compiler._THREAD_LOCAL_HTTP, "conn", None))
+
+        # SSLKEYLOGFILE disables pooling; CA file fingerprint changes invalidate pooled connections.
+        ok_body = b'{"choices":[{"message":{"content":"{\\"abilities\\":[]}"}}]}'
+        with tempfile.TemporaryDirectory() as tmp:
+            ca_file = Path(tmp) / "ca.pem"
+            ca_file.write_text("cert-v1", encoding="utf-8")
+            conns = [FakeConn(ok_body), FakeConn(ok_body), FakeConn(ok_body)]
+            with mock.patch.dict(os.environ, {"SSL_CERT_FILE": str(ca_file)}, clear=False):
+                os.environ.pop("SSLKEYLOGFILE", None)
+                with mock.patch.object(compiler, "_open_model_connection", side_effect=conns), \
+                        mock.patch.object(compiler, "_is_connection_idle_healthy", return_value=True):
+                    with mock.patch.dict(os.environ, {"SSLKEYLOGFILE": "/tmp/keylog.txt"}):
+                        compiler.post_model_json("https://models.example.com/v1", secret, 5.0, {"messages": []})
+                    self.assertTrue(conns[0].closed)
+                    self.assertIsNone(getattr(compiler._THREAD_LOCAL_HTTP, "conn", None))
+
+                    compiler.post_model_json("https://models.example.com/v1", secret, 5.0, {"messages": []})
+                    self.assertFalse(conns[1].closed)
+
+                    # Mutating CA file size/mtime invalidates conns[1] and opens conns[2]
+                    ca_file.write_text("cert-v2-updated", encoding="utf-8")
+                    compiler.post_model_json("https://models.example.com/v1", secret, 5.0, {"messages": []})
+                    self.assertTrue(conns[1].closed)
+                    self.assertFalse(conns[2].closed)
+            compiler.close_all_connections()
+            self.assertTrue(conns[2].closed)
+
+        # extract_json_object error never echoes untrusted response text
+        with self.assertRaises(ValueError) as ctx:
+            compiler.extract_json_object(f"not json {secret}")
+        self.assertNotIn(secret, str(ctx.exception))
 
 
 if __name__ == "__main__":
