@@ -13,10 +13,18 @@ module Undo_frame : sig
   [@@deriving sexp_of, compare, equal, yojson]
 end
 
+(** Immutable log storage. Both conversions use chronological order. *)
+module Log : sig
+  type t
+
+  val of_list : Log_entry.t list -> t
+  val to_list : t -> Log_entry.t list
+end
+
 type t =
   { current : State.t
   ; undo_stack : Undo_frame.t list
-  ; log : Log_entry.t list
+  ; log : Log.t
   ; version : int
   ; next_log_id : int
   }
@@ -24,7 +32,8 @@ type t =
 
 val create : State.t -> t
 
-(** Reconstruct history from a persisted current-state snapshot (starts with empty undo stack). *)
+(** Reconstruct history from a persisted current-state snapshot and chronological log.
+    Starts with an empty undo stack. *)
 val restore
   :  state:State.t
   -> log:Log_entry.t list
@@ -36,6 +45,8 @@ val state : t -> State.t
 val version : t -> int
 val can_undo : t -> bool
 val undo_depth : t -> int
+
+(** Materialize all entries in chronological order in O(n) time and space. *)
 val full_log : t -> Log_entry.t list
 
 (** Apply a command (including [Command.Undo]) and return updated history and new log entries. *)

@@ -12,10 +12,35 @@ module Undo_frame = struct
   [@@deriving sexp_of, compare, equal, yojson]
 end
 
+module Log = struct
+  (* Store newest first so appending a batch shares the entire previous log.
+     All external representations and comparisons are oldest first. *)
+  type t = Log_entry.t list [@@deriving equal]
+
+  let of_list entries = List.rev entries
+  let to_list t = List.rev t
+  let append t entries = List.rev_append entries t
+
+  let compare a b =
+    (* Align the oldest entries without copying either log. Walking backwards,
+       each earlier difference overrides the later ones. Length breaks prefix ties. *)
+    let diff = List.length a - List.length b in
+    let a, b = if diff > 0 then List.drop a diff, b else a, List.drop b (-diff) in
+    List.fold2_exn a b ~init:(Int.compare diff 0) ~f:(fun order left right ->
+      let cmp = Log_entry.compare left right in
+      if cmp = 0 then order else cmp)
+  ;;
+
+  let sexp_of_t t = Sexp.List (List.rev_map t ~f:Log_entry.sexp_of_t)
+  let yojson_of_t t = `List (List.rev_map t ~f:Log_entry.yojson_of_t)
+  let t_of_yojson json = of_list (list_of_yojson Log_entry.t_of_yojson json)
+  let for_viewer t viewer = List.rev_map t ~f:(fun e -> Log_entry.for_viewer e viewer)
+end
+
 type t =
   { current : State.t
   ; undo_stack : Undo_frame.t list
-  ; log : Log_entry.t list
+  ; log : Log.t
   ; version : int
   ; next_log_id : int
   }
@@ -26,7 +51,7 @@ let max_undo_depth = 200
 let create state =
   { current = state
   ; undo_stack = []
-  ; log = []
+  ; log = Log.of_list []
   ; version = 1
   ; next_log_id = state.next_log_id
   }
@@ -35,7 +60,7 @@ let create state =
 let restore ~state ~log ~version ~next_log_id =
   { current = state
   ; undo_stack = []
-  ; log
+  ; log = Log.of_list log
   ; version
   ; next_log_id = Int.max next_log_id state.next_log_id
   }
@@ -45,7 +70,7 @@ let state t = t.current
 let version t = t.version
 let can_undo t = not (List.is_empty t.undo_stack)
 let undo_depth t = List.length t.undo_stack
-let full_log t = t.log
+let full_log t = Log.to_list t.log
 
 let splice_player_into_state (st : State.t) (player : Player.t) : State.t =
   if List.exists st.players ~f:(fun p -> p.seat = player.seat)
@@ -177,15 +202,16 @@ let undo_with_events t ~actor =
               desc
               hidden_note)
        in
+       let new_logs = [ undo_entry ] in
        let t' =
          { current = frame.previous_state
          ; undo_stack = rest
-         ; log = t.log @ [ undo_entry ]
+         ; log = Log.append t.log new_logs
          ; version = t.version + 1
          ; next_log_id = t.next_log_id + 1
          }
        in
-       Ok (t', [ undo_entry ], []))
+       Ok (t', new_logs, []))
 ;;
 
 let undo t ~actor =
@@ -206,7 +232,7 @@ let apply_with_events t ~actor cmd =
        let t' =
          { t with
            current = next_state
-         ; log = t.log @ new_logs
+         ; log = Log.append t.log new_logs
          ; version = t.version + 1
          ; next_log_id
          }
@@ -240,7 +266,7 @@ let apply_with_events t ~actor cmd =
        let t' =
          { current = next_state
          ; undo_stack
-         ; log = t.log @ new_logs
+         ; log = Log.append t.log new_logs
          ; version = t.version + 1
          ; next_log_id
          }
@@ -274,7 +300,7 @@ let apply_with_events t ~actor cmd =
        let t' =
          { current = next_state
          ; undo_stack
-         ; log = t.log @ new_logs
+         ; log = Log.append t.log new_logs
          ; version = t.version + 1
          ; next_log_id
          }
@@ -288,4 +314,4 @@ let apply t ~actor cmd =
   | Ok (t', logs, _events) -> Ok (t', logs)
 ;;
 
-let log_for_viewer t viewer = List.map t.log ~f:(fun e -> Log_entry.for_viewer e viewer)
+let log_for_viewer t viewer = Log.for_viewer t.log viewer
