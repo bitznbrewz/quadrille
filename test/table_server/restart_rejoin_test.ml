@@ -817,6 +817,69 @@ let%test_unit "Restart restores concurrent bottom choices and respects paused op
     return ())
 ;;
 
+let%test_unit "Restore places chat between an unlogged auto-pass and a private draw" =
+  Async.Thread_safe.block_on_async_exn (fun () ->
+    let open Async in
+    let module S = Rules_session in
+    let room_code = "event-order" in
+    let seats = Stale_action_test.seats_with "Expressive Iteration" in
+    let updates_rev = ref [] in
+    let on_update ~new_logs = updates_rev := List.rev_append new_logs !updates_rev in
+    let on_bots_changed () = () in
+    let%bind live =
+      S.create ~room_code ~seed:15 ~seats ~on_update ~on_bots_changed ()
+      >>| Result.ok_or_failwith
+    in
+    let viewers = [ Viewer.Spectator; Seat 0; Seat 1; Seat 2 ] in
+    let initial = List.map viewers ~f:(fun v -> v, S.full_log_for_viewer live v) in
+    (* A rejected opening action leaves its audit event for the next live flush. *)
+    let pass = Protocol.Rules_action.Pass { standing_yield = None } in
+    assert (Result.is_error (apply_current live ~seat:0 pass));
+    S.set_hold_priority live ~seat:1 true |> Result.ok_or_failwith;
+    List.iter [ 0; 1; 2 ] ~f:(fun seat ->
+      apply_current live ~seat (Choose_option_indices { indices = [ 0 ] })
+      |> Result.ok_or_failwith);
+    let%bind () = S.advance_until_human_or_done live in
+    let events = (S.export_replay_journal live).events in
+    [%test_eq: int]
+      1
+      (List.count events ~f:(fun e ->
+         match e.payload with Illegal_action_rejected _ -> true | _ -> false));
+    let last = List.last_exn events in
+    (match last.payload with
+     | Auto_pass_compressed { seat = Seat_0; phase = Upkeep; _ } -> ()
+     | _ ->
+       raise_s [%message "Expected upkeep auto-pass" (last : Quadrille_protocol.Event.t)]);
+    List.iter [ "First"; "Second" ] ~f:(fun message ->
+      S.add_chat_message live ~seat:1 ~message |> Result.ok_or_failwith);
+    apply_current live ~seat:1 pass |> Result.ok_or_failwith;
+    let%bind () = S.advance_until_human_or_done live in
+    let persisted = S.export_persisted_state live in
+    let seq = Some (Quadrille_protocol.Ids.Event_seq.to_int last.seq) in
+    [%test_eq: (int option * string) list]
+      [ seq, "First"; seq, "Second" ]
+      (List.map persisted.chat_messages ~f:(fun m -> m.after_engine_event_seq, m.message));
+    let updates = List.rev !updates_rev in
+    [%test_eq: Seat.t list] [ 0 ] (List.last_exn updates).revealed_hidden_info_to;
+    let%bind () = S.advance_until_human_or_done live in
+    [%test_eq: Log_entry.t list] updates (List.rev !updates_rev);
+    let%map restored =
+      S.restore ~room_code ~persisted ~on_update ~on_bots_changed ()
+      >>| Result.ok_or_failwith
+    in
+    List.iter initial ~f:(fun (viewer, prefix) ->
+      let logs = S.full_log_for_viewer live viewer in
+      [%test_eq: Visible_log_entry.t list]
+        (prefix @ List.map updates ~f:(fun entry -> Log_entry.for_viewer entry viewer))
+        logs;
+      [%test_eq: Visible_log_entry.t list] logs (S.full_log_for_viewer restored viewer));
+    [%test_eq: Quadrille_protocol.Event.t list]
+      (S.export_replay_journal live).events
+      (S.export_replay_journal restored).events;
+    S.close live;
+    S.close restored)
+;;
+
 let%expect_test "Finished Rules_session persists and restores cleanly with identical \
                  replay journal digest"
   =
