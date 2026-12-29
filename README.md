@@ -208,6 +208,8 @@ Quadrille Table is a browser-based tabletop for 2–6 players with turn structur
    ./scripts/verify.sh --fmt-changed
    ```
 
+   Deploy `web/dist` as a unit, preserving file timestamps. The production build writes Brotli (`.br`) and gzip (`.gz`) copies beside hashed JavaScript and CSS. Table negotiates these at the original URLs and skips missing or older copies. A caching proxy must honor `Vary: Accept-Encoding` and the origin's cache policy, including `private, no-store` for playtests.
+
 2. **Refinement is disabled by default.** Leave it disabled for a games-only server. The local `quadrille refine` CLI still works. To enable the owner's web workbench, generate a private random token once as the account that runs Table. Keep the file outside the repository, web root and shared folders. The following refuses to overwrite an existing file.
 
    ```bash

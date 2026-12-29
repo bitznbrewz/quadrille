@@ -14,6 +14,7 @@
   rules_protocol_test
   rules_visibility_law_test
   stale_action_test
+  static_encoding_test
   table_server_test
   selector_ir_test
   stage4_ir_test
