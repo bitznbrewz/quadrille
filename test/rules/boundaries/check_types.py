@@ -32,14 +32,13 @@ def run_check(tmp_dir, idx, source, expected=None):
 cases = []
 
 
-def check(_path, source, expected=None):
+def check(source, expected=None):
     cases.append((source, expected))
 
 
 with tempfile.TemporaryDirectory() as tmp:
     tmp_dir = Path(tmp)
-    path = tmp_dir / "Probe.ml"
-    check(path, """
+    check("""
 let _ = Deal_damage (Target (`Creature (Controlled_by Opponent)), Const 1)
 let _ = Draw (Target (`Player You), Const 1)
 let _ = Move_object (From_graveyard (`Own_gy_card Any, `Hand))
@@ -69,7 +68,7 @@ let read_evaluated (e : Evaluated_characteristics.t) = e.types, e.subtypes, e.po
     # Require working encoders AND decoders, including nested frames and
     # generic suspended-state containers. A sexp_of annotation by itself
     # would not guarantee a resumable representation.
-    check(path, """
+    check("""
 module State = Quadrille_rules__Cr_engine_state
 let resume (c : State.choice_continuation) : State.choice_continuation =
   State.choice_continuation_of_sexp (State.sexp_of_choice_continuation c)
@@ -87,8 +86,8 @@ let phase (pr : State.phase_return) : State.phase_return =
   State.phase_return_of_sexp (State.sexp_of_phase_return pr)
 let pending (s : State.t) : State.step_frame list = s.pending_steps
 """)
-    check(path, "let _ = Quadrille_rules__Cr_engine_state.after_choice", "Unbound value")
-    check(path, "let _ = Quadrille_rules__Cr_engine_state.Resume_choice", "Unbound constructor")
+    check("let _ = Quadrille_rules__Cr_engine_state.after_choice", "Unbound value")
+    check("let _ = Quadrille_rules__Cr_engine_state.Resume_choice", "Unbound constructor")
     for expression, domain in [
         ("Deal_damage (Target `No_target, Const 2)", "damageable"),
         ("Deal_damage (Target (`Spell Object_filter.Any), Const 2)", "damageable"),
@@ -103,8 +102,8 @@ let pending (s : State.t) : State.step_frame list = s.pending_steps
         ("Discard {who = Target (`Creature Object_filter.Any); count = Const 1; filter = Any}", "player"),
         ("Cr_card_dsl.Spell.Permanent_aura {enchant = `Player Player_rel.Any}", "permanent"),
     ]:
-        check(path, "let _ = " + expression, "Target_spec." + domain)
-    check(path, "let _ = Counter_spell {target = `Creature Object_filter.Any; unless_pay = None}",
+        check("let _ = " + expression, "Target_spec." + domain)
+    check("let _ = Counter_spell {target = `Creature Object_filter.Any; unless_pay = None}",
           "does not allow tag(s) `Creature")
     # A built-in can select the outer wrapper. An instruction, including a
     # future trigger or Saga chapter, can never hide a quarantined operation.
@@ -118,9 +117,9 @@ let pending (s : State.t) : State.step_frame list = s.pending_steps
         'Reflexive_sacrifice {filter = Any; count = `X; label = "Next"; body = Special Chaos_warp}',
         "Cr_card_dsl.Static_def.Saga_chapters [Special Chaos_warp]",
     ]:
-        check(path, "let _ = " + expression, "Core_effect.t")
-    check(path, "let _ = Cr_card_dsl.Core_effect.Special Chaos_warp", "Unbound constructor")
-    check(path, "let _ = Cr_card_dsl.Static_def.Continuous_grant "
+        check("let _ = " + expression, "Core_effect.t")
+    check("let _ = Cr_card_dsl.Core_effect.Special Chaos_warp", "Unbound constructor")
+    check("let _ = Cr_card_dsl.Static_def.Continuous_grant "
           "{cond = Always; filter = Self; mods = [Special Krrik_phyrexian_black]}",
           "Static_mod.t")
     for typ, removed in [
@@ -130,12 +129,12 @@ let pending (s : State.t) : State.step_frame list = s.pending_steps
         ("Mana_pool.t", ["persistent_r"]),
     ]:
         for field in removed:
-            check(path, f"let read (o : {typ}) = o.{field}", f"no field {field}")
-    check(path, "let read_object (o : Cr_object.t) = o.oracle.types", "no field oracle")
-    check(path, "let read_object (o : Cr_object.t) : Evaluated_characteristics.t = o.printed",
+            check(f"let read (o : {typ}) = o.{field}", f"no field {field}")
+    check("let read_object (o : Cr_object.t) = o.oracle.types", "no field oracle")
+    check("let read_object (o : Cr_object.t) : Evaluated_characteristics.t = o.printed",
           "Printed_characteristics.t")
     for field in ["types", "subtypes", "power", "toughness", "keywords", "oracle"]:
-        check(path, f"let read_object (o : Cr_object.t) = o.printed.{field}", f"Unbound record field {field}")
+        check(f"let read_object (o : Cr_object.t) = o.printed.{field}", f"Unbound record field {field}")
 
     max_workers = min(8, os.cpu_count() or 4)
     with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
