@@ -119,6 +119,9 @@ function tokenStorageKey(room: string): string {
   return `quadrille-table:token:${sanitizeRoomCode(room)}`;
 }
 
+const RETRY_MS = 1_500;
+const MAX_HIDDEN_RETRY_MS = 24_000;
+
 const QuadrilleEmblem: React.FC<{ size?: number }> = ({ size = 16 }) => (
   <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true">
     <rect x="3" y="3" width="18" height="18" rx="3" stroke="var(--sig-brass)" strokeWidth="1.4" opacity="0.55" />
@@ -428,7 +431,7 @@ export const App: React.FC = () => {
   const stressCtrlRef = useRef<StressController | null>(null);
   const pendingStressLaunch = useRef<symbol | null>(null);
   const seqRef = useRef(1);
-  const reconnectTimerRef = useRef<number | null>(null);
+  const cancelReconnectRef = useRef<(() => void) | null>(null);
   const keepaliveTimerRef = useRef<number | null>(null);
   const pendingLobbyBotsRef = useRef<QueuedBotConfig[]>([]);
   const pendingAddBotRef = useRef<{ seq: number; prevBotCount: number } | null>(null);
@@ -474,10 +477,7 @@ export const App: React.FC = () => {
   }, []);
 
   const stopNetwork = useCallback(() => {
-    if (reconnectTimerRef.current !== null) {
-      clearTimeout(reconnectTimerRef.current);
-      reconnectTimerRef.current = null;
-    }
+    cancelReconnectRef.current?.();
     if (keepaliveTimerRef.current !== null) {
       clearInterval(keepaliveTimerRef.current);
       keepaliveTimerRef.current = null;
@@ -752,10 +752,68 @@ export const App: React.FC = () => {
       resetCompileState();
       setJoinedRoom(cleanRoom);
 
+      let retryMs = RETRY_MS;
+      let allowOnline = true;
+      const scheduleReconnect = (startedAt: number, cameOnline: boolean) => {
+        // Slow failures already space out attempts. Only extend the normal
+        // wait after a failed retry, and only while the page is hidden.
+        const elapsed = window.performance.now() - startedAt;
+        let delay = document.hidden && retryMs > RETRY_MS
+          ? Math.max(RETRY_MS, retryMs - elapsed)
+          : RETRY_MS;
+        if (delay > RETRY_MS && cameOnline) {
+          delay = RETRY_MS;
+          allowOnline = false;
+        }
+
+        const retry = (online = false) => {
+          // A queued timeout or wake event may outlive this retry or room.
+          if (cancelReconnectRef.current !== cancel) return;
+          cancel();
+          // A flapping network can expedite one retry while the delay grows
+          // and one at the cap. Only Welcome starts a new recovery cycle.
+          if (online) allowOnline = false;
+          if (retryMs < MAX_HIDDEN_RETRY_MS) {
+            retryMs = Math.min(retryMs * 2, MAX_HIDDEN_RETRY_MS);
+            if (retryMs === MAX_HIDDEN_RETRY_MS) allowOnline = true;
+          }
+          openWs();
+        };
+        const onOnline = () => retry(true);
+        const onVisibility = () => {
+          if (!document.hidden) retry();
+        };
+        const timer = window.setTimeout(retry, delay);
+        const cancel = () => {
+          cancelReconnectRef.current = null;
+          window.clearTimeout(timer);
+          window.removeEventListener('online', onOnline);
+          document.removeEventListener('visibilitychange', onVisibility);
+        };
+        cancelReconnectRef.current = cancel;
+        if (delay > RETRY_MS) {
+          if (allowOnline) window.addEventListener('online', onOnline);
+          document.addEventListener('visibilitychange', onVisibility);
+        }
+      };
+
       const openWs = () => {
+        const startedAt = window.performance.now();
         const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
         const ws = new WebSocket(`${proto}//${window.location.host}/ws`);
         wsRef.current = ws;
+
+        // The network may come back just before a failed upgrade closes.
+        // Remember the hint for this attempt without replacing a live socket.
+        let cameOnline = false;
+        if (retryMs > RETRY_MS && allowOnline) {
+          const onOnline = () => { cameOnline = true; };
+          window.addEventListener('online', onOnline);
+          cancelReconnectRef.current = () => {
+            cancelReconnectRef.current = null;
+            window.removeEventListener('online', onOnline);
+          };
+        }
 
         ws.onopen = () => {
           if (wsRef.current !== ws) return;
@@ -794,6 +852,9 @@ export const App: React.FC = () => {
               clearViewer();
               resetUpgradeState();
               tableStore.setViewer(w.viewer);
+              cancelReconnectRef.current?.();
+              retryMs = RETRY_MS;
+              allowOnline = true;
               setMaxSeats(w.max_seats);
               if (w.token) {
                 localStorage.setItem(tokenStorageKey(w.room), w.token);
@@ -1033,10 +1094,8 @@ export const App: React.FC = () => {
             clearInterval(keepaliveTimerRef.current);
             keepaliveTimerRef.current = null;
           }
-          reconnectTimerRef.current = window.setTimeout(() => {
-            reconnectTimerRef.current = null;
-            openWs();
-          }, 1500);
+          cancelReconnectRef.current?.();
+          scheduleReconnect(startedAt, cameOnline);
         };
       };
 
