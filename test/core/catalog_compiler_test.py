@@ -7,6 +7,7 @@ import http.server
 import io
 import json
 import os
+import select
 import socketserver
 import sys
 import tempfile
@@ -729,11 +730,6 @@ class CatalogCompilerTest(unittest.TestCase):
                     # Simulate server idle-closing socket after sending response with keep-alive header.
                     self.close_connection = True
 
-            def finish(self):
-                super().finish()
-                if request_count == 2:
-                    closed_after_second.set()
-
         class TrackingServer(http.server.ThreadingHTTPServer):
             def server_bind(self):
                 socketserver.TCPServer.server_bind(self)
@@ -745,6 +741,11 @@ class CatalogCompilerTest(unittest.TestCase):
                 nonlocal accepted_count
                 accepted_count += 1
                 return super().get_request()
+
+            def shutdown_request(self, request):
+                super().shutdown_request(request)
+                if request_count == 2:
+                    closed_after_second.set()
 
         compiler.close_all_connections()
         with TrackingServer(("127.0.0.1", 0), KeepAliveHandler) as server:
@@ -758,6 +759,10 @@ class CatalogCompilerTest(unittest.TestCase):
                     self.assertIn("choices", res)
                 self.assertEqual(accepted_count, 1)
                 self.assertTrue(closed_after_second.wait(timeout=2.0))
+                cached = getattr(compiler._THREAD_LOCAL_HTTP, "conn", None)
+                self.assertIsNotNone(cached)
+                readable, _, _ = select.select([cached.sock], [], [], 2.0)
+                self.assertTrue(readable, "client socket did not observe server FIN in time")
                 # Pre-send liveness probe detects server FIN and opens a fresh socket without retrying POST.
                 res = compiler.post_model_json(url, None, 5.0, {"messages": []})
                 self.assertIn("choices", res)
@@ -877,19 +882,60 @@ class CatalogCompilerTest(unittest.TestCase):
         self.assertTrue(err_conn.closed)
         self.assertIsNone(getattr(compiler._THREAD_LOCAL_HTTP, "conn", None))
 
-        # SSLKEYLOGFILE disables pooling so TLS debug session is never reused after unsetting.
-        ok_body = b'{"choices":[{"message":{"content":"{\\"abilities\\":[]}"}}]}'
-        conns = [FakeConn(ok_body), FakeConn(ok_body)]
-        with mock.patch.object(compiler, "_open_model_connection", side_effect=conns), \
-                mock.patch.object(compiler, "_is_connection_idle_healthy", return_value=True):
-            with mock.patch.dict(os.environ, {"SSLKEYLOGFILE": "/tmp/keylog.txt"}):
+        # Non-UTF-8 body discards connection cleanly via finally
+        bad_utf8_conn = FakeConn(b"\xff\xfe")
+        with mock.patch.object(compiler, "_open_model_connection", return_value=bad_utf8_conn):
+            with self.assertRaisesRegex(ValueError, "invalid JSON"):
                 compiler.post_model_json("https://models.example.com/v1", secret, 5.0, {"messages": []})
-            self.assertTrue(conns[0].closed)
-            self.assertIsNone(getattr(compiler._THREAD_LOCAL_HTTP, "conn", None))
-            compiler.post_model_json("https://models.example.com/v1", secret, 5.0, {"messages": []})
-            self.assertFalse(conns[1].closed)
-        compiler.close_all_connections()
-        self.assertTrue(conns[1].closed)
+        self.assertTrue(bad_utf8_conn.closed)
+        self.assertIsNone(getattr(compiler._THREAD_LOCAL_HTTP, "conn", None))
+
+        # Double-JSON-escaped credential inside message.content is rejected by classify_with_llm
+        # and drops the pooled connection.
+        inner_escaped = f'{{"abilities": "{escaped}"}}'
+        envelope = json.dumps({"choices": [{"message": {"content": inner_escaped}}]}).encode()
+        double_conn = FakeConn(envelope)
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("SSLKEYLOGFILE", None)
+            with mock.patch.object(compiler, "_open_model_connection", return_value=double_conn):
+                with self.assertRaisesRegex(ValueError, "echoed a credential"):
+                    compiler.classify_with_llm(
+                        {"name": "Test"},
+                        base_url="https://models.example.com/v1",
+                        model="test",
+                        api_key=secret,
+                        timeout=5.0,
+                        max_tokens=256,
+                        reasoning_effort=None,
+                    )
+        self.assertTrue(double_conn.closed)
+        self.assertIsNone(getattr(compiler._THREAD_LOCAL_HTTP, "conn", None))
+
+        # SSLKEYLOGFILE disables pooling; CA file fingerprint changes invalidate pooled connections.
+        ok_body = b'{"choices":[{"message":{"content":"{\\"abilities\\":[]}"}}]}'
+        with tempfile.TemporaryDirectory() as tmp:
+            ca_file = Path(tmp) / "ca.pem"
+            ca_file.write_text("cert-v1", encoding="utf-8")
+            conns = [FakeConn(ok_body), FakeConn(ok_body), FakeConn(ok_body)]
+            with mock.patch.dict(os.environ, {"SSL_CERT_FILE": str(ca_file)}, clear=False):
+                os.environ.pop("SSLKEYLOGFILE", None)
+                with mock.patch.object(compiler, "_open_model_connection", side_effect=conns), \
+                        mock.patch.object(compiler, "_is_connection_idle_healthy", return_value=True):
+                    with mock.patch.dict(os.environ, {"SSLKEYLOGFILE": "/tmp/keylog.txt"}):
+                        compiler.post_model_json("https://models.example.com/v1", secret, 5.0, {"messages": []})
+                    self.assertTrue(conns[0].closed)
+                    self.assertIsNone(getattr(compiler._THREAD_LOCAL_HTTP, "conn", None))
+
+                    compiler.post_model_json("https://models.example.com/v1", secret, 5.0, {"messages": []})
+                    self.assertFalse(conns[1].closed)
+
+                    # Mutating CA file size/mtime invalidates conns[1] and opens conns[2]
+                    ca_file.write_text("cert-v2-updated", encoding="utf-8")
+                    compiler.post_model_json("https://models.example.com/v1", secret, 5.0, {"messages": []})
+                    self.assertTrue(conns[1].closed)
+                    self.assertFalse(conns[2].closed)
+            compiler.close_all_connections()
+            self.assertTrue(conns[2].closed)
 
         # extract_json_object error never echoes untrusted response text
         with self.assertRaises(ValueError) as ctx:

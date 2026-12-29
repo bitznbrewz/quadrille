@@ -969,47 +969,46 @@ def post_model_json(base_url: str, api_key: str | None, timeout: float, payload:
         close_thread_connection()
         conn = _open_model_connection(scheme, host, port, timeout)
 
+    pooled = False
     try:
-        conn.request("POST", path, body=body, headers=headers)
-        response = conn.getresponse()
         try:
-            status = response.status
-            if not 200 <= status < 300:
-                raw = b""
-                keep_open = False
-            else:
-                raw = response.read()
-                keep_open = allow_pool and not response.will_close
-        finally:
-            response.close()
-    except (OSError, http.client.HTTPException):
-        _discard_connection(conn)
-        raise ValueError("Model connection or certificate verification failed") from None
+            conn.request("POST", path, body=body, headers=headers)
+            response = conn.getresponse()
+            try:
+                status = response.status
+                if not 200 <= status < 300:
+                    raw = b""
+                    keep_open = False
+                else:
+                    raw = response.read()
+                    keep_open = allow_pool and not response.will_close
+            finally:
+                response.close()
+        except (OSError, http.client.HTTPException):
+            raise ValueError("Model connection or certificate verification failed") from None
 
-    if not 200 <= status < 300:
-        _discard_connection(conn)
-        raise ValueError(f"Model returned HTTP {status}")
+        if not 200 <= status < 300:
+            raise ValueError(f"Model returned HTTP {status}")
 
-    if api_key and api_key.encode() in raw:
-        _discard_connection(conn)
-        raise ValueError("Model endpoint echoed a credential")
-    try:
-        data = json.loads(raw)
-    except json.JSONDecodeError:
-        _discard_connection(conn)
-        raise ValueError("Model returned invalid JSON") from None
-    if api_key and _contains_secret(data, api_key):
-        _discard_connection(conn)
-        raise ValueError("Model endpoint echoed a credential")
+        if api_key and api_key.encode() in raw:
+            raise ValueError("Model endpoint echoed a credential")
+        try:
+            data = json.loads(raw)
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            raise ValueError("Model returned invalid JSON") from None
+        if api_key and _contains_secret(data, api_key):
+            raise ValueError("Model endpoint echoed a credential")
 
-    if keep_open:
-        _THREAD_LOCAL_HTTP.conn = conn
-        _THREAD_LOCAL_HTTP.key = conn_key
-        with _OPEN_CONNECTIONS_LOCK:
-            _OPEN_CONNECTIONS.add(conn)
-    else:
-        _discard_connection(conn)
-    return data
+        if keep_open:
+            _THREAD_LOCAL_HTTP.conn = conn
+            _THREAD_LOCAL_HTTP.key = conn_key
+            with _OPEN_CONNECTIONS_LOCK:
+                _OPEN_CONNECTIONS.add(conn)
+            pooled = True
+        return data
+    finally:
+        if not pooled:
+            _discard_connection(conn)
 
 
 def classify_with_llm(
@@ -1054,9 +1053,12 @@ def classify_with_llm(
             f"reasoning_content_chars={rc_len}, max_tokens={max_tokens}); try raising --max-tokens"
         )
     parsed = extract_json_object(content)
+    if api_key and _contains_secret(parsed, api_key):
+        close_thread_connection()
+        raise ValueError("Model endpoint echoed a credential")
     abilities = parsed.get("abilities")
     if not isinstance(abilities, list):
-        raise ValueError(f"'abilities' is not a list: {parsed!r}")
+        raise ValueError("Model response 'abilities' is not a list")
     return abilities, tokens
 
 
