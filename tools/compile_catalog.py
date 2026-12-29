@@ -38,6 +38,7 @@ import os
 import re
 import ssl
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -720,9 +721,26 @@ def deterministic_abilities(card_json: dict[str, Any]) -> tuple[list[dict[str, A
                 colors = re.findall(r"\{([WUBRG])\}", tap)
                 return abilities + [{"kind": "mana_producer", "produces": "/".join(colors), "amount": 1}], False
 
-    # Fast-path: vanilla creature with empty oracle text
+    # Fast-path: vanilla or pure French-vanilla combat-keyword creature
     if not oracle.strip():
         return abilities, False
+
+    if (
+        "Creature" in card_types
+        and "Land" not in card_types
+        and "//" not in oracle
+        and not card_json.get("card_faces")
+    ):
+        stripped = re.sub(r"\([^()]*\)", "", oracle)
+        tokens = [
+            tok.strip().rstrip(".;").lower()
+            for tok in re.split(r"[\n,]+", stripped)
+            if tok.strip().rstrip(".;")
+        ]
+        if tokens and all(tok in FRENCH_VANILLA_KEYWORDS for tok in tokens):
+            if "haste" in tokens and not any(ab.get("kind") == "haste" for ab in abilities):
+                abilities.append({"kind": "haste"})
+            return abilities, False
 
     return abilities, True
 
@@ -799,27 +817,116 @@ def model_endpoint(base_url: str, api_key: str | None) -> tuple[str, str, int | 
     return url.scheme, host, port, url.path.rstrip("/") + "/chat/completions"
 
 
+FRENCH_VANILLA_KEYWORDS = frozenset({
+    "changeling",
+    "deathtouch",
+    "decayed",
+    "defender",
+    "double strike",
+    "fear",
+    "first strike",
+    "flash",
+    "flying",
+    "haste",
+    "horsemanship",
+    "infect",
+    "intimidate",
+    "lifelink",
+    "menace",
+    "prowess",
+    "reach",
+    "shadow",
+    "skulk",
+    "trample",
+    "vigilance",
+    "wither",
+})
+
+_THREAD_LOCAL_HTTP = threading.local()
+
+
+def close_thread_connection() -> None:
+    """Close and discard any cached keep-alive HTTP(S) connection for this thread."""
+    conn = getattr(_THREAD_LOCAL_HTTP, "conn", None)
+    _THREAD_LOCAL_HTTP.conn = None
+    _THREAD_LOCAL_HTTP.key = None
+    if conn is not None:
+        try:
+            conn.close()
+        except OSError:
+            pass
+
+
+def _open_model_connection(
+    scheme: str, host: str, port: int | None, timeout: float
+) -> http.client.HTTPConnection:
+    # Direct connections avoid environment proxies on loopback and never follow
+    # a redirect to another endpoint.
+    if scheme == "https":
+        return http.client.HTTPSConnection(
+            host, port, timeout=timeout, context=ssl.create_default_context()
+        )
+    return http.client.HTTPConnection(host, port, timeout=timeout)
+
+
 def post_model_json(base_url: str, api_key: str | None, timeout: float, payload: dict[str, Any]) -> dict[str, Any]:
     scheme, host, port, path = model_endpoint(base_url, api_key)
-    headers = {"Content-Type": "application/json"}
-    # Direct connections avoid environment proxies on loopback and never follow
-    # a redirect to another endpoint. Add credentials only on the TLS branch.
-    if scheme == "https":
-        conn = http.client.HTTPSConnection(host, port, timeout=timeout, context=ssl.create_default_context())
-        if api_key is not None:
-            headers["Authorization"] = f"Bearer {api_key}"
-    else:
-        conn = http.client.HTTPConnection(host, port, timeout=timeout)
-    try:
-        conn.request("POST", path, body=json.dumps(payload).encode("utf-8"), headers=headers)
-        with conn.getresponse() as response:
-            if not 200 <= response.status < 300:
-                raise ValueError(f"Model returned HTTP {response.status}")
-            raw = response.read()
-    except (OSError, http.client.HTTPException):
-        raise ValueError("Model connection or certificate verification failed") from None
-    finally:
-        conn.close()
+    headers = {"Content-Type": "application/json", "Connection": "keep-alive"}
+    # Add credentials only on the verified TLS branch.
+    if scheme == "https" and api_key is not None:
+        headers["Authorization"] = f"Bearer {api_key}"
+    body = json.dumps(payload).encode("utf-8")
+    conn_key = (
+        scheme,
+        host,
+        port,
+        timeout,
+        os.environ.get("SSL_CERT_FILE") if scheme == "https" else None,
+        os.environ.get("SSL_CERT_DIR") if scheme == "https" else None,
+    )
+
+    reused = getattr(_THREAD_LOCAL_HTTP, "conn", None) is not None and getattr(_THREAD_LOCAL_HTTP, "key", None) == conn_key
+    for attempt in range(2):
+        if attempt == 0 and reused:
+            conn = _THREAD_LOCAL_HTTP.conn
+        else:
+            close_thread_connection()
+            conn = _open_model_connection(scheme, host, port, timeout)
+            reused = False
+        try:
+            conn.request("POST", path, body=body, headers=headers)
+            response = conn.getresponse()
+            try:
+                if not 200 <= response.status < 300:
+                    close_thread_connection()
+                    conn.close()
+                    raise ValueError(f"Model returned HTTP {response.status}")
+                raw = response.read()
+                keep_open = not response.will_close
+            finally:
+                response.close()
+        except (OSError, http.client.HTTPException):
+            close_thread_connection()
+            try:
+                conn.close()
+            except OSError:
+                pass
+            if reused and attempt == 0:
+                reused = False
+                continue
+            raise ValueError("Model connection or certificate verification failed") from None
+
+        if keep_open:
+            _THREAD_LOCAL_HTTP.conn = conn
+            _THREAD_LOCAL_HTTP.key = conn_key
+        else:
+            close_thread_connection()
+            try:
+                conn.close()
+            except OSError:
+                pass
+        break
+
     if api_key and api_key.encode() in raw:
         raise ValueError("Model endpoint echoed a credential")
     return json.loads(raw)

@@ -2,10 +2,14 @@
 
 import contextlib
 import hashlib
+import http.server
 import io
 import json
+import socket
+import socketserver
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -668,6 +672,86 @@ class CatalogCompilerTest(unittest.TestCase):
                 compiler.card_to_sexp(cards[0], [draw, mana, {"kind": "enters_tapped"}]),
                 compiler.card_to_sexp(cards[1], []),
             ])
+
+    def test_french_vanilla_creatures_skip_llm_while_defensive_or_triggered_cards_do_not(self):
+        for text, expected in (
+            ("Flying, vigilance", []),
+            ("Flying\nDeathtouch, lifelink", []),
+            ("Trample (This creature can deal excess combat damage to the player it's attacking.)\nHaste", [{"kind": "haste"}]),
+            ("First strike, menace, prowess", []),
+        ):
+            with self.subTest(skip=text):
+                card = {"name": "Test Creature", "type_line": "Creature — Angel", "oracle_text": text}
+                abilities, needs_llm = compiler.deterministic_abilities(card)
+                self.assertFalse(needs_llm)
+                self.assertEqual(abilities, expected)
+
+        for card in (
+            {"name": "Baneslayer", "type_line": "Creature — Angel", "oracle_text": "Flying, protection from Demons"},
+            {"name": "Protected", "type_line": "Creature — Beast", "oracle_text": "Hexproof, trample"},
+            {"name": "Indest", "type_line": "Creature — Golem", "oracle_text": "Indestructible"},
+            {"name": "Flanker", "type_line": "Creature — Knight", "oracle_text": "Flanking"},
+            {"name": "Eldrazi", "type_line": "Creature — Eldrazi", "oracle_text": "Annihilator 2"},
+            {"name": "Land Creature", "type_line": "Land Creature — Forest Dryad", "oracle_text": "Flying"},
+            {"name": "DFC", "type_line": "Creature // Creature", "oracle_text": "Flying\n//\nDraw a card."},
+            {"name": "Trigger", "type_line": "Creature — Elf", "oracle_text": "Flying\nWhen this creature enters, draw a card."},
+        ):
+            with self.subTest(keep_llm=card["name"]):
+                _, needs_llm = compiler.deterministic_abilities(card)
+                self.assertTrue(needs_llm)
+
+    def test_post_model_json_reuses_keep_alive_connection_and_recovers_on_stale_socket(self):
+        accepted_sockets = []
+
+        class KeepAliveHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *_args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                self.rfile.read(length)
+                data = json.dumps({"choices": [{"message": {"content": '{"abilities":[]}'}}]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Connection", "keep-alive")
+                self.end_headers()
+                self.wfile.write(data)
+
+        class TrackingServer(http.server.ThreadingHTTPServer):
+            def server_bind(self):
+                socketserver.TCPServer.server_bind(self)
+                host, port = self.server_address[:2]
+                self.server_name = host
+                self.server_port = port
+
+            def get_request(self):
+                sock, addr = super().get_request()
+                accepted_sockets.append(sock)
+                return sock, addr
+
+        compiler.close_thread_connection()
+        with TrackingServer(("127.0.0.1", 0), KeepAliveHandler) as server:
+            thread = threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True)
+            thread.start()
+            try:
+                url = f"http://127.0.0.1:{server.server_port}/v1"
+                # Two back-to-back calls on the same thread reuse a single TCP connection.
+                for _ in range(2):
+                    res = compiler.post_model_json(url, None, 5.0, {"messages": []})
+                    self.assertIn("choices", res)
+                self.assertEqual(len(accepted_sockets), 1)
+                # Simulate server-side idle close; next call transparently reconnects once.
+                accepted_sockets[0].shutdown(socket.SHUT_RDWR)
+                accepted_sockets[0].close()
+                res = compiler.post_model_json(url, None, 5.0, {"messages": []})
+                self.assertIn("choices", res)
+                self.assertEqual(len(accepted_sockets), 2)
+            finally:
+                compiler.close_thread_connection()
+                server.shutdown()
+                thread.join()
 
 
 if __name__ == "__main__":
