@@ -244,3 +244,70 @@ let%test_unit "Cr_card_dsl.lookup_by_name prefers normalized extra_defs key over
   let found = Cr_card_dsl.lookup_by_name ~extra_defs "Example" |> Option.value_exn in
   [%test_eq: Cr_card_dsl.Coverage_tier.t] Full found.coverage
 ;;
+
+let%test_unit "perform_untap_step preserves independent filter worlds across tapped mutations" =
+  let untap_filter =
+    Object_filter.And
+      [ Self; Mana_value (Gt, Count_graveyard (Power (Eq, Const 2))) ]
+  in
+  let make_untapper_def name =
+    let base = Cr_card_dsl.Card_def.default ~name ~coverage:Full in
+    { base with statics = [ Untap_on_others_steps untap_filter ] }
+  in
+  let cda_name = "Tapped Count CDA" in
+  let cda_def =
+    let base = Cr_card_dsl.Card_def.default ~name:cda_name ~coverage:Full in
+    { base with
+      statics =
+        [ Continuous_grant
+            { cond = Always
+            ; filter = Self
+            ; mods = [ Set_cda_pt (Count_objects Tapped, Const 1) ]
+            }
+        ]
+    }
+  in
+  let mv2_name = "Untapper MV Two" in
+  let mv1_name = "Untapper MV One" in
+  let extra_defs =
+    String.Map.of_alist_exn
+      [ Cr_card_dsl.normalize_name mv2_name, make_untapper_def mv2_name
+      ; Cr_card_dsl.normalize_name mv1_name, make_untapper_def mv1_name
+      ; Cr_card_dsl.normalize_name cda_name, cda_def
+      ]
+  in
+  let make_creature ~generic name : Card.Oracle_card.t =
+    { name
+    ; mana_cost = Card.Mana_cost.make ~generic []
+    ; types = [ Creature ]
+    ; is_legendary = false
+    ; color_identity = []
+    ; oracle_text = ""
+    ; power = Some 1
+    ; toughness = Some 1
+    ; keywords = []
+    ; effect_spec = Vanilla_creature
+    }
+  in
+  let t = engine ~extra_defs () in
+  Cr_engine.set_check_invariants t true;
+  (* Put onto battlefield in reverse order so t.battlefield iteration order is:
+     active Seat_0's tapped land -> Seat_1's MV-2 untapper -> Seat_1's MV-1 untapper. *)
+  let mv1 =
+    I.put_on_battlefield t ~owner:Seat_1 ~tapped:true (make_creature ~generic:1 mv1_name)
+  in
+  let mv2 =
+    I.put_on_battlefield t ~owner:Seat_1 ~tapped:true (make_creature ~generic:2 mv2_name)
+  in
+  let land0 =
+    I.put_on_battlefield t ~owner:Seat_0 ~tapped:true (from_catalog "Forest")
+  in
+  let _cda = I.put_in_graveyard t ~owner:Seat_1 (make_creature ~generic:1 cda_name) in
+  I.set_phase t ~active:Seat_3 End_step;
+  ignore
+    (until t (fun () -> Seat.equal Seat_0 (I.active_seat t) && Phase.equal Upkeep (I.phase t))
+     : Seat.t * Action.Prompt_kind.t);
+  [%test_eq: bool] false land0.tapped;
+  [%test_eq: bool] false mv2.tapped;
+  [%test_eq: bool] false mv1.tapped
+;;

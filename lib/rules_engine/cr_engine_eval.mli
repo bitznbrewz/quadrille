@@ -21,9 +21,17 @@ val concrete_mod
 val proposed_spell
   : t -> controller:Seat.t -> Cr_object.t -> Cr_card_dsl.Face_def.selected
   -> Cr_object.t * Evaluated_characteristics.t
+val is_spell_rule_static : Cr_card_dsl.Static_def.t -> bool
+val is_grant_cast_keyword_static : Cr_card_dsl.Static_def.t -> bool
+val is_activation_discount_static : Cr_card_dsl.Static_def.t -> bool
+val is_library_top_static : Cr_card_dsl.Static_def.t -> bool
+val is_attack_tax_static : Cr_card_dsl.Static_def.t -> bool
+val is_untap_on_others_steps_static : Cr_card_dsl.Static_def.t -> bool
+
 val iter_statics
   :  ?controller:Seat.t
   -> ?matches_static:(Cr_card_dsl.Static_def.t -> bool)
+  -> ?independent_worlds:bool
   -> t
   -> eval:Evaluated_characteristics.t Ids.Card_instance_id.Map.t
   -> f:(Eval_filter.context -> Cr_card_dsl.Static_def.t -> unit)

@@ -17,7 +17,7 @@ let attack_tax_against_target ~attacking_planeswalker t ~defender ~num_attackers
     let eval = evaluate_battlefield t in
     let tax = ref 0 in
     iter_statics ~controller:defender
-      ~matches_static:(function Attack_tax _ -> true | _ -> false)
+      ~matches_static:is_attack_tax_static
       t ~eval ~f:(fun ctx -> function
       | Attack_tax { amount; planeswalkers }
         when Seat.equal ctx.controller defender && (planeswalkers || not attacking_planeswalker) ->
@@ -997,7 +997,7 @@ let perform_untap_step t =
   let eval = evaluate_battlefield t in
   let rules = collect_replacement_rules t () in
   let extra = ref [] in
-  iter_statics t ~eval ~f:(fun ctx -> function
+  iter_statics ~independent_worlds:true ~matches_static:is_untap_on_others_steps_static t ~eval ~f:(fun ctx -> function
     | Untap_on_others_steps filter when not (Seat.equal ctx.controller act) ->
       extra := (ctx, filter) :: !extra
     | _ -> ());

@@ -1029,7 +1029,7 @@ type eval_cache_entry =
   ; obj_refs : Cr_object.t array
   ; obj_keys : eval_obj_key array
   ; effect_states : (int * int * bool) array
-  ; statics_summary : battlefield_statics Lazy.t
+  ; statics_summary : battlefield_statics
   }
 
 val sexp_of_eval_cache_entry : eval_cache_entry -> Sexp.t

@@ -843,6 +843,292 @@ let eval_cache_matches t (entry : eval_cache_entry) =
         check_objs 0)))
 ;;
 
+let granted_ability_depends_on_paying_for = function
+  | Granted_ability.Tap_for_spells _ -> true
+  | Tap_for_mana _
+  | Tap_for_any_color
+  | Must_be_blocked
+  | Sacrifice_for_any_color
+  | Clue_draw
+  | Create_on_attack _
+  | Equip_zero
+  | Switch_power_toughness
+  | Untap_and_modify_pt _
+  | Draw_on_damage_to_player _
+  | Prevent_combat_damage_and_draw _ -> false
+;;
+
+let mana_ability_depends_on_paying_for = function
+  | Dsl.Mana_ability_spec.Restricted _ -> true
+  | Simple_colors _
+  | Colorless _
+  | Pain _
+  | Horizon _
+  | Signet _
+  | Fixed_pair _
+  | Chosen_color
+  | Colors_among _
+  | Produce_colors _
+  | Filter _
+  | Command_tower
+  | Commander_color_scry _
+  | Counted _
+  | Exotic_orchard
+  | Any_color
+  | Forbidden_orchard
+  | Verge _
+  | Tainted _
+  | River_of_tears
+  | Spire_of_industry
+  | Treasure_sac
+  | Vivi_power_mana
+  | Colored_amount _ -> false
+;;
+
+let is_spell_rule_static = function
+  | Dsl.Static_def.Cost_modifier _ | Grant_cast_keyword _ -> true
+  | Continuous_grant _
+  | Entry _
+  | Additional_spell_triggers _
+  | Mana_rule _
+  | Opening_hand_battlefield
+  | Max_hand_size _
+  | Look_at_library_top _
+  | Play_from_top _
+  | Attack_tax _
+  | Cant_be_countered _
+  | Channel_reduction _
+  | Untap_on_others_steps _
+  | Combat_requirement _
+  | Replace_tokens _
+  | Activation_cost_modifier _
+  | Sacrifice_when_unattached
+  | Extra_modes_with_commander
+  | Replace _
+  | Skip_opp_extra_turns
+  | Doesnt_untap_in_untap_step
+  | Replace_graveyard_with_exile
+  | Additional_land_drops _
+  | Saga_chapters _
+  | Special _ -> false
+;;
+
+let is_grant_cast_keyword_static = function
+  | Dsl.Static_def.Grant_cast_keyword _ -> true
+  | Continuous_grant _
+  | Cost_modifier _
+  | Entry _
+  | Additional_spell_triggers _
+  | Mana_rule _
+  | Opening_hand_battlefield
+  | Max_hand_size _
+  | Look_at_library_top _
+  | Play_from_top _
+  | Attack_tax _
+  | Cant_be_countered _
+  | Channel_reduction _
+  | Untap_on_others_steps _
+  | Combat_requirement _
+  | Replace_tokens _
+  | Activation_cost_modifier _
+  | Sacrifice_when_unattached
+  | Extra_modes_with_commander
+  | Replace _
+  | Skip_opp_extra_turns
+  | Doesnt_untap_in_untap_step
+  | Replace_graveyard_with_exile
+  | Additional_land_drops _
+  | Saga_chapters _
+  | Special _ -> false
+;;
+
+let is_activation_discount_static = function
+  | Dsl.Static_def.Activation_cost_modifier _ -> true
+  | Continuous_grant _
+  | Cost_modifier _
+  | Grant_cast_keyword _
+  | Entry _
+  | Additional_spell_triggers _
+  | Mana_rule _
+  | Opening_hand_battlefield
+  | Max_hand_size _
+  | Look_at_library_top _
+  | Play_from_top _
+  | Attack_tax _
+  | Cant_be_countered _
+  | Channel_reduction _
+  | Untap_on_others_steps _
+  | Combat_requirement _
+  | Replace_tokens _
+  | Sacrifice_when_unattached
+  | Extra_modes_with_commander
+  | Replace _
+  | Skip_opp_extra_turns
+  | Doesnt_untap_in_untap_step
+  | Replace_graveyard_with_exile
+  | Additional_land_drops _
+  | Saga_chapters _
+  | Special _ -> false
+;;
+
+let is_library_top_static = function
+  | Dsl.Static_def.Look_at_library_top _ | Play_from_top _ -> true
+  | Continuous_grant _
+  | Cost_modifier _
+  | Grant_cast_keyword _
+  | Entry _
+  | Additional_spell_triggers _
+  | Mana_rule _
+  | Opening_hand_battlefield
+  | Max_hand_size _
+  | Attack_tax _
+  | Cant_be_countered _
+  | Channel_reduction _
+  | Untap_on_others_steps _
+  | Combat_requirement _
+  | Replace_tokens _
+  | Activation_cost_modifier _
+  | Sacrifice_when_unattached
+  | Extra_modes_with_commander
+  | Replace _
+  | Skip_opp_extra_turns
+  | Doesnt_untap_in_untap_step
+  | Replace_graveyard_with_exile
+  | Additional_land_drops _
+  | Saga_chapters _
+  | Special _ -> false
+;;
+
+let is_attack_tax_static = function
+  | Dsl.Static_def.Attack_tax _ -> true
+  | Continuous_grant _
+  | Cost_modifier _
+  | Grant_cast_keyword _
+  | Entry _
+  | Additional_spell_triggers _
+  | Mana_rule _
+  | Opening_hand_battlefield
+  | Max_hand_size _
+  | Look_at_library_top _
+  | Play_from_top _
+  | Cant_be_countered _
+  | Channel_reduction _
+  | Untap_on_others_steps _
+  | Combat_requirement _
+  | Replace_tokens _
+  | Activation_cost_modifier _
+  | Sacrifice_when_unattached
+  | Extra_modes_with_commander
+  | Replace _
+  | Skip_opp_extra_turns
+  | Doesnt_untap_in_untap_step
+  | Replace_graveyard_with_exile
+  | Additional_land_drops _
+  | Saga_chapters _
+  | Special _ -> false
+;;
+
+let is_untap_on_others_steps_static = function
+  | Dsl.Static_def.Untap_on_others_steps _ -> true
+  | Continuous_grant _
+  | Cost_modifier _
+  | Grant_cast_keyword _
+  | Entry _
+  | Additional_spell_triggers _
+  | Mana_rule _
+  | Opening_hand_battlefield
+  | Max_hand_size _
+  | Look_at_library_top _
+  | Play_from_top _
+  | Attack_tax _
+  | Cant_be_countered _
+  | Channel_reduction _
+  | Combat_requirement _
+  | Replace_tokens _
+  | Activation_cost_modifier _
+  | Sacrifice_when_unattached
+  | Extra_modes_with_commander
+  | Replace _
+  | Skip_opp_extra_turns
+  | Doesnt_untap_in_untap_step
+  | Replace_graveyard_with_exile
+  | Additional_land_drops _
+  | Saga_chapters _
+  | Special _ -> false
+;;
+
+let is_krrik_static = function
+  | Dsl.Static_def.Special Krrik_phyrexian_black -> true
+  | Special
+      ( Boast_twice
+      | Prevent_damage_and_donate
+      | Mirror_turn_draw_and_life
+      | Opponent_combat_draw
+      | Liesa_commander_life_tax
+      | Urza_artifacts_tap_for_blue )
+  | Continuous_grant _
+  | Cost_modifier _
+  | Grant_cast_keyword _
+  | Entry _
+  | Additional_spell_triggers _
+  | Mana_rule _
+  | Opening_hand_battlefield
+  | Max_hand_size _
+  | Look_at_library_top _
+  | Play_from_top _
+  | Attack_tax _
+  | Cant_be_countered _
+  | Channel_reduction _
+  | Untap_on_others_steps _
+  | Combat_requirement _
+  | Replace_tokens _
+  | Activation_cost_modifier _
+  | Sacrifice_when_unattached
+  | Extra_modes_with_commander
+  | Replace _
+  | Skip_opp_extra_turns
+  | Doesnt_untap_in_untap_step
+  | Replace_graveyard_with_exile
+  | Additional_land_drops _
+  | Saga_chapters _ -> false
+;;
+
+let is_urza_static = function
+  | Dsl.Static_def.Special Urza_artifacts_tap_for_blue -> true
+  | Special
+      ( Boast_twice
+      | Prevent_damage_and_donate
+      | Mirror_turn_draw_and_life
+      | Opponent_combat_draw
+      | Liesa_commander_life_tax
+      | Krrik_phyrexian_black )
+  | Continuous_grant _
+  | Cost_modifier _
+  | Grant_cast_keyword _
+  | Entry _
+  | Additional_spell_triggers _
+  | Mana_rule _
+  | Opening_hand_battlefield
+  | Max_hand_size _
+  | Look_at_library_top _
+  | Play_from_top _
+  | Attack_tax _
+  | Cant_be_countered _
+  | Channel_reduction _
+  | Untap_on_others_steps _
+  | Combat_requirement _
+  | Replace_tokens _
+  | Activation_cost_modifier _
+  | Sacrifice_when_unattached
+  | Extra_modes_with_commander
+  | Replace _
+  | Skip_opp_extra_turns
+  | Doesnt_untap_in_untap_step
+  | Replace_graveyard_with_exile
+  | Additional_land_drops _
+  | Saga_chapters _ -> false
+;;
+
 let compute_battlefield_statics t (map : Evaluated_characteristics.t Ids.Card_instance_id.Map.t)
   : battlefield_statics
   =
@@ -860,17 +1146,13 @@ let compute_battlefield_statics t (map : Evaluated_characteristics.t Ids.Card_in
     | None -> ()
     | Some ev ->
       if (not !has_paying_for_mana)
-         && List.exists ev.granted_abilities ~f:(function
-           | Tap_for_spells _ -> true
-           | _ -> false)
+         && List.exists ev.granted_abilities ~f:granted_ability_depends_on_paying_for
       then has_paying_for_mana := true;
       if not ev.Evaluated_characteristics.abilities_removed
       then (
         let def = active_rules t ev in
         if (not !has_paying_for_mana)
-           && List.exists def.mana_abilities ~f:(function
-             | Restricted _ -> true
-             | _ -> false)
+           && List.exists def.mana_abilities ~f:mana_ability_depends_on_paying_for
         then has_paying_for_mana := true;
         match def.statics with
         | [] -> ()
@@ -904,7 +1186,12 @@ let compute_battlefield_statics t (map : Evaluated_characteristics.t Ids.Card_in
             | Replace_graveyard_with_exile
             | Additional_land_drops _
             | Saga_chapters _
-            | Special _ -> ())));
+            | Special
+                ( Boast_twice
+                | Prevent_damage_and_donate
+                | Mirror_turn_draw_and_life
+                | Opponent_combat_draw
+                | Liesa_commander_life_tax ) -> ())));
   { active_statics = List.rev !active_rev
   ; has_cost_modifier = !has_cost_modifier
   ; has_grant_cast_keyword = !has_grant_cast_keyword
@@ -921,7 +1208,7 @@ let statics_summary_for t ~eval : battlefield_statics option =
   match t.eval_cache with
   | Some entry
     when phys_equal eval entry.map && phys_equal t.battlefield entry.battlefield_ref ->
-    Some (Lazy.force entry.statics_summary)
+    Some entry.statics_summary
   | _ -> None
 ;;
 
@@ -1014,7 +1301,7 @@ let build_eval_cache_entry t objects map : eval_cache_entry =
   ; obj_refs
   ; obj_keys
   ; effect_states
-  ; statics_summary = lazy (compute_battlefield_statics t map)
+  ; statics_summary = compute_battlefield_statics t map
   }
 ;;
 
@@ -1140,11 +1427,11 @@ let has_active_static t ?eval ?controller (pred : Dsl.Static_def.t -> bool) =
   let eval = match eval with Some e -> e | None -> evaluate_battlefield t in
   match statics_summary_for t ~eval with
   | Some summary ->
-    List.exists summary.active_statics ~f:(fun (_obj, ev, statics) ->
+    List.exists summary.active_statics ~f:(fun (obj, ev, statics) ->
       let ctrl_ok =
         Option.value_map controller ~default:true ~f:(fun c -> Seat.equal ev.controller c)
       in
-      ctrl_ok && List.exists statics ~f:pred)
+      (not obj.phased_out) && ctrl_ok && List.exists statics ~f:pred)
   | None ->
     List.exists t.battlefield ~f:(fun id ->
       match find_obj t id, Map.find eval id with
@@ -1159,28 +1446,19 @@ let has_active_static t ?eval ?controller (pred : Dsl.Static_def.t -> bool) =
 let has_spell_rule t ~eval =
   match statics_summary_for t ~eval with
   | Some s -> s.has_cost_modifier || s.has_grant_cast_keyword
-  | None ->
-    has_active_static t ~eval (function
-      | Cost_modifier _ | Grant_cast_keyword _ -> true
-      | _ -> false)
+  | None -> has_active_static t ~eval is_spell_rule_static
 ;;
 
 let has_grant_cast_keyword t ~eval =
   match statics_summary_for t ~eval with
   | Some s -> s.has_grant_cast_keyword
-  | None ->
-    has_active_static t ~eval (function
-      | Grant_cast_keyword _ -> true
-      | _ -> false)
+  | None -> has_active_static t ~eval is_grant_cast_keyword_static
 ;;
 
 let has_krrik t ~eval seat =
   match statics_summary_for t ~eval with
   | Some s when not s.has_krrik -> false
-  | _ ->
-    has_active_static t ~eval ~controller:seat (function
-      | Special Krrik_phyrexian_black -> true
-      | _ -> false)
+  | _ -> has_active_static t ~eval ~controller:seat is_krrik_static
 ;;
 
 let has_spend_as_any_color t ~eval seat =
@@ -1193,19 +1471,13 @@ let has_spend_as_any_color t ~eval seat =
 let has_activation_discount t ~eval =
   match statics_summary_for t ~eval with
   | Some s -> s.has_activation_discount
-  | None ->
-    has_active_static t ~eval (function
-      | Activation_cost_modifier _ -> true
-      | _ -> false)
+  | None -> has_active_static t ~eval is_activation_discount_static
 ;;
 
 let has_library_top t ~eval =
   match statics_summary_for t ~eval with
   | Some s -> s.has_library_top
-  | None ->
-    has_active_static t ~eval (function
-      | Look_at_library_top _ | Play_from_top _ -> true
-      | _ -> false)
+  | None -> has_active_static t ~eval is_library_top_static
 ;;
 
 let has_paying_for_mana t ~eval =
@@ -1214,8 +1486,8 @@ let has_paying_for_mana t ~eval =
   | None -> true
 ;;
 
-let iter_statics ?controller ?matches_static t ~eval ~f =
-  let world = lazy (filter_world t eval) in
+let iter_statics ?controller ?matches_static ?(independent_worlds = false) t ~eval ~f =
+  let shared_world = lazy (filter_world t eval) in
   let visit source (ev : Evaluated_characteristics.t) statics =
     let ctrl_ok =
       Option.value_map controller ~default:true ~f:(Seat.equal ev.controller)
@@ -1227,8 +1499,13 @@ let iter_statics ?controller ?matches_static t ~eval ~f =
         match !ctx with
         | Some c -> c
         | None ->
+          let world =
+            if independent_worlds
+            then filter_world t eval
+            else Lazy.force shared_world
+          in
           let c : Eval_filter.context =
-            { world = Lazy.force world
+            { world
             ; controller = ev.controller
             ; source = Some source
             ; affected = None
@@ -1696,8 +1973,8 @@ let untapped_mana_sources
   let controls_artifact = ref false in
   let own_basic_mask = ref 0 in
   List.iter t.battlefield ~f:(fun id ->
-    match Map.find eval id with
-    | Some ev when Seat.equal ev.controller seat ->
+    match find_obj t id, Map.find eval id with
+    | Some obj, Some ev when (not obj.phased_out) && Seat.equal ev.controller seat ->
       if Evaluated_characteristics.is_artifact ev then controls_artifact := true;
       List.iter ev.subtypes ~f:(function
         | Subtype.Basic blt -> own_basic_mask := !own_basic_mask lor basic_land_bit blt
@@ -1707,9 +1984,7 @@ let untapped_mana_sources
         match (active_rules t ev).statics with
         | [] -> ()
         | statics ->
-          if List.exists statics ~f:(function
-               | Special Urza_artifacts_tap_for_blue -> true
-               | _ -> false)
+          if List.exists statics ~f:is_urza_static
           then has_urza := true)
     | _ -> ());
   let has_urza = !has_urza in

@@ -12,16 +12,6 @@ module Dsl = Cr_card_dsl
 (* CR 601.2. Self modifiers apply on the prospective spell. Other
    grants are relative to each active source's controller. In both cases
    test the selected face, including its CDA and printed colors. *)
-let is_spell_rule = function
-  | Dsl.Static_def.Cost_modifier _ | Grant_cast_keyword _ -> true
-  | _ -> false
-;;
-
-let is_grant_cast_keyword = function
-  | Dsl.Static_def.Grant_cast_keyword _ -> true
-  | _ -> false
-;;
-
 let iter_spell_rules t ~eval seat ~from_zone (spell, ev) ~f =
   let apply ~self (ctx : Eval_filter.context) (rule : Dsl.Static_def.t) =
     match rule with
@@ -33,12 +23,12 @@ let iter_spell_rules t ~eval seat ~from_zone (spell, ev) ~f =
     | _ -> ()
   in
   let self_statics = (active_rules t ev).statics in
-  if List.exists self_statics ~f:is_spell_rule
+  if List.exists self_statics ~f:is_spell_rule_static
   then (
     let ctx = filter_context ~source:spell t ~eval ~controller:seat in
     List.iter self_statics ~f:(apply ~self:true ctx));
   if has_spell_rule t ~eval
-  then iter_statics ~matches_static:is_spell_rule t ~eval ~f:(apply ~self:false)
+  then iter_statics ~matches_static:is_spell_rule_static t ~eval ~f:(apply ~self:false)
 ;;
 
 let iter_cast_rules t ~eval seat (obj : Cr_object.t) face ~f =
@@ -68,7 +58,7 @@ let granted_keyword t ~eval seat obj (face : Dsl.Face_def.selected) wanted =
   if List.mem (player t seat).next_cast_keywords wanted ~equal:Poly.equal
   then true
   else if (not (has_grant_cast_keyword t ~eval))
-          && not (List.exists (lookup_def t face.oracle).statics ~f:is_grant_cast_keyword)
+          && not (List.exists (lookup_def t face.oracle).statics ~f:is_grant_cast_keyword_static)
   then false
   else (
     let found = ref false in
@@ -131,7 +121,7 @@ let cost_for_face t seat (obj : Cr_object.t) ~from_zone
     | `Affinity -> reduction := !reduction + Lazy.force own_artifacts
     | `Flash | `Improvise -> ());
   (* Keep increases and reductions separate until X is bound (CR 601.2f). *)
-  if has_spell_rule t ~eval || List.exists def.statics ~f:is_spell_rule
+  if has_spell_rule t ~eval || List.exists def.statics ~f:is_spell_rule_static
   then
     iter_cast_rules t ~eval seat obj face ~f:(fun ctx -> function
       | Cost_modifier { delta; _ } ->
@@ -580,7 +570,7 @@ let library_top_access t ~eval seat =
     in
     let grants = ref [] in
     iter_statics ~controller:seat
-      ~matches_static:(function Look_at_library_top _ | Play_from_top _ -> true | _ -> false)
+      ~matches_static:is_library_top_static
       t ~eval ~f:(fun ctx -> function
       | Look_at_library_top { public } -> look ~public
       | Play_from_top { cond; filter; lands; pay_life } ->
@@ -1313,7 +1303,7 @@ let legal_priority_choices_with_internal t seat
       lazy
         (let rules = ref [] in
          iter_statics
-           ~matches_static:(function Activation_cost_modifier _ -> true | _ -> false)
+           ~matches_static:is_activation_discount_static
            t
            ~eval
            ~f:(fun ctx -> function
