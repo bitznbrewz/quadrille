@@ -2,7 +2,9 @@ import { memo, useEffect, useMemo, useRef } from 'react';
 import { type Camera, drawStone, flameStyle, inlayStyle, planeStyle, stageShape } from './projection';
 import { attachFlames } from './flames';
 
-const texture = new URL('./Bluehour-plane.png', import.meta.url).href;
+// Keep the PNG as the source. Rebuild here with google/jpegli@c7d342c (42.46 dB RGB PSNR).
+// cjpegli Bluehour-plane.png Bluehour-plane.jpg -q 92 -p 0 --chroma_subsampling=444 --noadaptive_quantization
+const texture = new URL('./Bluehour-plane.jpg', import.meta.url).href;
 
 export const Observatory = memo(function Observatory({
   camera,
