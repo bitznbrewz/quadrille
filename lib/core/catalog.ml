@@ -644,7 +644,7 @@ let load_sexp_file ?base path =
     in
     let conv_failed = ref false in
     (try
-       In_channel.with_file path ~f:(fun ic ->
+       let parse ic =
          let state =
            Parsexp.Eager.State.create ~no_sexp_is_error:false (fun _state sexp ->
              let entry =
@@ -662,7 +662,14 @@ let load_sexp_file ?base path =
            then Parsexp.Eager.feed_eoi state stack
            else loop (Parsexp.Eager.feed_subbytes state buf ~pos:0 ~len:n stack)
          in
-         loop Parsexp.Eager.Stack.empty)
+         loop Parsexp.Eager.Stack.empty
+       in
+       In_channel.with_file path ~f:(fun ic ->
+         match Shipped_catalog.find ic with
+         | None -> parse ic
+         | Some data ->
+           let reader = Array.bin_reader_t Entry.bin_reader_t in
+           Array.iter (Bin_prot.Reader.of_string reader data) ~f:(add tbl))
      with
      | exn when !conv_failed ->
        ignore (Sexp.load_sexps_conv_exn path Entry.t_of_sexp : Entry.t list);

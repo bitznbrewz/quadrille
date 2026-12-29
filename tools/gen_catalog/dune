@@ -1,0 +1,16 @@
+; Bootstrap the generator with the same Entry codecs, without linking
+; quadrille_core (which itself depends on the output of this executable).
+(copy_files# ../../lib/core/{color,color_identity,mana,card_metadata,decklist,catalog}.ml)
+
+(rule
+ (target shipped_catalog.ml)
+ (action (write-file %{target} "let find _ = None")))
+
+(executable
+ (name gen_catalog)
+ ; This build-only tool runs once. Avoid native recompilation of the copied
+ ; modules and linking the dependencies' bytecode debug information.
+ (modes byte)
+ (ocamlc_flags (:standard \ -g))
+ (libraries bin_prot core parsexp ppx_yojson_conv_lib yojson)
+ (preprocess (pps ppx_jane ppx_yojson_conv)))
