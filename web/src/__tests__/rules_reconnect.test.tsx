@@ -9,6 +9,9 @@ test('disconnect clears private choices until the reconnecting viewer receives a
   const { sockets, window, document, tableStore, cleanup } = await mountTable();
   let reconnect: (() => void) | undefined;
   const view = OCAML_SERVER_MSG_FIXTURES.find((m) => m[0] === 'View')!;
+  const lastEntry = view[1].log.at(-1)!;
+  const privateEntry = { ...lastEntry, id: lastEntry.id + 1, text: 'Alice drew Opt' };
+  const publicEntry = { ...privateEntry, text: 'Alice drew a card' };
   const active = OCAML_SERVER_MSG_FIXTURES.find((m) => m[0] === 'Rules_state')![1];
   const prompt: ServerMsg = ['Rules_state', {
     ...active, awaiting_seat: 0, mulligan_status: [],
@@ -23,9 +26,11 @@ test('disconnect clears private choices until the reconnecting viewer receives a
       owner.onopen?.();
       owner.receive(['Welcome', { room: 'pod-42', viewer: ['Seat', 0], token: 'tok_abc123', max_seats: 4 }]);
       owner.receive(view);
+      owner.receive(['Log', { entries: [privateEntry] }]);
       owner.receive(prompt);
     });
     assert.ok(privateVisible());
+    assert.deepEqual(tableStore.getLogEntries().at(-1), privateEntry);
     assert.equal(tableStore.getViewSnap().view?.players[0].hand.length, 1);
     const realTimeout = window.setTimeout;
     try {
@@ -34,11 +39,13 @@ test('disconnect clears private choices until the reconnecting viewer receives a
     } finally {
       window.setTimeout = realTimeout;
     }
-    // A frame queued on the previous socket must not restore the hand.
+    // Queued frames on the previous socket must not restore the hand or private log.
     act(() => {
       owner.receive(view);
+      owner.receive(['Log', { entries: [privateEntry] }]);
       owner.receive(prompt);
     });
+    assert.deepEqual(tableStore.getLogEntries(), []);
     const privateOptionsAfterClose = privateVisible();
     const previousHandAfterClose = !!tableStore.getViewSnap().view?.players[0].hand.length;
     assert.ok(reconnect);
@@ -47,6 +54,7 @@ test('disconnect clears private choices until the reconnecting viewer receives a
     act(() => fresh.onopen?.());
     const privateOptionsBeforeWelcome = privateVisible();
     act(() => fresh.receive(['Welcome', { room: 'pod-42', viewer: ['Spectator'], token: null, max_seats: 4 }]));
+    act(() => fresh.receive(['Log', { entries: [publicEntry] }]));
     act(() => {
       owner.onopen?.();
       owner.receive(['Welcome', { room: 'pod-42', viewer: ['Seat', 0], token: 'tok_abc123', max_seats: 4 }]);
@@ -55,6 +63,7 @@ test('disconnect clears private choices until the reconnecting viewer receives a
       owner.onclose?.();
     });
     assert.deepEqual(tableStore.getViewSnap().viewer, ['Spectator']);
+    assert.deepEqual(tableStore.getLogEntries(), [publicEntry]);
     assert.deepEqual({
       privateOptionsAfterClose,
       previousHandAfterClose,
@@ -72,6 +81,7 @@ test('disconnect clears private choices until the reconnecting viewer receives a
       fresh.receive(['Welcome', { room: 'pod-42', viewer: ['Seat', 0], token: 'tok_abc123', max_seats: 4 }]);
       fresh.receive(view);
     });
+    assert.deepEqual(tableStore.getLogEntries(), view[1].log);
     assert.equal(privateVisible(), false);
     act(() => fresh.receive(prompt));
     assert.ok(privateVisible());

@@ -17,6 +17,7 @@ export type TableLayoutMode = 'auto' | 'pod' | 'row' | 'carousel';
 
 const THEME_STORAGE_KEY = 'quadrille-table:theme';
 const LAYOUT_STORAGE_KEY = 'quadrille-table:layout';
+const LOG_TAIL_LIMIT = 400;
 
 function readInitialTheme(): AtelierTheme {
   try {
@@ -130,8 +131,7 @@ class TableStore {
   private _version = 0;
   private _canUndo = false;
   private _cardCatalog = new Map<number, CardRef>();
-  private _logEntries: VisibleLogEntry[] = [];
-  private _logById = new Map<number, VisibleLogEntry>();
+  private _logEntries: readonly VisibleLogEntry[] = [];
 
   // Client-only interactive state (separated by channel to eliminate cascading re-renders)
   private _hovered: HoverState | null = null;
@@ -265,7 +265,6 @@ class TableStore {
     this._canUndo = false;
     this._cardCatalog = new Map();
     this._logEntries = [];
-    this._logById.clear();
     this._hovered = null;
     this._selectedIds = new Set();
     this._selectedSnap = EMPTY_SET;
@@ -452,37 +451,31 @@ class TableStore {
 
   mergeLogs(entries: VisibleLogEntry[], reset: boolean): void {
     if (!entries) return;
-    if (reset || this._logEntries.length === 0) {
-      this._logById.clear();
-      for (const e of entries) this._logById.set(e.id, e);
+    const current = this._logEntries;
+    // Initial views, resets and legacy full arrays expose the entire history.
+    if (
+      reset ||
+      current.length === 0 ||
+      (entries.length >= current.length && entries[0].id <= current[0].id)
+    ) {
       this._logEntries = [...entries];
       this.emit('log');
       return;
     }
-    // If the payload starts from an older or identical first id with full array, replace cleanly
-    if (entries.length > 0 && entries[0].id <= this._logEntries[0].id && entries.length >= this._logEntries.length) {
-      this._logById.clear();
-      for (const e of entries) this._logById.set(e.id, e);
-      this._logEntries = [...entries];
-      this.emit('log');
-      return;
+
+    // Manual and rules logs both assign increasing IDs until log_reset.
+    // The last ID also rejects replays of rows that have left the tail.
+    let lastId = current[current.length - 1].id;
+    const added: VisibleLogEntry[] = [];
+    for (const entry of entries) {
+      if (entry.id <= lastId) continue;
+      added.push(entry);
+      lastId = entry.id;
     }
-    let added = false;
-    for (const e of entries) {
-      if (!this._logById.has(e.id)) {
-        this._logById.set(e.id, e);
-        this._logEntries.push(e);
-        added = true;
-      }
-    }
-    if (added) {
-      if (this._logEntries.length > 400) {
-        this._logEntries = this._logEntries.slice(-400);
-      } else {
-        this._logEntries = [...this._logEntries];
-      }
-      this.emit('log');
-    }
+    if (added.length === 0) return;
+    const keep = LOG_TAIL_LIMIT - added.length;
+    this._logEntries = keep > 0 ? current.slice(-keep).concat(added) : added.slice(-LOG_TAIL_LIMIT);
+    this.emit('log');
   }
 
   // ---- Hover (isolated channel!) ----
