@@ -882,8 +882,8 @@ class CatalogCompilerTest(unittest.TestCase):
         self.assertTrue(err_conn.closed)
         self.assertIsNone(getattr(compiler._THREAD_LOCAL_HTTP, "conn", None))
 
-        # Non-UTF-8 body discards connection cleanly via finally
-        bad_utf8_conn = FakeConn(b"\xff\xfe")
+        # Non-UTF-8 body (UnicodeDecodeError, not UTF-16 BOM) discards connection cleanly via finally
+        bad_utf8_conn = FakeConn(b'{"x":"\xff"}')
         with mock.patch.object(compiler, "_open_model_connection", return_value=bad_utf8_conn):
             with self.assertRaisesRegex(ValueError, "invalid JSON"):
                 compiler.post_model_json("https://models.example.com/v1", secret, 5.0, {"messages": []})
