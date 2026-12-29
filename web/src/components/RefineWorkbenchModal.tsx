@@ -407,7 +407,9 @@ function ownerClient(token: string, owner: AbortSignal, lock: (reason: string) =
       credentials: 'same-origin',
       cache: 'no-store',
       redirect: 'error',
-      referrerPolicy: 'no-referrer',
+      // With no-referrer, WebKit can send a null Origin on same-origin writes.
+      // Allow only the origin, never the room URL, for those requests.
+      referrerPolicy: init?.method === 'POST' || init?.method === 'DELETE' ? 'origin' : 'no-referrer',
       headers: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${token}`,

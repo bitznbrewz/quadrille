@@ -118,7 +118,14 @@ function workbench(t: TestContext, document: Document) {
     assert.ok(next, 'Expected request for ' + url);
     assert.equal(next.url, url);
     assert.equal(next.init.method ?? 'GET', method);
-    assert.equal(new Headers(next.init.headers).get('Authorization'), 'Bearer ' + owner.repeat(64));
+    const headers = new Headers(next.init.headers);
+    assert.equal(headers.get('Authorization'), 'Bearer ' + owner.repeat(64));
+    assert.equal(headers.has('Origin'), false);
+    assert.equal(headers.has('Referer'), false);
+    assert.equal(next.init.mode, 'same-origin');
+    assert.equal(next.init.credentials, 'same-origin');
+    assert.equal(next.init.redirect, 'error');
+    assert.equal(next.init.referrerPolicy, method === 'GET' ? 'no-referrer' : 'origin');
     assert.equal(next.init.cache, 'no-store');
     return {
       signal: next.init.signal!,
@@ -352,6 +359,17 @@ test('create, config and apply use the returned session and update the sidebar w
   await apply.reply({ ...session('new', 1), target_bracket: edited.target_bracket });
   assert.equal(w.header(), 'Deck new v1');
   assert.match(w.item('new').textContent!, /B4v1/);
+});
+
+test('Propose Swaps makes one same-origin write and locks on a 403', async t => {
+  const w = await mountWorkbench(t);
+  await w.unlock().reply({ sessions: [row('a')], active_session: session('a') });
+  w.click('.refine-proposals-header button');
+  const proposal = w.take(api + '/a/propose', 'POST');
+  await proposal.reply({ error: 'Forbidden browser origin' }, 403);
+  assert.ok(proposal.signal.aborted);
+  assert.equal((w.element('#refine-token') as HTMLInputElement).value, '');
+  assert.doesNotMatch(w.document.body.textContent!, /Deck a|Forbidden browser origin/);
 });
 
 test('switching to creation aborts the read and a busy write keeps its selection', async t => {
