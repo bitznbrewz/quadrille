@@ -76,35 +76,63 @@ let primary_role (entry : Catalog.Entry.t) : Catalog.Role.t =
   else Threat
 ;;
 
+let draw_amount entry =
+  if Catalog.Entry.is_card_draw entry
+  then (Catalog.Traits.of_entry entry).draw_amount
+  else 0
+;;
+
 let matches_desired_role (desired : Catalog.Role.t) (entry : Catalog.Entry.t) =
-  let traits = Catalog.Traits.of_entry entry in
+  let interaction kind =
+    List.mem
+      entry.abilities
+      (Catalog.Ability.Interaction kind)
+      ~equal:Catalog.Ability.equal
+  in
   match desired with
-  | Land -> traits.is_land && not traits.enters_tapped
-  | Ramp | Mana_producer ->
-    (not traits.is_land)
-    && (traits.is_ramp || traits.is_mana_rock || traits.is_mana_dork)
-    && entry.cmc <= 3
-  | Card_draw -> (not traits.is_land) && traits.is_card_draw && entry.cmc <= 4
-  | Counterspell ->
-    List.mem traits.interaction_kinds Counterspell ~equal:Catalog.Interaction_kind.equal
-    && entry.cmc <= 3
-  | Removal ->
-    List.mem traits.interaction_kinds Removal ~equal:Catalog.Interaction_kind.equal
-    && entry.cmc <= 3
-  | Board_wipe ->
-    List.mem traits.interaction_kinds Board_wipe ~equal:Catalog.Interaction_kind.equal
-    && entry.cmc <= 5
-  | Protection ->
-    List.mem traits.interaction_kinds Protection ~equal:Catalog.Interaction_kind.equal
-    && entry.cmc <= 3
-  (* When replacing a cut tutor (e.g. a Game Changer tutor), substitute card draw
-     for fair/casual brackets rather than adding another high-variance tutor. *)
-  | Tutor -> (not traits.is_land) && traits.is_card_draw && entry.cmc <= 3
-  | Threat | Utility -> (not traits.is_land) && entry.cmc >= 2 && entry.cmc <= 4
+  | Land -> Catalog.Entry.is_land entry && not (Catalog.Entry.enters_tapped entry)
+  (* [Entry.is_ramp] includes all nonland mana producers. *)
+  | Ramp | Mana_producer -> entry.cmc <= 3 && Catalog.Entry.is_ramp entry
+  | Card_draw ->
+    entry.cmc <= 4 && (not (Catalog.Entry.is_land entry)) && draw_amount entry > 0
+  | Counterspell -> entry.cmc <= 3 && interaction Counterspell
+  | Removal -> entry.cmc <= 3 && interaction Removal
+  | Board_wipe -> entry.cmc <= 5 && interaction Board_wipe
+  | Protection -> entry.cmc <= 3 && interaction Protection
+  (* When replacing a cut tutor (e.g. a Game Changer tutor), substitute card draw for
+     fair/casual brackets rather than adding another high-variance tutor. *)
+  | Tutor ->
+    entry.cmc <= 3 && (not (Catalog.Entry.is_land entry)) && draw_amount entry > 0
+  | Threat | Utility ->
+    entry.cmc >= 2 && entry.cmc <= 4 && not (Catalog.Entry.is_land entry)
+;;
+
+(* The catalog is mutable. Share work only within one proposal request, and don't
+   enumerate it until a replacement is actually needed. Fairness, CMC targets and bracket
+   capacity can change between picks of the same role. *)
+let catalog_candidates catalog =
+  let entries = lazy (Catalog.all_entries catalog) in
+  let by_role = Hashtbl.create (module Catalog.Role) in
+  let score_adjustment entry =
+    let land_bonus =
+      if Catalog.Entry.is_land entry
+      then -List.length (Catalog.Entry.color_identity entry)
+      else 0
+    in
+    let draw_bonus = -Int.clamp_exn (draw_amount entry) ~min:0 ~max:3 in
+    let tapped_penalty = if Catalog.Entry.enters_tapped entry then 10 else 0 in
+    land_bonus + draw_bonus + tapped_penalty
+  in
+  fun role ->
+    Hashtbl.find_or_add by_role role ~default:(fun () ->
+      List.filter_map (Lazy.force entries) ~f:(fun entry ->
+        if matches_desired_role role entry
+        then Some (entry, score_adjustment entry)
+        else None))
 ;;
 
 let pick_catalog_replacement
-      ~catalog
+      ~candidates
       ~cmd_ci
       ~target_bracket
       ~current_gc_count
@@ -112,53 +140,53 @@ let pick_catalog_replacement
       ~used_adds
       ~deck_names
       ~(desired_role : Catalog.Role.t)
-      ?(prefer_fair = false)
-      ()
+      ~prefer_fair
   : string option
   =
-  let entries = Catalog.all_entries catalog in
-  let target_int = Bracket.Tier.to_int target_bracket in
-  let candidates =
-    List.filter entries ~f:(fun e ->
-      let k = norm e.name in
-      (not (Set.mem deck_names k))
-      && (not (Set.mem used_adds k))
-      && (not (Deck_patch.is_basic_land_name e.name))
-      && is_within_ci ~cmd_ci e
-      && is_card_allowed_for_target ~target_bracket ~current_gc_count ~current_pfm_count e
-      && (not (prefer_fair && (Bracket.is_game_changer e.name || Bracket.is_fast_mana e.name || Bracket.is_free_interaction e.name)))
-      && matches_desired_role desired_role e)
+  let fair_curve = prefer_fair || Bracket.Tier.to_int target_bracket <= 2 in
+  let cmc_target =
+    match desired_role with
+    | Land -> 0
+    | Ramp | Mana_producer | Counterspell | Removal | Protection ->
+      if fair_curve then 2 else 1
+    | Card_draw -> if fair_curve then 3 else 2
+    | Board_wipe | Tutor | Threat | Utility -> 3
   in
-  let score (e : Catalog.Entry.t) =
-    let traits = Catalog.Traits.of_entry e in
-    let cmc_target =
-      match desired_role with
-      | Land -> 0
-      | Ramp | Mana_producer -> if prefer_fair || target_int <= 2 then 2 else 1
-      | Card_draw -> if prefer_fair || target_int <= 2 then 3 else 2
-      | Counterspell | Removal | Protection -> if prefer_fair || target_int <= 2 then 2 else 1
-      | _ -> 3
-    in
-    let cmc_dist = Int.abs (e.cmc - cmc_target) in
-    let land_color_bonus =
-      if traits.is_land
-      then -(List.length (Catalog.Entry.color_identity e))
-      else 0
-    in
-    let draw_bonus = if traits.is_card_draw then -(Int.min 3 traits.draw_amount) else 0 in
-    let tapped_pen = if traits.enters_tapped then 10 else 0 in
-    (* Lower score is better; break ties deterministically by card name *)
-    cmc_dist * 3 + land_color_bonus + draw_bonus + tapped_pen
+  let eligible (entry : Catalog.Entry.t) =
+    let key = norm entry.name in
+    (not (Set.mem deck_names key))
+    && (not (Set.mem used_adds key))
+    && (not (Deck_patch.is_basic_land_name entry.name))
+    && is_within_ci ~cmd_ci entry
+    && is_card_allowed_for_target
+         ~target_bracket
+         ~current_gc_count
+         ~current_pfm_count
+         entry
+    && not
+         (prefer_fair
+          && (Bracket.is_game_changer entry.name
+              || Bracket.is_fast_mana entry.name
+              || Bracket.is_free_interaction entry.name))
   in
-  let sorted =
-    List.sort candidates ~compare:(fun a b ->
-      match Int.compare (score a) (score b) with
-      | 0 -> String.compare a.name b.name
-      | c -> c)
+  (* Check eligibility only for cards that could beat the best eligible pick. *)
+  let best =
+    List.fold
+      (candidates desired_role)
+      ~init:None
+      ~f:(fun best ((entry : Catalog.Entry.t), adjustment) ->
+        let score = (Int.abs (entry.cmc - cmc_target) * 3) + adjustment in
+        let better =
+          match best with
+          | None -> true
+          | Some (best_score, name) ->
+            score < best_score || (score = best_score && String.compare entry.name name < 0)
+        in
+        if better && eligible entry then Some (score, entry.name) else best)
   in
-  match sorted with
-  | best :: _ -> Some best.name
-  | [] ->
+  match best with
+  | Some (_, name) -> Some name
+  | None ->
     (match desired_role with
      | Land ->
        (match cmd_ci with
@@ -287,20 +315,20 @@ let build_validated_proposal
   }
 ;;
 
-let propose_programmatic
+let iter_programmatic
       ~catalog
       ~(target_bracket : Bracket.Tier.t)
       ~locked_cards
+      ~emit
       ?(stage_0 : Types.Stage_0_report.t option)
       ?(stage_1 : Types.Stage_1_report.t option)
       ?(stage_2 : Types.Stage_2_report.t option)
       ?(stage_3 : Types.Stage_3_report.t option)
-      ?(max_swaps = 5)
       ?(evaluate_deltas = true)
       ?(delta_games = 250)
       ?(base_seed = 42)
       (dl : Decklist.t)
-  : Types.Swap_proposal.t list
+  : unit
   =
   let locked_set = List.map locked_cards ~f:norm |> String.Set.of_list in
   let cmd_ci = Deck_patch.commander_color_identity ~catalog dl in
@@ -322,12 +350,27 @@ let propose_programmatic
   in
   let used_cuts = ref String.Set.empty in
   let used_adds = ref String.Set.empty in
-  let proposals = Queue.create () in
+  let candidates = catalog_candidates catalog in
+  let pick_replacement ?(prefer_fair = false) desired_role =
+    pick_catalog_replacement
+      ~candidates
+      ~cmd_ci
+      ~target_bracket
+      ~current_gc_count:!current_gc_count
+      ~current_pfm_count:!current_pfm_count
+      ~used_adds:!used_adds
+      ~deck_names
+      ~desired_role
+      ~prefer_fair
+  in
+  let pick_swap ?(prefer_fair = false) cut desired_role =
+    Option.bind cut ~f:(fun cut ->
+      Option.map (pick_replacement ~prefer_fair desired_role) ~f:(fun add -> cut, add))
+  in
+  let filler_cut () = pick_filler_cut ~catalog ~unlocked ~used_cuts:!used_cuts () in
   let next_id = ref 1 in
-  let try_enqueue ~cut ~add ~category ~reason =
-    if Queue.length proposals < max_swaps
-       && (not (Set.mem !used_cuts (norm cut)))
-       && (not (Set.mem !used_adds (norm add)))
+  let try_emit ~cut ~add ~category ~reason =
+    if not (Set.mem !used_cuts (norm cut)) && not (Set.mem !used_adds (norm add))
     then (
       let id = sprintf "p%d" !next_id in
       match
@@ -356,7 +399,7 @@ let propose_programmatic
         if Bracket.is_game_changer add then incr current_gc_count;
         if Bracket.is_permanent_fast_mana_game_changer cut then decr current_pfm_count;
         if Bracket.is_permanent_fast_mana_game_changer add then incr current_pfm_count;
-        Queue.enqueue proposals prop)
+        emit prop)
   in
   let is_unlocked_in_main name =
     let k = norm name in
@@ -376,19 +419,9 @@ let propose_programmatic
          |> Option.value_map ~default:Catalog.Role.Ramp ~f:primary_role
        in
        Option.iter
-         (pick_catalog_replacement
-            ~catalog
-            ~cmd_ci
-            ~target_bracket
-            ~current_gc_count:!current_gc_count
-            ~current_pfm_count:!current_pfm_count
-            ~used_adds:!used_adds
-            ~deck_names
-            ~desired_role:role
-            ~prefer_fair:true
-            ())
+         (pick_replacement ~prefer_fair:true role)
          ~f:(fun add ->
-           try_enqueue
+           try_emit
              ~cut:pfm_name
              ~add
              ~category:"bracket_compliance"
@@ -416,19 +449,9 @@ let propose_programmatic
          |> Option.value_map ~default:Catalog.Role.Card_draw ~f:primary_role
        in
        Option.iter
-         (pick_catalog_replacement
-            ~catalog
-            ~cmd_ci
-            ~target_bracket
-            ~current_gc_count:!current_gc_count
-            ~current_pfm_count:!current_pfm_count
-            ~used_adds:!used_adds
-            ~deck_names
-            ~desired_role:role
-            ~prefer_fair:true
-            ())
+         (pick_replacement ~prefer_fair:true role)
          ~f:(fun add ->
-           try_enqueue
+           try_emit
              ~cut:gc_name
              ~add
              ~category:"bracket_compliance"
@@ -447,19 +470,9 @@ let propose_programmatic
       if is_unlocked_in_main mld_name
       then
         Option.iter
-          (pick_catalog_replacement
-             ~catalog
-             ~cmd_ci
-             ~target_bracket
-             ~current_gc_count:!current_gc_count
-             ~current_pfm_count:!current_pfm_count
-             ~used_adds:!used_adds
-             ~deck_names
-             ~desired_role:Catalog.Role.Removal
-             ~prefer_fair:true
-             ())
+          (pick_replacement ~prefer_fair:true Removal)
           ~f:(fun add ->
-            try_enqueue
+            try_emit
               ~cut:mld_name
               ~add
               ~category:"bracket_compliance"
@@ -486,19 +499,9 @@ let propose_programmatic
           |> Option.value_map ~default:Catalog.Role.Card_draw ~f:primary_role
         in
         Option.iter
-          (pick_catalog_replacement
-             ~catalog
-             ~cmd_ci
-             ~target_bracket
-             ~current_gc_count:!current_gc_count
-             ~current_pfm_count:!current_pfm_count
-             ~used_adds:!used_adds
-             ~deck_names
-             ~desired_role:role
-             ~prefer_fair:true
-             ())
+          (pick_replacement ~prefer_fair:true role)
           ~f:(fun add ->
-            try_enqueue
+            try_emit
               ~cut
               ~add
               ~category:"bracket_compliance"
@@ -520,21 +523,9 @@ let propose_programmatic
   then (
     let land_swaps = Int.clamp_exn (36 - bracket_rep.metrics.lands) ~min:1 ~max:2 in
     for _ = 1 to land_swaps do
-      match
-        ( pick_filler_cut ~catalog ~unlocked ~used_cuts:!used_cuts ~allow_lands:false ()
-        , pick_catalog_replacement
-            ~catalog
-            ~cmd_ci
-            ~target_bracket
-            ~current_gc_count:!current_gc_count
-            ~current_pfm_count:!current_pfm_count
-            ~used_adds:!used_adds
-            ~deck_names
-            ~desired_role:Catalog.Role.Land
-            () )
-      with
-      | Some cut, Some add ->
-        try_enqueue
+      match pick_swap (filler_cut ()) Land with
+      | Some (cut, add) ->
+        try_emit
           ~cut
           ~add
           ~category:"mana_base"
@@ -544,7 +535,7 @@ let propose_programmatic
                bracket_rep.metrics.lands
                cut
                add)
-      | _ -> ()
+      | None -> ()
     done);
   (* 2b. Tapped land cleanup for Bracket 3+ *)
   if target_int >= 3 && Float.(bracket_rep.metrics.tapped_land_ratio > 0.35)
@@ -559,21 +550,9 @@ let propose_programmatic
             Some e.name
           | _ -> None))
     in
-    match
-      ( tapped_land_opt
-      , pick_catalog_replacement
-          ~catalog
-          ~cmd_ci
-          ~target_bracket
-          ~current_gc_count:!current_gc_count
-          ~current_pfm_count:!current_pfm_count
-          ~used_adds:!used_adds
-          ~deck_names
-          ~desired_role:Catalog.Role.Land
-          () )
-    with
-    | Some cut, Some add ->
-      try_enqueue
+    match pick_swap tapped_land_opt Land with
+    | Some (cut, add) ->
+      try_emit
         ~cut
         ~add
         ~category:"mana_base"
@@ -583,7 +562,7 @@ let propose_programmatic
              (bracket_rep.metrics.tapped_land_ratio *. 100.0)
              cut
              add)
-    | _ -> ());
+    | None -> ());
   (* 3. Role deficits: Ramp, Card Draw, Interaction *)
   let min_m3 = if target_int >= 3 then 3.2 else 2.8 in
   let needs_ramp =
@@ -594,22 +573,9 @@ let propose_programmatic
   in
   if needs_ramp
   then (
-    match
-      ( pick_filler_cut ~catalog ~unlocked ~used_cuts:!used_cuts ()
-      , pick_catalog_replacement
-          ~catalog
-          ~cmd_ci
-          ~target_bracket
-          ~current_gc_count:!current_gc_count
-          ~current_pfm_count:!current_pfm_count
-          ~used_adds:!used_adds
-          ~deck_names
-          ~desired_role:Catalog.Role.Ramp
-          ~prefer_fair:(target_int <= 2)
-          () )
-    with
-    | Some cut, Some add ->
-      try_enqueue
+    match pick_swap ~prefer_fair:(target_int <= 2) (filler_cut ()) Ramp with
+    | Some (cut, add) ->
+      try_emit
         ~cut
         ~add
         ~category:"ramp"
@@ -618,7 +584,7 @@ let propose_programmatic
              "Address early mana ramp deficit (%d ramp pieces) with %s"
              bracket_rep.metrics.ramp_count
              add)
-    | _ -> ());
+    | None -> ());
   let needs_draw =
     bracket_rep.metrics.card_draw_count < 8
     || Option.value_map stage_1 ~default:false ~f:(fun s1 ->
@@ -627,22 +593,9 @@ let propose_programmatic
   in
   if needs_draw
   then (
-    match
-      ( pick_filler_cut ~catalog ~unlocked ~used_cuts:!used_cuts ()
-      , pick_catalog_replacement
-          ~catalog
-          ~cmd_ci
-          ~target_bracket
-          ~current_gc_count:!current_gc_count
-          ~current_pfm_count:!current_pfm_count
-          ~used_adds:!used_adds
-          ~deck_names
-          ~desired_role:Catalog.Role.Card_draw
-          ~prefer_fair:(target_int <= 2)
-          () )
-    with
-    | Some cut, Some add ->
-      try_enqueue
+    match pick_swap ~prefer_fair:(target_int <= 2) (filler_cut ()) Card_draw with
+    | Some (cut, add) ->
+      try_emit
         ~cut
         ~add
         ~category:"card_draw"
@@ -651,25 +604,12 @@ let propose_programmatic
              "Strengthen card velocity (%d draw sources) by adding %s"
              bracket_rep.metrics.card_draw_count
              add)
-    | _ -> ());
+    | None -> ());
   if bracket_rep.metrics.interaction_count < 7
   then (
-    match
-      ( pick_filler_cut ~catalog ~unlocked ~used_cuts:!used_cuts ()
-      , pick_catalog_replacement
-          ~catalog
-          ~cmd_ci
-          ~target_bracket
-          ~current_gc_count:!current_gc_count
-          ~current_pfm_count:!current_pfm_count
-          ~used_adds:!used_adds
-          ~deck_names
-          ~desired_role:Catalog.Role.Removal
-          ~prefer_fair:(target_int <= 2)
-          () )
-    with
-    | Some cut, Some add ->
-      try_enqueue
+    match pick_swap ~prefer_fair:(target_int <= 2) (filler_cut ()) Removal with
+    | Some (cut, add) ->
+      try_emit
         ~cut
         ~add
         ~category:"interaction"
@@ -678,26 +618,16 @@ let propose_programmatic
              "Increase interactive density (%d pieces currently) with %s"
              bracket_rep.metrics.interaction_count
              add)
-    | _ -> ());
+    | None -> ());
   (* 4. Dead/stranded cards observed in Stage 3 LLM playtesting *)
   Option.iter stage_3 ~f:(fun s3 ->
     List.iter (List.take s3.dead_cards 2) ~f:(fun dc ->
       if is_unlocked_in_main dc.card_name
       then
         Option.iter
-          (pick_catalog_replacement
-             ~catalog
-             ~cmd_ci
-             ~target_bracket
-             ~current_gc_count:!current_gc_count
-             ~current_pfm_count:!current_pfm_count
-             ~used_adds:!used_adds
-             ~deck_names
-             ~desired_role:Catalog.Role.Card_draw
-             ~prefer_fair:(target_int <= 2)
-             ())
+          (pick_replacement ~prefer_fair:(target_int <= 2) Card_draw)
           ~f:(fun add ->
-            try_enqueue
+            try_emit
               ~cut:dc.card_name
               ~add
               ~category:"curve"
@@ -741,19 +671,9 @@ let propose_programmatic
         |> Option.value_map ~default:Catalog.Role.Card_draw ~f:primary_role
       in
       Option.iter
-        (pick_catalog_replacement
-           ~catalog
-           ~cmd_ci
-           ~target_bracket
-           ~current_gc_count:!current_gc_count
-           ~current_pfm_count:!current_pfm_count
-           ~used_adds:!used_adds
-           ~deck_names
-           ~desired_role:role
-           ~prefer_fair:true
-           ())
+        (pick_replacement ~prefer_fair:true role)
         ~f:(fun add ->
-          try_enqueue
+          try_emit
             ~cut
             ~add
             ~category:"bracket_tuning"
@@ -765,22 +685,9 @@ let propose_programmatic
                  add))))
   else if est_int < target_int || pod_underpowered
   then (
-    match
-      ( pick_filler_cut ~catalog ~unlocked ~used_cuts:!used_cuts ()
-      , pick_catalog_replacement
-          ~catalog
-          ~cmd_ci
-          ~target_bracket
-          ~current_gc_count:!current_gc_count
-          ~current_pfm_count:!current_pfm_count
-          ~used_adds:!used_adds
-          ~deck_names
-          ~desired_role:Catalog.Role.Card_draw
-          ~prefer_fair:false
-          () )
-    with
-    | Some cut, Some add ->
-      try_enqueue
+    match pick_swap (filler_cut ()) Card_draw with
+    | Some (cut, add) ->
+      try_emit
         ~cut
         ~add
         ~category:"bracket_tuning"
@@ -790,7 +697,42 @@ let propose_programmatic
              (Bracket.Tier.short_label target_bracket)
              cut
              add)
-    | _ -> ());
+    | None -> ())
+;;
+
+let propose_programmatic
+      ~catalog
+      ~target_bracket
+      ~locked_cards
+      ?stage_0
+      ?stage_1
+      ?stage_2
+      ?stage_3
+      ?(max_swaps = 5)
+      ?evaluate_deltas
+      ?delta_games
+      ?base_seed
+      dl
+  =
+  let proposals = Queue.create () in
+  if max_swaps > 0
+  then
+    With_return.with_return (fun full ->
+      iter_programmatic
+        ~catalog
+        ~target_bracket
+        ~locked_cards
+        ?stage_0
+        ?stage_1
+        ?stage_2
+        ?stage_3
+        ?evaluate_deltas
+        ?delta_games
+        ?base_seed
+        ~emit:(fun proposal ->
+          Queue.enqueue proposals proposal;
+          if Queue.length proposals = max_swaps then full.return ())
+        dl);
   Queue.to_list proposals
 ;;
 
