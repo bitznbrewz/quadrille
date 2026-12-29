@@ -61,14 +61,19 @@ const game: TableView = {
   arrows: [],
   alerts: [],
 };
-function cast(index: number, target: RulesTarget | null = null, card_id = 12): RulesLegalChoice {
+function cast(
+  index: number,
+  target: RulesTarget | null = null,
+  card_id = 12,
+  card_name = 'Ponder',
+): RulesLegalChoice {
   return {
     index,
     kind: [
       'Cast_spell',
-      { card_id, card_name: 'Ponder', from_command_zone: false, effective_mana_value: 1, target },
+      { card_id, card_name, from_command_zone: false, effective_mana_value: 1, target },
     ],
-    description: 'Cast Ponder',
+    description: 'Cast ' + card_name,
   };
 }
 const priority = (choices: RulesLegalChoice[]): RulesStateView['pending_prompt'] => ['Priority', { choices }];
@@ -503,6 +508,81 @@ test('a spell on the stack is a physical target, with the wire retained on revie
   assert.ok(button('dialog .arena-inspect'));
   view();
   assert.equal(document.querySelector('dialog'), null);
+});
+
+test('all plays and each card keep prompt order across modes and untargeted choices', async (t) => {
+  const { rules, click, document, button, sent } = await start(t);
+  rules(8, priority([
+    cast(18, ['Permanent', 101], 12, 'First mode'),
+    {
+      index: 4,
+      kind: ['Special_action', { card_id: 11, card_name: 'Counterspell', action: ['Foretell'], cost: '2' }],
+      description: 'Foretell Counterspell',
+    },
+    { index: 5, kind: ['Pass'], description: 'Pass' },
+    cast(7),
+    cast(2, ['Permanent', 23], 12, 'Second mode'),
+    cast(0, ['Permanent', 22], 12, 'First mode'),
+    { index: 21, kind: ['Play_land', { card_id: 12, card_name: 'Land face' }], description: 'Play land' },
+  ]));
+  const names = () => Array.from(document.querySelectorAll('dialog .item strong'), (el) => el.textContent);
+  click('#alt');
+  assert.deepEqual(names(), ['First mode', 'Counterspell', 'Ponder', 'Second mode', 'Land face']);
+  click('dialog .close');
+  assert.ok(button('#hand-card-11.canCast'));
+  click('#hand-card-12.canCast');
+  assert.deepEqual(names(), ['First mode', 'Ponder', 'Second mode', 'Land face']);
+  click('dialog .item:first-child');
+  assert.ok(button('#p101.eligible'));
+  assert.ok(button('#p22.eligible'));
+  assert.equal(document.querySelector('#p23.eligible'), null);
+  click('#middle .close');
+  click('#hand-card-12');
+  click('dialog .item:nth-child(2)');
+  click('#middle .close');
+  click('#hand-card-12');
+  click('dialog .item:last-child');
+  assert.deepEqual(sent(), [
+    ['Preview_payment', { seq: 1, decision_id: 8, payment: { index: 7, leave_open: [] } }],
+    ['Rules_action', { seq: 2, decision_id: 8, action: ['Choose_legal_index', { index: 21 }] }],
+  ]);
+});
+
+test('targeting distinguishes a player, permanent and stack item with the same ID', async (t) => {
+  const { view, rules, click, document, sent } = await start(t);
+  view({
+    players: seats.map((p) => p.seat === 1 ? { ...p, battlefield: [obj(1, creature, 1)] } : p),
+    stack: [{ ...data.view.stack[0], card: instant, card_id: null, id: 1, controller: 1, targets: [] }],
+  });
+  rules(8, priority([cast(13, ['Player', 1]), cast(2, ['Permanent', 1]), cast(6, ['Stack_item', 1])]));
+  click('#hand-card-12');
+  click('#p1.eligible');
+  rules(9, priority([cast(17, ['Stack_item', 1])]));
+  click('#hand-card-12');
+  assert.equal(document.querySelector('#p1.eligible, #seat1.eligible'), null);
+  click('#stack-card-1.eligible');
+  assert.deepEqual(sent(), [
+    ['Preview_payment', { seq: 1, decision_id: 8, payment: { index: 2, leave_open: [] } }],
+    ['Preview_payment', { seq: 2, decision_id: 9, payment: { index: 17, leave_open: [] } }],
+  ]);
+});
+
+test('repeated prompts keep targeting, new decisions and missing prompts clear it', async (t) => {
+  const { rules, click, document, button, sent } = await start(t);
+  const prompt = priority([cast(9, ['Permanent', 101])]);
+  rules(8, prompt);
+  click('#hand-card-12');
+  rules(8, prompt);
+  assert.ok(button('#p101.eligible'));
+  rules(9, prompt);
+  assert.equal(document.querySelector('#p101.eligible, #spell'), null);
+  rules(9, priority([cast(3, ['Player', 0], 11)]));
+  assert.equal(document.querySelector('#hand-card-12.canCast'), null);
+  click('#hand-card-11.canCast');
+  assert.ok(button('#seat0.eligible'));
+  rules(null, null);
+  assert.equal(document.querySelector('#arena .eligible, #arena .canCast, #spell, #alt'), null);
+  assert.deepEqual(sent(), []);
 });
 
 test('several plays on the same target keep their own descriptions and indexes', async (t) => {

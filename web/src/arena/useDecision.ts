@@ -42,7 +42,21 @@ type Estimate = { review: Review } & (
   | { error: string }
 );
 const idle: Intent = { kind: 'idle' };
+const noMoves: Play[] = [];
 export const colors: ManaColor[] = ['W', 'U', 'B', 'R', 'G'];
+
+function indexMoves(moves: Play[], idOf: (play: Play) => number | undefined) {
+  if (!moves.length) return null;
+  const index = new Map<number, Play[]>();
+  for (const play of moves) {
+    const id = idOf(play);
+    if (id == null) continue;
+    const group = index.get(id);
+    if (group) group.push(play);
+    else index.set(id, [play]);
+  }
+  return index;
+}
 
 function request(index: number, reserve: ManaColor[]): PaymentRequest {
   return { index, leave_open: reserve.map((color) => [color]) };
@@ -134,8 +148,9 @@ export function useDecision(
   const held = me?.hand.find((o) => o.id === holdId);
   if (!held && holdId != null) setHoldId(null);
   const hold = held ? visibleCard(held, catalog) : null;
-  const moves = useMemo(() => plays(rules), [rules]);
-  const offered = (id: number) => moves.filter((p) => p.kind[1].card_id === id);
+  const moves = useMemo(() => plays(prompt), [prompt]);
+  const byCard = useMemo(() => indexMoves(moves, (p) => p.kind[1].card_id), [moves]);
+  const offered = (id: number) => byCard?.get(id) ?? noMoves;
   const review = intent.kind === 'payment' ? intent : null;
   const estimate = useEstimate(decision, review, previewPayment);
   const payment = estimate && 'preview' in estimate ? estimate : null;
@@ -145,8 +160,10 @@ export function useDecision(
   const canAdjust = payment
     ? !payment.preview.is_activation && !payment.release
     : !!review && (review.extra.length > 0 || review.avoid != null);
-  const targetMoves = intent.kind === 'target' ? intent.moves : [];
-  const aiming = (t: RulesTarget) => targetMoves.some((p) => sameTarget(targetOf(p), t));
+  const targetMoves = intent.kind === 'target' ? intent.moves : noMoves;
+  // Players, permanents and stack items can share an ID. Check the kind within that bucket.
+  const byTargetId = useMemo(() => indexMoves(targetMoves, (p) => targetOf(p)?.[1]), [targetMoves]);
+  const aiming = (t: RulesTarget) => byTargetId?.get(t[1])?.some((p) => sameTarget(targetOf(p), t)) ?? false;
   const current = review?.choice ?? targetMoves[0];
   const selectedTarget = review ? targetOf(review.choice) : null;
   const canHold = (id: number) => {
@@ -191,7 +208,7 @@ export function useDecision(
     else choose(list[0]);
   }
   function aim(target: RulesTarget) {
-    const list = targetMoves.filter((p) => sameTarget(targetOf(p), target));
+    const list = byTargetId?.get(target[1])?.filter((p) => sameTarget(targetOf(p), target)) ?? noMoves;
     if (list.length === 1) choose(list[0]);
     else if (list.length > 1) setIntent({ kind: 'choices', groups: list.map((c) => [c]), specific: true });
   }

@@ -15,8 +15,7 @@ import {
 
 export type Catalog = ReadonlyMap<number, CardRef>;
 export type Play = RulesLegalChoice & { kind: Exclude<RulesLegalChoice['kind'], ['Pass']> };
-export function plays(rules: RulesStateView) {
-  const prompt = rules.pending_prompt;
+export function plays(prompt: RulesStateView['pending_prompt']) {
   return prompt?.[0] === 'Priority'
     ? prompt[1].choices.filter((choice): choice is Play => choice.kind[0] !== 'Pass')
     : [];
