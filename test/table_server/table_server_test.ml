@@ -1156,6 +1156,17 @@ let%expect_test "regression H3: Undo after snapshot compaction + subsequent comm
     let live_life = (List.nth_exn live_u.view.players 0).life in
     let live_ver = live_u.version in
     let%bind () = Room.Manager.flush_all mgr1 in
+    (* The second Undo took a snapshot. The final life change is still in the journal. *)
+    let%bind snapshot =
+      Reader.file_contents (Filename.concat data_dir "rooms/undo-snap.snapshot.json")
+    in
+    let snapshot_log =
+      Yojson.Safe.from_string snapshot
+      |> Yojson.Safe.Util.member "log"
+      |> Yojson.Safe.Util.to_list
+      |> List.map ~f:Log_entry.t_of_yojson
+    in
+    [%test_eq: int list] [ 1; 2; 3; 4; 5; 6; 7 ] (List.map snapshot_log ~f:(fun e -> e.id));
     (* Reload in fresh Manager *)
     let mgr2 = Room.Manager.create ~snapshot_interval:4 ~data_dir ~scryfall () in
     let%bind bot2 =
@@ -1168,6 +1179,10 @@ let%expect_test "regression H3: Undo after snapshot compaction + subsequent comm
       | `Eof -> failwith "unexpected eof"
     in
     Room.Local_seat.detach bot2;
+    [%test_eq: Visible_log_entry.t list]
+      (List.map snapshot_log ~f:(fun e -> Log_entry.for_viewer e (Seat 0)) @ live_u.log)
+      reload_u.log;
+    [%test_eq: int] 8 (List.last_exn reload_u.log).id;
     let reload_life = (List.nth_exn reload_u.view.players 0).life in
     printf
       "undo_snap: live_life=%d reload_life=%d ver_match=%b\n"
