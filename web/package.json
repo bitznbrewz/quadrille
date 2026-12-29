@@ -7,6 +7,7 @@
     "dev": "vite",
     "typecheck": "tsc --noEmit",
     "test": "node --import tsx --test src/__tests__/*.test.ts src/__tests__/*.test.tsx",
+    "build:bundle": "vite build",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview"
   },

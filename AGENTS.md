@@ -11,9 +11,15 @@ Quadrille is an OCaml 5 / Jane Street Core & Async monorepo (`quadrille`) with a
   (packages: `core`, `goldfish`, `pod`, `refine`, `rules`, `table`, `table_server`).
 - Quick cross-stack gate during iteration (invariants, `@check`, `test/rules/boundaries`, wire drift, TS typecheck, Node tests):
   `./scripts/verify.sh --quick`
-- Full pre-handoff gate (adds `ocamlformat` on newly added files, full `dune runtest`, and `npm run build`):
+- Full pre-handoff gate (adds `ocamlformat` on newly added files, full `dune runtest`, and production web bundle):
   `./scripts/verify.sh --fmt-changed`
-- Shared worktrees: if `dune` reports `_build/.lock` is held, wait 2-3s and retry; never delete `_build/`.
+- Targeted cross-stack gate during iteration (runs `dune runtest test/<pkg>` alongside invariants, wire drift, and web checks):
+  `./scripts/verify.sh --pkg <pkg>` (repeatable).
+- Release builds & benchmarks: pass `--build-dir=_build_release --profile=release` (gitignored) so release builds never wipe dev `_build/default` artifacts.
+- Shared worktrees & compute hygiene:
+  - Never run concurrent `dune` commands against the same `_build/`; `scripts/verify.sh` retries briefly on `_build/.lock` contention, and never delete `_build/`.
+  - Batch independent fixes and review findings before running full `./scripts/verify.sh --fmt-changed` instead of looping one fix per full verify.
+  - Prune merged worktrees promptly (each cold-built `_build/` uses ~1–2 GiB of disk).
 
 ## Architecture & Retired Code
 
