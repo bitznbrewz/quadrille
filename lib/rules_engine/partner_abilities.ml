@@ -185,22 +185,111 @@ let catalog = function
   | _ -> []
 ;;
 
-let front name = Quadrille_core.Card_metadata.front_face_name name |> String.strip
+let partner_with_table =
+  let entries =
+    [ "Alisaie Leveilleur", "Alphinaud Leveilleur"
+    ; "Alphinaud Leveilleur", "Alisaie Leveilleur"
+    ; "Amy Pond", "Rory Williams"
+    ; "Bebop, Skull & Crossbones", "Rocksteady, Mutant Marauder"
+    ; "Blue, Loyal Raptor", "Owen Grady, Raptor Trainer"
+    ; "Brallin, Skyshark Rider", "Shabraz, the Skyshark"
+    ; "Cazur, Ruthless Stalker", "Ukkima, Stalking Shadow"
+    ; "Evie Frye", "Jacob Frye"
+    ; "Frodo, Adventurous Hobbit", "Sam, Loyal Attendant"
+    ; "Gorm the Great", "Virtus the Veiled"
+    ; "Haldan, Avid Arcanist", "Pako, Arcane Retriever"
+    ; "Jacob Frye", "Evie Frye"
+    ; "Jenny Flint", "Madame Vastra"
+    ; "Kamber, the Plunderer", "Laurine, the Diversion"
+    ; "Khorvath Brightflame", "Sylvia Brightspear"
+    ; "Krav, the Unredeemed", "Regna, the Redeemer"
+    ; "Laurine, the Diversion", "Kamber, the Plunderer"
+    ; "Madame Vastra", "Jenny Flint"
+    ; "Merry, Warden of Isengard", "Pippin, Warden of Isengard"
+    ; "Nikara, Lair Scavenger", "Yannik, Scavenging Sentinel"
+    ; "Okaun, Eye of Chaos", "Zndrsplt, Eye of Wisdom"
+    ; "Owen Grady, Raptor Trainer", "Blue, Loyal Raptor"
+    ; "Pako, Arcane Retriever", "Haldan, Avid Arcanist"
+    ; "Pippin, Warden of Isengard", "Merry, Warden of Isengard"
+    ; "Pir, Imaginative Rascal", "Toothy, Imaginary Friend"
+    ; "Regna, the Redeemer", "Krav, the Unredeemed"
+    ; "Rhoda, Geist Avenger", "Timin, Youthful Geist"
+    ; "Rocksteady, Mutant Marauder", "Bebop, Skull & Crossbones"
+    ; "Rory Williams", "Amy Pond"
+    ; "Rowan Kenrith", "Will Kenrith"
+    ; "Sam, Loyal Attendant", "Frodo, Adventurous Hobbit"
+    ; "Shabraz, the Skyshark", "Brallin, Skyshark Rider"
+    ; "Silvar, Devourer of the Free", "Trynn, Champion of Freedom"
+    ; "Sylvia Brightspear", "Khorvath Brightflame"
+    ; "Timin, Youthful Geist", "Rhoda, Geist Avenger"
+    ; "Toothy, Imaginary Friend", "Pir, Imaginative Rascal"
+    ; "Trynn, Champion of Freedom", "Silvar, Devourer of the Free"
+    ; "Ukkima, Stalking Shadow", "Cazur, Ruthless Stalker"
+    ; "Virtus the Veiled", "Gorm the Great"
+    ; "Will Kenrith", "Rowan Kenrith"
+    ; "Yannik, Scavenging Sentinel", "Nikara, Lair Scavenger"
+    ; "Zndrsplt, Eye of Wisdom", "Okaun, Eye of Chaos"
+    ]
+  in
+  let tbl = String.Table.create ~size:(List.length entries * 2) () in
+  List.iter entries ~f:(fun (k, v) -> Hashtbl.add_exn tbl ~key:k ~data:v);
+  tbl
+;;
+
+let curly_apostrophe_pattern = String.Search_pattern.create "\xe2\x80\x99"
+let partner_with_pattern = String.Search_pattern.create "Partner with "
+
+let is_whitespace_char = function
+  | ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c' -> true
+  | _ -> false
+;;
+
+let is_whitespace_only s =
+  let len = String.length s in
+  let rec loop i =
+    if i >= len
+    then true
+    else if is_whitespace_char (String.unsafe_get s i)
+    then loop (i + 1)
+    else false
+  in
+  loop 0
+;;
+
+let front name =
+  let len = String.length name in
+  if len = 0
+  then name
+  else if not (String.contains name '/')
+  then
+    if is_whitespace_char (String.unsafe_get name 0)
+       || is_whitespace_char (String.unsafe_get name (len - 1))
+    then String.strip name
+    else name
+  else Quadrille_core.Card_metadata.front_face_name name |> String.strip
+;;
 
 let abilities (card : Card.Oracle_card.t) =
-  if String.is_empty (String.strip card.oracle_text)
+  if is_whitespace_only card.oracle_text
   then catalog (front card.name)
   else
     String.split_lines card.oracle_text
     |> List.take_while ~f:(fun s -> not (String.equal (String.strip s) "//"))
     |> List.map ~f:(fun line ->
-      String.take_while line ~f:(Char.( <> ) '(')
-      |> String.strip
-      |> String.substr_replace_all ~pattern:"’" ~with_:"'")
+      let stripped = String.take_while line ~f:(Char.( <> ) '(') |> String.strip in
+      if String.contains stripped '\xe2'
+      then String.Search_pattern.replace_all curly_apostrophe_pattern ~in_:stripped ~with_:"'"
+      else stripped)
 ;;
 
-let partner_with card =
-  List.find_map (abilities card) ~f:(String.chop_prefix ~prefix:"Partner with ")
+let partner_with (card : Card.Oracle_card.t) =
+  let text = card.oracle_text in
+  let len = String.length text in
+  if len = 0 || is_whitespace_only text
+  then Hashtbl.find partner_with_table (front card.name)
+  else if len < 13 || not (String.Search_pattern.matches partner_with_pattern text)
+  then None
+  else List.find_map (abilities card) ~f:(String.chop_prefix ~prefix:"Partner with ")
 ;;
 
 let compatible (a : Card.Oracle_card.t) ~subtypes_a (b : Card.Oracle_card.t) ~subtypes_b =

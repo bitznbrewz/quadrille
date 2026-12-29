@@ -61,7 +61,8 @@ let exact_registry, normalized_registry, front_face_registry, modal_land_registr
   let norm = String.Table.create ~size:(n * 2) () in
   let front = String.Table.create ~size:(n * 2) () in
   let modal_lands = String.Table.create ~size:64 () in
-  List.iter all_card_defs ~f:(fun d ->
+  List.iter all_card_defs ~f:(fun raw_d ->
+    let d = Card_def.with_spell_subtypes raw_d in
     Hashtbl.add_exn exact ~key:d.name ~data:d;
     Hashtbl.add_exn norm ~key:(normalize_name d.name) ~data:d;
     let ff = normalize_name (front_face_name d.name) in
@@ -107,11 +108,14 @@ let lookup_in_extra (extra_defs : Card_def.t String.Map.t) (name : string)
       (match Map.find extra_defs name with
        | Some _ as hit -> hit
        | None ->
-         let front = front_face_name name in
-         let norm_front = normalize_name front in
-         (match Map.find extra_defs norm_front with
-          | Some _ as hit -> hit
-          | None -> Map.find extra_defs front)))
+         if not (String.contains name '/')
+         then None
+         else (
+           let front = front_face_name name in
+           let norm_front = normalize_name front in
+           match Map.find extra_defs norm_front with
+           | Some _ as hit -> hit
+           | None -> Map.find extra_defs front)))
 ;;
 
 let legacy_pre_track_b_map : Card_def.t String.Map.t Lazy.t =
@@ -339,14 +343,20 @@ let other_spell_definition (def : Card_def.t) =
     |> Card_def.with_spell_subtypes)
 ;;
 
-let companion_faces =
+let companion_faces_table =
   let other (def : Card_def.t) =
     match def.faces with
     | Transforming back -> Some (Card_def.transformed_side ~coverage:def.coverage back)
     | _ -> other_spell_definition def
   in
-  base_def ~coverage:Full Face_def.face_down.oracle.name ~extra_keywords:[ Ward 2 ]
-  :: List.filter_map all_card_defs ~f:other
+  let faces =
+    base_def ~coverage:Full Face_def.face_down.oracle.name ~extra_keywords:[ Ward 2 ]
+    :: List.filter_map all_card_defs ~f:other
+  in
+  let tbl = String.Table.create ~size:(List.length faces * 2) () in
+  List.iter faces ~f:(fun def ->
+    if not (Hashtbl.mem tbl def.name) then Hashtbl.set tbl ~key:def.name ~data:def);
+  tbl
 ;;
 
 module Resolution = struct
@@ -366,23 +376,94 @@ let resolve ?extra_defs (oracle : Card.Oracle_card.t) : Resolution.t =
      | None -> Fallback (fallback_def oracle))
 ;;
 
+(* Pure bounded memoization for non-exact-builtin lookups with empty [extra_defs]
+   and standard rules. [lookup] is a pure function of [(name, oracle_text, effect_spec)];
+   this table is never iterated, so clearing at capacity preserves strict determinism. *)
+type fallback_cache_entry =
+  { cached_text : string
+  ; cached_spec : Card.Effect_spec.t
+  ; cached_def : Card_def.t
+  }
+
+let default_lookup_cache : fallback_cache_entry String.Table.t =
+  String.Table.create ~size:256 ()
+;;
+
+let default_lookup_cache_limit = 4096
+
+let lookup_default_uncached (oracle : Card.Oracle_card.t) =
+  match lookup_builtin_by_name oracle.name with
+  | Some def -> def
+  | None ->
+    (match Hashtbl.find companion_faces_table oracle.name with
+     | Some def -> def
+     | None -> fallback_def oracle)
+;;
+
+let lookup_default (oracle : Card.Oracle_card.t) =
+  match Hashtbl.find exact_registry oracle.name with
+  | Some def -> def
+  | None ->
+    (match Hashtbl.find default_lookup_cache oracle.name with
+     | Some entry
+       when (phys_equal oracle.oracle_text entry.cached_text
+             || String.equal oracle.oracle_text entry.cached_text)
+            && (phys_equal oracle.effect_spec entry.cached_spec
+                || Card.Effect_spec.equal oracle.effect_spec entry.cached_spec) ->
+       entry.cached_def
+     | _ ->
+       let def = lookup_default_uncached oracle in
+       if Hashtbl.length default_lookup_cache >= default_lookup_cache_limit
+       then Hashtbl.clear default_lookup_cache;
+       Hashtbl.set
+         default_lookup_cache
+         ~key:oracle.name
+         ~data:
+           { cached_text = oracle.oracle_text
+           ; cached_spec = oracle.effect_spec
+           ; cached_def = def
+           };
+       def)
+;;
+
 (* Gameplay also looks up generated objects and alternate faces. These are
    deliberately not registered as independent cards for deck admission. *)
 let lookup ?(legacy_pre_track_b = false) ?extra_defs (oracle : Card.Oracle_card.t) =
-  match lookup_by_name ~legacy_pre_track_b ?extra_defs oracle.name with
-  | Some def -> Card_def.with_spell_subtypes def
-  | None ->
-    (match List.find companion_faces ~f:(fun def -> String.equal def.name oracle.name) with
-     | Some def -> def
-     | None ->
-       let compiled_face =
-         Option.bind extra_defs ~f:(fun defs ->
-           List.find_map (Map.data defs) ~f:(fun def ->
-             match Face_def.back_spell def.Card_def.faces with
-             | Some side when String.equal side.name oracle.name -> other_spell_definition def
-             | None | Some _ -> None))
-       in
-       Option.value_or_thunk compiled_face ~default:(fun () -> fallback_def oracle))
+  if (not legacy_pre_track_b)
+     && (match extra_defs with None -> true | Some defs -> Map.is_empty defs)
+  then lookup_default oracle
+  else (
+    let hit =
+      if legacy_pre_track_b
+      then lookup_in_extra (Lazy.force legacy_pre_track_b_map) oracle.name
+      else None
+    in
+    match hit with
+    | Some def -> Card_def.with_spell_subtypes def
+    | None ->
+      (match lookup_builtin_by_name oracle.name with
+       | Some def -> def
+       | None ->
+         (match extra_defs with
+          | Some defs when not (Map.is_empty defs) ->
+            (match lookup_in_extra defs oracle.name with
+             | Some def -> Card_def.with_spell_subtypes def
+             | None ->
+               (match Hashtbl.find companion_faces_table oracle.name with
+                | Some def -> def
+                | None ->
+                  let compiled_face =
+                    List.find_map (Map.data defs) ~f:(fun def ->
+                      match Face_def.back_spell def.Card_def.faces with
+                      | Some side when String.equal side.name oracle.name ->
+                        other_spell_definition def
+                      | None | Some _ -> None)
+                  in
+                  Option.value_or_thunk compiled_face ~default:(fun () -> fallback_def oracle)))
+          | None | Some _ ->
+            (match Hashtbl.find companion_faces_table oracle.name with
+             | Some def -> def
+             | None -> fallback_def oracle))))
 ;;
 
 let rules_for_face ?(legacy_pre_track_b = false) ~extra_defs face =
