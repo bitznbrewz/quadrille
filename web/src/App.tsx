@@ -11,6 +11,7 @@ import {
   Command,
   DeckBracketSummary,
   DeckCoverageSummary,
+  ManualChatDelta,
   QueuedBotConfig,
   RulesAction,
   RulesLegalChoice,
@@ -20,6 +21,7 @@ import {
   RulesStateView,
   Seat,
   ServerMsg,
+  ServerViewPayload,
   VisibleLogEntry,
   VisibleObject,
   cmd,
@@ -90,6 +92,22 @@ const PILE_NAMES = {
 } as const;
 
 type PileName = keyof typeof PILE_NAMES;
+
+function manualChatView(delta: ManualChatDelta): ServerViewPayload | null {
+  const { view, version, viewer } = tableStore.getViewSnap();
+  if (!view || !viewer || viewerSeat(view.viewer) !== viewerSeat(viewer) || delta.version !== version + 1) {
+    return null;
+  }
+  // Match a freshly decoded View. CardTile uses object identity to clear
+  // hover and cancel long-press inspection, including on unchanged cards.
+  return {
+    ...delta,
+    view: JSON.parse(JSON.stringify(view)),
+    catalog_reset: false,
+    card_catalog: [],
+    log_reset: false,
+  };
+}
 
 function randomRoomCode(): string {
   const words = ['lotus', 'mox', 'mana', 'guild', 'spire', 'grove', 'vault', 'spark'];
@@ -754,7 +772,8 @@ export const App: React.FC = () => {
 
       const openWs = () => {
         const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-        const ws = new WebSocket(`${proto}//${window.location.host}/ws`);
+        const ws = new WebSocket(`${proto}//${window.location.host}/ws?manual_chat_delta=1`);
+        let hasCompleteView = false;
         wsRef.current = ws;
 
         ws.onopen = () => {
@@ -791,6 +810,7 @@ export const App: React.FC = () => {
             if (handlePaymentReply(msg)) return;
             if (msg[0] === 'Welcome') {
               const w = msg[1];
+              hasCompleteView = false;
               clearViewer();
               resetUpgradeState();
               tableStore.setViewer(w.viewer);
@@ -854,9 +874,23 @@ export const App: React.FC = () => {
                   };
                 }
               }
-            } else if (msg[0] === 'View') {
-              const payload = msg[1];
+            } else if (msg[0] === 'View' || msg[0] === 'Manual_chat_delta') {
+              const payload = msg[0] === 'View'
+                ? msg[1]
+                : hasCompleteView && manualChatView(msg[1]);
+              if (!payload) {
+                // Ignore queued frames while closing. The normal reconnect
+                // obtains a fresh viewer, catalog, board and log together.
+                ws.onmessage = null;
+                ws.close();
+                return;
+              }
+              // A full board after a gap can still lack earlier catalog and log entries.
+              // Only a reset can make it a reliable base for compact chats again.
+              const previous = tableStore.getViewSnap().version;
               tableStore.applyServerView(payload);
+              hasCompleteView = (payload.catalog_reset && payload.log_reset) ||
+                (hasCompleteView && (payload.version === previous || payload.version === previous + 1));
               if (payload.view.library_view) {
                 setShowLibraryModal(true);
               }

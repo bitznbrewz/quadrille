@@ -70,7 +70,7 @@ let close_active_rules_session (room : room) =
          (Rules_session.version sess - History.version room.history + 1);
     Rules_session.close sess;
     room.rules_session <- None;
-    Hashtbl.iter room.clients ~f:(fun c -> c.has_sent_initial_view <- false)
+    Hashtbl.iter room.clients ~f:(fun c -> c.last_sent_version <- None)
 ;;
 
 let preview_cards_of_prepared = Rules_deck.preview_cards
@@ -343,7 +343,7 @@ let start_rules_session_in_room (t : manager_state) ~(room : room) ~seed ~ack_fo
                   room.restored_from_legacy <- false;
                   room.rules_session <- Some session;
                   persist_room_snapshot t room;
-                  Hashtbl.iter room.clients ~f:(fun c -> c.has_sent_initial_view <- false);
+                  Hashtbl.iter room.clients ~f:(fun c -> c.last_sent_version <- None);
                   broadcast_room room ~new_logs:[] ~new_events:[] ~ack_for_conn;
                   broadcast_rules_state t room;
                   broadcast_bots t room;
@@ -703,7 +703,7 @@ let rebuild_clean_lobby_history
         | Error _ -> ()))
   done;
   room.history <- !clean_history;
-  Hashtbl.iter room.clients ~f:(fun c -> c.has_sent_initial_view <- false)
+  Hashtbl.iter room.clients ~f:(fun c -> c.last_sent_version <- None)
 ;;
 
 let handle_reset_to_rules_lobby (t : manager_state) ~joined ~conn_id ~writer ~seq =

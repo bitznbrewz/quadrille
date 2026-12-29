@@ -187,7 +187,7 @@ module Manager = struct
              room.rules_lobby_deck_errors.(actor) <- None)
          | _ -> ());
         (* Broadcast immediately — NEVER block broadcast on disk I/O! *)
-        broadcast_room room ~new_logs ~new_events ~ack_for_conn;
+        broadcast_room ~applied_command:cmd room ~new_logs ~new_events ~ack_for_conn;
         record_journal_event
           t
           room
@@ -635,7 +635,7 @@ module Manager = struct
             return (f room)))
   ;;
 
-  let join_room t ~room ~conn_id ~writer ~name ~token ~as_spectator =
+  let join_room t ~manual_chat_delta ~room ~conn_id ~writer ~name ~token ~as_spectator =
     let clean_name = sanitize_player_name name in
     let was_idle = is_room_idle room in
     let had_humans = has_non_bot_seated_player room in
@@ -748,7 +748,8 @@ module Manager = struct
       ; writer
       ; card_catalog = View.Card_catalog.create ()
       ; sent_card_ids = Int.Set.empty
-      ; has_sent_initial_view = false
+      ; manual_chat_delta
+      ; last_sent_version = None
       }
     in
     Hashtbl.set room.clients ~key:conn_id ~data:client;
@@ -790,13 +791,11 @@ module Manager = struct
       attach_local_seat_in_room t ~room ~name ?token ~is_bot:false ())
   ;;
 
-  let handle_connection t ~reader ~writer =
+  let handle_connection ?(manual_chat_delta = false) t ~reader ~writer =
     let callbacks : Room_ws_dispatch.Callbacks.t =
       { with_or_create_room =
           (fun ~room_code ~max_seats ~f -> with_or_create_room t ~room_code ~max_seats ~f)
-      ; join_room =
-          (fun ~room ~conn_id ~writer ~name ~token ~as_spectator ->
-            join_room t ~room ~conn_id ~writer ~name ~token ~as_spectator)
+      ; join_room = join_room t ~manual_chat_delta
       ; apply_room_command_core =
           (fun ~room ~actor ~ack_for_conn cmd ->
             apply_room_command_core t ~room ~actor ~ack_for_conn cmd)

@@ -144,7 +144,8 @@ type client_conn =
   ; writer : string Pipe.Writer.t
   ; card_catalog : View.Card_catalog.t
   ; mutable sent_card_ids : Int.Set.t
-  ; mutable has_sent_initial_view : bool
+  ; manual_chat_delta : bool
+  ; mutable last_sent_version : int option
   }
 
 type local_conn =

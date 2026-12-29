@@ -1590,3 +1590,30 @@ let%expect_test "property 3: Trace.shrinker deterministically minimizes 20-step 
     generator_can_produce_attachments: ok
     |}]
 ;;
+
+let%test_unit "manual Chat advances only the log counter and leaves every projection \
+               unchanged"
+  =
+  Quickcheck.test
+    ~trials:100
+    ~shrinker:Trace.shrinker
+    ~sexp_of:[%sexp_of: Trace.t]
+    Trace.quickcheck_generator
+    ~f:(fun trace ->
+      let before = replay_final_state trace in
+      let after, _, _ =
+        State.apply_with_events before ~actor:0 (Chat { message = "Passing priority" })
+        |> Or_error.ok_exn
+      in
+      assert (State.equal after { before with next_log_id = before.next_log_id + 1 });
+      let viewers =
+        Viewer.Spectator :: List.map before.players ~f:(fun p -> Viewer.Seat p.seat)
+      in
+      List.iter viewers ~f:(fun viewer ->
+        let catalog = View.Card_catalog.create () in
+        let project state = View.for_viewer_interned ~catalog state viewer in
+        let view, cards = project before in
+        let next_view, next_cards = project after in
+        assert (View.equal view next_view);
+        assert (List.equal Card_catalog_entry.equal cards next_cards)))
+;;

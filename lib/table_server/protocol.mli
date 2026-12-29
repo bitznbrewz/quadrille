@@ -546,6 +546,16 @@ module Server_msg : sig
         ; decision_id : int
         ; preview : Payment_preview.t
         }
+    | Manual_chat_delta of
+        { version : int
+        ; can_undo : bool
+        ; ack_seq : int option
+        ; log : Visible_log_entry.t list
+        ; events : Table_event.t list
+        }
+    (** Only on sockets requesting [/ws?manual_chat_delta=1]. Equivalent to a [View] with
+        the preceding version's board, no resets and an empty catalog delta. Reconnect if
+        the initial reset or preceding version is missing. *)
   [@@deriving sexp_of, compare, equal, yojson]
 end
 

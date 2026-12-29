@@ -60,9 +60,11 @@ module Manager : sig
   (** Stop all running in-process bot seats across all rooms (e.g. on server shutdown). *)
   val close_all_bots : t -> unit
 
-  (** Handle a single WebSocket client lifecycle until disconnect. *)
+  (** Handle one connection until disconnect. Only pass [~manual_chat_delta:true]
+      for clients that requested compact manual chat updates at upgrade time. *)
   val handle_connection
-    :  t
+    :  ?manual_chat_delta:bool
+    -> t
     -> reader:string Pipe.Reader.t
     -> writer:string Pipe.Writer.t
     -> unit Deferred.t

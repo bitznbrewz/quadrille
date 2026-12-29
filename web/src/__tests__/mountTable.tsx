@@ -16,7 +16,7 @@ export async function mountTable(board: 'classic' | 'observatory' = 'observatory
     onopen?: () => void;
     onclose?: () => void;
     onmessage?: (event: { data: string }) => void;
-    constructor() { sockets.push(this); }
+    constructor(readonly url: string) { sockets.push(this); }
     readonly sent: string[] = [];
     send(data: string) { this.sent.push(data); }
     receive(message: ServerMsg) { this.onmessage?.({ data: JSON.stringify(message) }); }

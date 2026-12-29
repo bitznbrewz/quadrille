@@ -170,6 +170,7 @@ let apply_server_msg (c : test_client) (msg : Protocol.Server_msg.t) =
   | Protocol.Server_msg.Engine_upgrade_result _
   | Protocol.Server_msg.Payment_preview _
   | Protocol.Server_msg.Pong _ -> ()
+  | Protocol.Server_msg.Manual_chat_delta _ -> failwith "Expected a full View"
   | Protocol.Server_msg.Log { entries } -> c.log <- c.log @ entries
 ;;
 

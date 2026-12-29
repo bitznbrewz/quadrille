@@ -11,6 +11,7 @@ open Quadrille_table_server
 let server_msg_tag : Protocol.Server_msg.t -> string = function
   | Welcome _ -> "Welcome"
   | View _ -> "View"
+  | Manual_chat_delta _ -> "Manual_chat_delta"
   | Log _ -> "Log"
   | Bots _ -> "Bots"
   | Import_result _ -> "Import_result"
@@ -1262,6 +1263,19 @@ let server_msg_fixtures : Protocol.Server_msg.t list =
       ; log = []
       ; events = []
       }
+  ; Manual_chat_delta
+      { version = 13
+      ; can_undo = true
+      ; ack_seq = Some 8
+      ; log =
+          [ { id = 6
+            ; actor = Some 0
+            ; kind = Types.Log_kind.Chat
+            ; text = "Alice: Passing priority"
+            }
+          ]
+      ; events = [ Chat_posted { seat = 0; message = "Passing priority" } ]
+      }
   ; Log { entries = sample_log_entries }
   ; Bots
       { bots =
@@ -1510,7 +1524,7 @@ let assert_unique_tag_count ~label ~expected ~tag_of items =
 let verify_self_consistency () =
   assert_unique_tag_count
     ~label:"Server_msg"
-    ~expected:12
+    ~expected:13
     ~tag_of:server_msg_tag
     server_msg_fixtures;
   assert_unique_tag_count
@@ -1565,6 +1579,7 @@ let verify_self_consistency () =
     List.filter_map server_msg_fixtures ~f:(function
       | Welcome { viewer; _ } -> Some viewer
       | View { view; _ } -> Some view.viewer
+      | Manual_chat_delta _
       | Log _
       | Bots _
       | Import_result _
@@ -1581,6 +1596,7 @@ let verify_self_consistency () =
     List.concat_map server_msg_fixtures ~f:(function
       | View { view; _ } -> List.map view.players ~f:(fun p -> p.auto_pass)
       | Welcome _
+      | Manual_chat_delta _
       | Log _
       | Bots _
       | Import_result _
@@ -1627,6 +1643,7 @@ let verify_self_consistency () =
     List.concat_map server_msg_fixtures ~f:(function
       | View { view; _ } -> List.map view.stack ~f:(fun item -> item.kind)
       | Welcome _
+      | Manual_chat_delta _
       | Log _
       | Bots _
       | Import_result _
@@ -1649,6 +1666,7 @@ let verify_self_consistency () =
         List.concat_map view.stack ~f:(fun item -> item.targets)
         @ List.map view.arrows ~f:(fun arrow -> arrow.target)
       | Welcome _
+      | Manual_chat_delta _
       | Log _
       | Bots _
       | Import_result _
@@ -1669,6 +1687,7 @@ let verify_self_consistency () =
     List.concat_map server_msg_fixtures ~f:(function
       | View { view; _ } -> List.map view.arrows ~f:(fun arrow -> arrow.source)
       | Welcome _
+      | Manual_chat_delta _
       | Log _
       | Bots _
       | Import_result _
@@ -1691,7 +1710,7 @@ let verify_self_consistency () =
   let emitted_log_kinds =
     List.concat_map server_msg_fixtures ~f:(function
       | Log { entries } -> List.map entries ~f:(fun e -> e.kind)
-      | View { log; _ } -> List.map log ~f:(fun e -> e.kind)
+      | View { log; _ } | Manual_chat_delta { log; _ } -> List.map log ~f:(fun e -> e.kind)
       | Welcome _
       | Bots _
       | Import_result _
@@ -1713,6 +1732,7 @@ let verify_self_consistency () =
       | Bots { bots; _ } -> List.map bots ~f:(fun b -> b.persona)
       | Welcome _
       | View _
+      | Manual_chat_delta _
       | Log _
       | Import_result _
       | Compile_missing_progress _
@@ -1743,6 +1763,7 @@ let verify_self_consistency () =
       | Bots { bots; _ } -> List.map bots ~f:(fun b -> b.engine)
       | Welcome _
       | View _
+      | Manual_chat_delta _
       | Log _
       | Import_result _
       | Compile_missing_progress _
@@ -1787,6 +1808,7 @@ let verify_self_consistency () =
       | Payment_preview _
       | Welcome _
       | View _
+      | Manual_chat_delta _
       | Log _
       | Bots _
       | Import_result _
@@ -1807,6 +1829,7 @@ let verify_self_consistency () =
       | Payment_preview _
       | Welcome _
       | View _
+      | Manual_chat_delta _
       | Log _
       | Bots _
       | Import_result _
@@ -1851,6 +1874,7 @@ let verify_self_consistency () =
       | Compile_missing_progress { stage; _ } -> Some stage
       | Welcome _
       | View _
+      | Manual_chat_delta _
       | Log _
       | Bots _
       | Import_result _
@@ -1872,6 +1896,7 @@ let verify_self_consistency () =
         List.map results ~f:(fun r -> r.rules_status)
       | Welcome _
       | View _
+      | Manual_chat_delta _
       | Log _
       | Bots _
       | Import_result _

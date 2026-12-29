@@ -68,12 +68,13 @@ let decision_id (client : test_client) =
   Option.value_exn (Option.value_exn client.latest_rules).decision_id
 ;;
 
-let connect_client (mgr : Room.Manager.t) : test_client =
+let connect_client ?manual_chat_delta (mgr : Room.Manager.t) : test_client =
   let open Async in
   let c2s_r, c2s_w = Pipe.create () in
   let s2c_r, s2c_w = Pipe.create () in
   let decoded_r, decoded_w = Pipe.create () in
-  don't_wait_for (Room.Manager.handle_connection mgr ~reader:c2s_r ~writer:s2c_w);
+  don't_wait_for
+    (Room.Manager.handle_connection ?manual_chat_delta mgr ~reader:c2s_r ~writer:s2c_w);
   don't_wait_for
     (let%map () =
        Pipe.iter s2c_r ~f:(fun raw ->
@@ -149,6 +150,7 @@ let apply_server_msg (c : test_client) (msg : Protocol.Server_msg.t) =
   | Protocol.Server_msg.Compile_missing_progress _
   | Protocol.Server_msg.Compile_missing_result _
   | Protocol.Server_msg.Engine_upgrade_result _ -> ()
+  | Protocol.Server_msg.Manual_chat_delta _ -> failwith "Expected a full View"
   | Protocol.Server_msg.Log { entries } -> c.log <- c.log @ entries
   | Protocol.Server_msg.Payment_preview _
   | Protocol.Server_msg.Pong _ -> ()
@@ -387,7 +389,7 @@ let%expect_test "Rules-Enforced end-to-end: lobby, Fill_bots_and_start_rules, la
         ~seed_generator:(deterministic_seed_generator ~start:42 ())
         ()
     in
-    let human = connect_client mgr in
+    let human = connect_client ~manual_chat_delta:true mgr in
     let spectator = connect_client mgr in
     Monitor.protect
       ~finally:(fun () ->
@@ -592,7 +594,8 @@ let%expect_test "Rules-Enforced end-to-end: lobby, Fill_bots_and_start_rules, la
              { seq = 8; command = Quadrille_table.Command.Chat { message = "Good luck everyone!" } });
         let%bind () =
           wait_until human ~f:(fun c ->
-            List.exists c.log ~f:(fun e ->
+            ack_reached c 8
+            && List.exists c.log ~f:(fun e ->
               Log_kind.equal e.kind Log_kind.Chat
               && String.is_substring e.text ~substring:"Good luck everyone!"))
         in

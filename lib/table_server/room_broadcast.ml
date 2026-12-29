@@ -401,6 +401,17 @@ let broadcast_rules_state (t : manager_state) (room : room) =
   if not (List.is_empty !dead_ws) then maybe_pause_abandoned_bots room
 ;;
 
+let visible_changes viewer ~new_logs ~new_events =
+  ( List.map new_logs ~f:(fun e -> Log_entry.for_viewer e viewer)
+  , List.map new_events ~f:(fun e -> Table_event.for_viewer e viewer) )
+;;
+
+let send_versioned (client : client_conn) ~version msg =
+  let sent = send_msg_bounded client.writer msg in
+  if sent then client.last_sent_version <- Some version;
+  sent
+;;
+
 let send_view_to_client
   (room : room)
   (client : client_conn)
@@ -435,9 +446,8 @@ let send_view_to_client
       , fun () -> History.log_for_viewer room.history client.viewer )
   in
   let catalog_reset, card_catalog, log_reset, log, events =
-    if not client.has_sent_initial_view
+    if Option.is_none client.last_sent_version
     then (
-      client.has_sent_initial_view <- true;
       client.sent_card_ids
       <- List.map visible_entries ~f:(fun e -> e.card_id) |> Int.Set.of_list;
       true, visible_entries, true, full_log_fn (), [])
@@ -449,16 +459,14 @@ let send_view_to_client
       client.sent_card_ids
       <- List.fold delta_catalog ~init:client.sent_card_ids ~f:(fun acc e ->
            Set.add acc e.card_id);
-      let delta_logs =
-        List.map new_logs ~f:(fun e -> Log_entry.for_viewer e client.viewer)
-      in
-      let delta_events =
-        List.map new_events ~f:(fun e -> Table_event.for_viewer e client.viewer)
+      let delta_logs, delta_events =
+        visible_changes client.viewer ~new_logs ~new_events
       in
       false, delta_catalog, false, delta_logs, delta_events)
   in
-  send_msg_bounded
-    client.writer
+  send_versioned
+    client
+    ~version
     (Protocol.Server_msg.View
        { version
        ; can_undo
@@ -474,11 +482,14 @@ let send_view_to_client
 
 let broadcast_room
   ?(ack_by_conn = Int.Map.empty)
+  ?applied_command
   (room : room)
   ~new_logs
   ~new_events
   ~ack_for_conn
   =
+  let version = History.version room.history + room.version_offset in
+  let can_undo = History.can_undo room.history in
   let dead_ws = ref [] in
   Hashtbl.iter room.clients ~f:(fun client ->
     let ack_seq =
@@ -486,24 +497,33 @@ let broadcast_room
       | Some (cid, seq) when cid = client.id -> Some seq
       | _ -> Map.find ack_by_conn client.id
     in
-    if not (send_view_to_client room client ~new_logs ~new_events ~ack_seq)
-    then dead_ws := client.id :: !dead_ws);
+    let sent =
+      (* Manual Chat changes only next_log_id, which is absent from View. A reset or a
+         skipped version requires a fresh projection, even on opt-in. *)
+      match
+        applied_command, room.rules_mode, room.rules_session, client.last_sent_version
+      with
+      | Some (Command.Chat _), Manual, None, Some prev
+        when client.manual_chat_delta && prev + 1 = version ->
+        let log, events = visible_changes client.viewer ~new_logs ~new_events in
+        send_versioned
+          client
+          ~version
+          (Protocol.Server_msg.Manual_chat_delta
+             { version; can_undo; ack_seq; log; events })
+      | _ -> send_view_to_client room client ~new_logs ~new_events ~ack_seq
+    in
+    if not sent then dead_ws := client.id :: !dead_ws);
   List.iter !dead_ws ~f:(Hashtbl.remove room.clients);
   if Option.is_none room.rules_session
   then (
     let state = History.state room.history in
-    let version = History.version room.history + room.version_offset in
-    let can_undo = History.can_undo room.history in
     let dead_local = ref [] in
     Hashtbl.iter room.local_seats ~f:(fun local ->
       let viewer = Viewer.Seat local.seat in
+      let log, events = visible_changes viewer ~new_logs ~new_events in
       let update : Local_update.t =
-        { version
-        ; can_undo
-        ; view = View.for_viewer state viewer
-        ; log = List.map new_logs ~f:(fun e -> Log_entry.for_viewer e viewer)
-        ; events = List.map new_events ~f:(fun e -> Table_event.for_viewer e viewer)
-        }
+        { version; can_undo; view = View.for_viewer state viewer; log; events }
       in
       if not (send_local_bounded local.writer update)
       then (
