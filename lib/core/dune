@@ -1,6 +1,7 @@
 (library
  (name quadrille_core)
  (public_name quadrille.core)
+ (private_modules shipped_catalog shipped_catalog_data)
  (libraries
   bin_prot
   core
@@ -9,3 +10,10 @@
   yojson)
  (preprocess
   (pps ppx_jane ppx_yojson_conv)))
+
+(rule
+ (targets shipped_catalog_data.ml)
+ (deps ../../catalogs/edh_staples.sexp)
+ (action
+  (with-stdout-to %{targets}
+   (run %{exe:../../tools/gen_catalog/gen_catalog.bc} %{deps}))))

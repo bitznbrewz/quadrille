@@ -10,9 +10,8 @@ open! Core
 open Expect_test_helpers_core
 open Quadrille_core
 
-let edh_staples_catalog =
-  lazy (Catalog.load_sexp_file "../../catalogs/edh_staples.sexp" |> Or_error.ok_exn)
-;;
+let edh_staples_path = "../../catalogs/edh_staples.sexp"
+let edh_staples_catalog = lazy (Catalog.load_sexp_file edh_staples_path |> Or_error.ok_exn)
 
 let%expect_test "Color and Color_identity canonical ordering and serialization" =
   let ci = Color_identity.of_string "R, W / U W" |> Or_error.ok_exn in
@@ -1447,21 +1446,78 @@ Commander: Aesi, Tyrant of Gyre Strait
     |}]
 ;;
 
+let with_temp_catalog data f =
+  let path = Stdlib.Filename.temp_file "quadrille_cat_" ".sexp" in
+  Exn.protect
+    ~finally:(fun () -> Stdlib.Sys.remove path)
+    ~f:(fun () ->
+      Out_channel.write_all path ~data;
+      f path)
+;;
+
+let%test_unit "The shipped catalog matches a text parse, including overlays" =
+  let shadowed = Catalog.Entry.make ~name:"SOL RING" ~card_types:[ Creature ] () in
+  let retained =
+    Catalog.Entry.make ~name:"Test Front // Test Back" ~card_types:[ Land ] ()
+  in
+  let base = Catalog.of_entries [ shadowed; retained ] in
+  let load path = Catalog.load_sexp_file ~base path |> Or_error.ok_exn in
+  let shipped = load edh_staples_path in
+  (* One extra newline forces a text parse without changing the entries. *)
+  let parsed = with_temp_catalog (In_channel.read_all edh_staples_path ^ "\n") load in
+  assert (
+    List.equal Catalog.Entry.equal (Catalog.all_entries shipped) (Catalog.all_entries parsed));
+  let find t name = Catalog.find t name |> Option.value_exn in
+  require_equal (module Catalog.Entry) retained (find shipped " test front ");
+  require_equal (module Catalog.Entry) shadowed (find base "Sol Ring");
+  assert (Catalog.Entry.is_artifact (find shipped "SOL RING"));
+  assert (Catalog.size base = 2)
+;;
+
+let%test_unit "Same-length edits and malformed contents never use the shipped entries" =
+  let source = In_channel.read_all edh_staples_path in
+  let edited =
+    String.substr_replace_first source ~pattern:"Reliquary Tower" ~with_:"Reliquary Power"
+  in
+  assert (String.length edited = String.length source);
+  with_temp_catalog source (fun path ->
+    let original = Catalog.load_sexp_file path |> Or_error.ok_exn in
+    assert (Catalog.mem original "Reliquary Tower");
+    Out_channel.write_all path ~data:edited;
+    let cat = Catalog.load_sexp_file path |> Or_error.ok_exn in
+    assert (Catalog.mem cat "Reliquary Power");
+    assert (not (Catalog.mem cat "Reliquary Tower"));
+    let broken = Bytes.of_string source in
+    Bytes.set broken (String.rindex_exn source ')') '(';
+    Out_channel.write_all path ~data:(Bytes.to_string broken);
+    assert (Or_error.is_error (Catalog.load_sexp_file path)))
+;;
+
+let%test_unit "Catalog files preserve duplicate and front-face order and normalize subtypes" =
+  let entry name power =
+    Catalog.Entry.make ~name ~power ~card_types:[ Creature ] ~subtypes:[ "Time"; "Lord" ] ()
+  in
+  let data =
+    [ entry "First // Back" 1; entry "First // Other" 2; entry "FIRST // BACK" 3 ]
+    |> List.map ~f:(fun e -> Sexp.to_string (Catalog.Entry.sexp_of_t e))
+    |> String.concat ~sep:"\n"
+  in
+  with_temp_catalog data (fun path ->
+    let cat = Catalog.load_sexp_file path |> Or_error.ok_exn in
+    let find name = Catalog.find cat name |> Option.value_exn in
+    assert (Catalog.size cat = 2);
+    require_equal (module Catalog.Entry) (find "First // Back") (find " first ");
+    assert (Option.equal Int.equal (find "First").power (Some 3));
+    assert (List.equal String.equal (find "First").subtypes [ "Time Lord" ]))
+;;
+
 let%test_unit "Catalog.load_sexp_file rejects invalid Parsexp escapes and preserves conversion error locations" =
   let valid_entry =
     Catalog.Entry.make ~name:"Valid Escape Probe" ~card_types:[ Creature ] ()
   in
   let valid_sexp = Sexp.to_string (Catalog.Entry.sexp_of_t valid_entry) in
-  let with_temp_file data f =
-    let path = Stdlib.Filename.temp_file "quadrille_cat_" ".sexp" in
-    Exn.protect
-      ~finally:(fun () -> Stdlib.Sys.remove path)
-      ~f:(fun () ->
-        Out_channel.write_all path ~data;
-        f path)
-  in
   (* Baseline: valid complete serialized entry loads cleanly *)
-  with_temp_file valid_sexp (fun path ->
+  with_temp_catalog valid_sexp (fun path ->
     let cat = Catalog.load_sexp_file path |> Or_error.ok_exn in
     assert (Catalog.mem cat "Valid Escape Probe"));
   (* Inject malformed escapes into the otherwise valid complete record *)
@@ -1470,11 +1526,11 @@ let%test_unit "Catalog.load_sexp_file rejects invalid Parsexp escapes and preser
       String.substr_replace_first valid_sexp ~pattern:"Valid Escape Probe" ~with_:bad_name
     in
     assert (not (String.equal bad_sexp valid_sexp));
-    with_temp_file bad_sexp (fun path ->
+    with_temp_catalog bad_sexp (fun path ->
       assert (Or_error.is_error (Catalog.load_sexp_file path))));
   (* Syntactically valid sexp with invalid schema retains line/column diagnostic location *)
   let bad_conv = valid_sexp ^ "\n((name \"Broken Entry\") (card_types (NotACardType)))\n" in
-  with_temp_file bad_conv (fun path ->
+  with_temp_catalog bad_conv (fun path ->
     match Catalog.load_sexp_file path with
     | Ok _ -> failwith "Expected conversion error"
     | Error err ->
