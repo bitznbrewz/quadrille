@@ -41,14 +41,34 @@ function targetKey(target: Target): string {
   return target[0] === 'Object' ? `obj:${target[1]}` : `player:${target[1]}`;
 }
 
-function anchorCenter(key: string): { x: number; y: number } | null {
-  const el =
-    document.querySelector(`[data-arrow-anchor~="drawer:${key}"]`) ??
-    document.querySelector(`[data-arrow-anchor~="${key}"]`);
-  if (!el) return null;
-  const r = el.getBoundingClientRect();
-  if (r.width === 0 && r.height === 0) return null;
-  return { x: r.left + r.width * 0.5, y: r.top + r.height * 0.5 };
+function indexArrowAnchors() {
+  const anchors = new Map<string, Element>();
+  for (const el of document.querySelectorAll('[data-arrow-anchor]')) {
+    // Match [attr~=token]: split on ASCII whitespace and keep the first DOM match.
+    for (const token of el.getAttribute('data-arrow-anchor')!.split(/[\t\n\f\r ]+/)) {
+      if (token && !anchors.has(token)) anchors.set(token, el);
+    }
+  }
+  return anchors;
+}
+
+// Scope both maps to one scan or event batch. Events like chat never need the index.
+function createAnchorLookup() {
+  let anchors: Map<string, Element> | undefined;
+  const centers = new Map<Element, { x: number; y: number } | null>();
+  return (key: string) => {
+    anchors ??= indexArrowAnchors();
+    const el = anchors.get(`drawer:${key}`) ?? anchors.get(key);
+    if (!el) return null;
+    const cached = centers.get(el);
+    if (cached !== undefined) return cached;
+    const r = el.getBoundingClientRect();
+    const point = r.width === 0 && r.height === 0
+      ? null
+      : { x: r.left + r.width * 0.5, y: r.top + r.height * 0.5 };
+    centers.set(el, point);
+    return point;
+  };
 }
 
 interface VfxPalette {
@@ -240,6 +260,7 @@ export const VfxCanvas: React.FC<VfxCanvasProps> = React.memo(({ arrows, version
     const scanArrows = () => {
       const curArrows = arrowsRef.current;
       const resolved: ResolvedArrow[] = [];
+      const anchorCenter = createAnchorLookup();
       for (let i = 0; i < curArrows.length; i++) {
         const a = curArrows[i];
         const s = anchorCenter(sourceKey(a.source));
@@ -425,6 +446,7 @@ export const VfxCanvas: React.FC<VfxCanvasProps> = React.memo(({ arrows, version
     // React to TableEvents from server or local stress simulation
     const unsubEvents = tableStore.onTableEvents((events: TableEvent[], _view, mySeat) => {
       const pal = getVfxPalette(tableStore.getUiSnap().theme);
+      const anchorCenter = createAnchorLookup();
       for (const ev of events) {
         const kind = ev[0];
         if (kind === 'Tapped') {
