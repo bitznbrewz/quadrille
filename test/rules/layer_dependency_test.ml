@@ -311,3 +311,46 @@ let%test_unit "perform_untap_step preserves independent filter worlds across tap
   [%test_eq: bool] false mv2.tapped;
   [%test_eq: bool] false mv1.tapped
 ;;
+
+let%test_unit "revealed_library_top with retained eval matches across cache hit and cache miss \
+               after phasing"
+  =
+  let reveal_name = "Public Top Oracle" in
+  let reveal_def =
+    let base = Cr_card_dsl.Card_def.default ~name:reveal_name ~coverage:Full in
+    { base with statics = [ Look_at_library_top { public = true } ] }
+  in
+  let extra_defs = String.Map.singleton (Cr_card_dsl.normalize_name reveal_name) reveal_def in
+  let reveal_oracle : Card.Oracle_card.t =
+    { name = reveal_name
+    ; mana_cost = Card.Mana_cost.make ~generic:2 []
+    ; types = [ Enchantment ]
+    ; is_legendary = false
+    ; color_identity = []
+    ; oracle_text = ""
+    ; power = None
+    ; toughness = None
+    ; keywords = []
+    ; effect_spec = Vanilla_creature
+    }
+  in
+  let t = engine ~extra_defs () in
+  Cr_engine.set_check_invariants t true;
+  let reveal_src = I.put_on_battlefield t ~owner:Seat_0 reveal_oracle in
+  let top_card = I.put_on_top_of_library t ~owner:Seat_0 (from_catalog "Forest") in
+  let eval_snapshot = I.evaluated_battlefield t in
+  (* Phase out the reveal source while [eval_snapshot] is still the active cache entry. *)
+  reveal_src.phased_out <- true;
+  let cached = I.revealed_library_top ~eval:eval_snapshot t Seat_0 in
+  (* Replace [t.eval_cache] with a fresh post-phasing evaluation so [eval_snapshot] misses. *)
+  let _fresh_eval = I.evaluated_battlefield t in
+  let uncached = I.revealed_library_top ~eval:eval_snapshot t Seat_0 in
+  let live = I.revealed_library_top t Seat_0 in
+  [%test_eq: Ids.Card_instance_id.t option]
+    (Some top_card.id)
+    (Option.map cached ~f:(fun o -> o.id));
+  [%test_eq: Ids.Card_instance_id.t option]
+    (Some top_card.id)
+    (Option.map uncached ~f:(fun o -> o.id));
+  [%test_eq: Ids.Card_instance_id.t option] None (Option.map live ~f:(fun o -> o.id))
+;;

@@ -4641,7 +4641,10 @@ module Inspect = struct
 
   let hand t s = List.map (player t s).hand ~f:(obj_exn t)
   let visible_library_top t = library_top t ~eval:(evaluate_battlefield t) ~public_only:false
-  let revealed_library_top t = library_top t ~eval:(evaluate_battlefield t) ~public_only:true
+  let revealed_library_top ?eval t s =
+    let eval = Option.value_or_thunk eval ~default:(fun () -> evaluate_battlefield t) in
+    library_top t ~eval ~public_only:true s
+  ;;
   let library t s = List.map (player t s).library ~f:(obj_exn t)
   let attraction_deck t s = List.map (player t s).attraction_deck ~f:(obj_exn t)
   let junkyard t s = List.map (player t s).junkyard ~f:(obj_exn t)
