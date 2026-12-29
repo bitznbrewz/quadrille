@@ -79,14 +79,22 @@ VERIFY_TMPDIR="$(mktemp -d)"
 OCAML_PID=""
 WEB_PID=""
 
+kill_tree() {
+  local pid="$1"
+  local child
+  for child in $(pgrep -P "$pid" 2>/dev/null || true); do
+    kill_tree "$child"
+  done
+  kill -TERM "$pid" 2>/dev/null || true
+}
+
 stop_workers() {
   local pids=()
   [[ -n "$OCAML_PID" ]] && pids+=("$OCAML_PID")
   [[ -n "$WEB_PID" ]] && pids+=("$WEB_PID")
   if [[ "${#pids[@]}" -gt 0 ]]; then
     for pid in "${pids[@]}"; do
-      pkill -TERM -P "$pid" 2>/dev/null || true
-      kill -TERM "$pid" 2>/dev/null || true
+      kill_tree "$pid"
     done
     for pid in "${pids[@]}"; do
       wait "$pid" 2>/dev/null || true
@@ -117,7 +125,7 @@ step() {
   printf '\n==> %s\n' "$1"
 }
 
-DUNE_LOCK_PATTERN='A running dune \(pid: [0-9]+\) instance has locked the build directory|Error: Server returned error: Build requests require a watch-mode server|waiting for lock|_build/\.lock|another instance of dune'
+DUNE_LOCK_PATTERN='(^Error: )?A running dune \(pid: [0-9]+\) instance has locked the build directory|^Error: Server returned error: Build requests require a watch-mode server|Another instance of dune is already running'
 
 run_dune() {
   local attempt=1
