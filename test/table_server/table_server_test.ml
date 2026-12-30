@@ -371,6 +371,93 @@ let%expect_test "server WebSocket lifecycle: two seats + spectator, interned cat
     |}]
 ;;
 
+let%test_unit "stalled room subscribers drain queued views before EOF" =
+  Async.Thread_safe.block_on_async_exn (fun () ->
+    let open Async in
+    let data_dir = Filename_unix.temp_dir "quadrille_broadcast_" "" in
+    let scryfall = Scryfall.create ~cache_dir:(Filename.concat data_dir "cache") () in
+    let mgr = Room.Manager.create ~data_dir ~scryfall ~presets:[] () in
+    let room = "bounded" in
+    let attach name =
+      Room.Manager.attach_local_seat mgr ~room ~name () >>| Or_error.ok_exn
+    in
+    let%bind actor = attach "Alice" in
+    let%bind stalled = attach "Bob" in
+    let%bind dropped = attach "Carol" in
+    let updates = Room.Local_seat.updates in
+    List.iter [ actor; stalled; dropped ] ~f:(fun seat -> Pipe.clear (updates seat));
+    let spectator () =
+      let reader, requests = Pipe.create () in
+      let views, writer = Pipe.create () in
+      let finished = Room.Manager.handle_connection mgr ~reader ~writer in
+      Pipe.write_without_pushback
+        requests
+        (Protocol.encode_client_msg
+           (Hello
+              { room
+              ; name = "Watcher"
+              ; token = None
+              ; max_seats = None
+              ; as_spectator = Some true
+              }));
+      (* Drain Welcome, initial View, Bots and Rules_state before counting updates. *)
+      match%map
+        Clock_ns.with_timeout
+          (Time_ns.Span.of_sec 5.)
+          (Pipe.read_exactly views ~num_values:4)
+      with
+      | `Result (`Exactly _) ->
+        ( views
+        , fun () ->
+            Pipe.close requests;
+            finished )
+      | `Timeout | `Result (`Eof | `Fewer _) -> failwith "incomplete spectator handshake"
+    in
+    let%bind fast, close_fast = spectator () in
+    let%bind slow, close_slow = spectator () in
+    let%bind quit, close_quit = spectator () in
+    let command = Quadrille_table.Command.Adjust_life { seat = 0; delta = 1 } in
+    let broadcast () =
+      let%map () = Room.Local_seat.send_command actor command >>| Or_error.ok_exn in
+      let local = Pipe.read_now_exn (updates actor) in
+      let raw = Pipe.read_now_exn fast in
+      (match Protocol.decode_server_msg raw |> Or_error.ok_exn with
+       | View { version; ack_seq = None; view = { viewer = Spectator; _ }; _ } ->
+         assert (version = local.version)
+       | _ -> failwith "expected spectator view");
+      local.version, raw
+    in
+    let cap = Room.Manager.max_outbound_queue in
+    let%bind queued =
+      Deferred.List.map ~how:`Sequential (List.init cap ~f:Fn.id) ~f:(fun _ ->
+        broadcast ())
+    in
+    assert (Pipe.length slow = cap && not (Pipe.is_closed slow));
+    assert (Pipe.length (updates stalled) = cap && not (Pipe.is_closed (updates stalled)));
+    Pipe.close_read quit;
+    Pipe.close_read (updates dropped);
+    let%bind _ = broadcast () in
+    List.iter queued ~f:(fun (version, raw) ->
+      assert (String.equal (Pipe.read_now_exn slow) raw);
+      assert ((Pipe.read_now_exn (updates stalled)).version = version));
+    let expect_eof reader =
+      match Pipe.read_now reader with
+      | `Eof -> ()
+      | `Nothing_available | `Ok _ -> failwith "expected EOF after the queued tail"
+    in
+    expect_eof slow;
+    expect_eof (updates stalled);
+    let%bind () =
+      Deferred.List.iter ~how:`Sequential [ stalled; dropped ] ~f:(fun seat ->
+        let%map result = Room.Local_seat.send_command seat command in
+        assert (Result.is_error result))
+    in
+    let%bind _ = broadcast () in
+    Room.Local_seat.detach actor;
+    let%bind () = Deferred.all_unit [ close_fast (); close_slow (); close_quit () ] in
+    Room.Manager.flush_all mgr)
+;;
+
 let%expect_test "M3 turn skeleton over WebSockets: priority, stack placeholders, auto-resolution, auto-pass, untap & draw" =
   Async.Thread_safe.block_on_async_exn (fun () ->
     let open Async in
