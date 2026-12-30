@@ -725,6 +725,7 @@ export const App: React.FC = () => {
   const clearViewer = useCallback(() => {
     resetPayments();
     tableStore.resetSession();
+    setShowRefineWorkbench(false);
     rulesStateRef.current = null;
     setSubmitted(null);
     setRulesState(null);

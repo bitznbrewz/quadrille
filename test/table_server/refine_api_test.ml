@@ -58,10 +58,54 @@ let%test_unit "refinement defaults closed even with a supplied bearer and no Ori
         let path = "/api/refine/sessions" in
         let%bind code, _ = http_req ~meth:`GET ~port ~path () in
         assert (code = 403);
+        let%bind code, _ = owner_req ~meth:`GET ~port ~path:(path ^ "?summary=1") () in
+        assert (code = 403);
         let%bind code, _ = owner_req ~meth:`POST ~port ~path ~body:"{}" () in
         assert (code = 403);
         let%map code, _ = owner_req ~meth:`POST ~port ~path:(path ^ "/test/run") () in
         assert (code = 403)))
+;;
+
+let check_workbench_list ~port ~store_dir ?eligible expected =
+  let open Async in
+  let open Yojson.Safe.Util in
+  let get path =
+    let%map code, response = owner_req ~meth:`GET ~port ~path () in
+    assert (code = 200);
+    response
+  in
+  let files () =
+    if not (Stdlib.Sys.file_exists store_dir)
+    then None
+    else
+      Sys_unix.ls_dir store_dir
+      |> List.sort ~compare:String.compare
+      |> List.map ~f:(fun file -> file, (Core_unix.stat (Filename.concat store_dir file)).st_mtime)
+      |> Option.some
+  in
+  let before = files () in
+  let path = "/api/refine/sessions" in
+  let%bind compact = get (path ^ "?summary=1") in
+  let%bind full = get path in
+  let%map explicit_full = get (path ^ "?summary=0") in
+  assert (Poly.equal (files ()) before);
+  assert (Yojson.Safe.equal explicit_full full);
+  assert (not (List.mem (keys full) "active_session" ~equal:String.equal));
+  assert (Yojson.Safe.equal (member "sessions" full) (`List expected));
+  let eligible = Option.value eligible ~default:expected in
+  let summary session =
+    `Assoc
+      (List.map [ "id"; "deck_name"; "target_bracket"; "current_version" ] ~f:(fun key ->
+         key, member key session))
+  in
+  let defaults = List.Assoc.remove (to_assoc full) "sessions" ~equal:String.equal in
+  assert (
+    Yojson.Safe.equal
+      compact
+      (`Assoc
+         (("sessions", `List (List.map eligible ~f:summary))
+          :: ("active_session", Option.value (List.hd eligible) ~default:`Null)
+          :: defaults)))
 ;;
 
 let%expect_test "Slice 3: Table Server /api/refine HTTP end-to-end lifecycle & origin protection" =
@@ -109,6 +153,8 @@ let%expect_test "Slice 3: Table Server /api/refine HTTP end-to-end lifecycle & o
           (fun () ->
             let open Yojson.Safe.Util in
             let list_path = "/api/refine/sessions" in
+            let store_dir = Filename.concat tmp_dir "refine" in
+            let check_list = check_workbench_list ~port ~store_dir in
             let saved = list_path ^ "/prosper_api_test" in
             let public_origin = "origin", "https://table.example.com" in
             let%bind () =
@@ -138,6 +184,12 @@ let%expect_test "Slice 3: Table Server /api/refine HTTP end-to-end lifecycle & o
               owner_req ~meth:`GET ~port ~path:list_path ~headers:[ "origin", "https://evil.example" ] ()
             in
             assert (code = 403);
+            let%bind code, _ =
+              owner_req ~meth:`GET ~port ~path:(list_path ^ "?summary=1")
+                ~headers:[ "origin", "https://evil.example" ] ()
+            in
+            assert (code = 403);
+            let%bind () = check_list [] in
             (* 1. Initial empty sessions list + sparky host hidden when override disabled *)
             let%bind c1, j1 = owner_req ~meth:`GET ~port ~path:"/api/refine/sessions" () in
             printf
@@ -177,7 +229,7 @@ let%expect_test "Slice 3: Table Server /api/refine HTTP end-to-end lifecycle & o
               c_huge
               c_trav;
             (* 3. Create sessions from BOTH `Text_deck and `Pod_deck presets *)
-            let%bind c_txt_preset, _ =
+            let%bind c_txt_preset, txt =
               owner_req
                 ~meth:`POST
                 ~port
@@ -185,7 +237,7 @@ let%expect_test "Slice 3: Table Server /api/refine HTTP end-to-end lifecycle & o
                 ~body:{|{"id":"from_txt_preset","preset_id":"txt-prosper","target_bracket":2}|}
                 ()
             in
-            let%bind c_pod_preset, _ =
+            let%bind c_pod_preset, pod =
               owner_req
                 ~meth:`POST
                 ~port
@@ -222,6 +274,17 @@ let%expect_test "Slice 3: Table Server /api/refine HTTP end-to-end lifecycle & o
               owner_req ~meth:`POST ~port ~path:"/api/refine/sessions" ~body:create_body ()
             in
             let rev0 = j2 |> member "revisions" |> index 0 in
+            (* The index must validate whole files, including non-selected histories.
+               Atomic-save leftovers, malformed JSON and broken revisions stay out. *)
+            let write file data = Out_channel.write_all (Filename.concat store_dir file) ~data in
+            write "truncated.json" "{";
+            write "ignored.json.tmp" (Yojson.Safe.to_string j2);
+            List.iter [ "bad", [ `Null ]; "empty", [] ] ~f:(fun (id, revisions) ->
+              let fields = to_assoc j2 in
+              let fields = List.Assoc.add fields "id" (`String id) ~equal:String.equal in
+              let fields = List.Assoc.add fields "revisions" (`List revisions) ~equal:String.equal in
+              write (id ^ ".json") (Yojson.Safe.to_string (`Assoc fields)));
+            let%bind () = check_list [ pod; txt; j2 ] in
             printf
               "create: code=%d v=%d has_s0=%b\n"
               c2
@@ -233,6 +296,7 @@ let%expect_test "Slice 3: Table Server /api/refine HTTP end-to-end lifecycle & o
               Deferred.List.iter
                 [ `GET, "/api/refine"
                 ; `GET, list_path
+                ; `GET, list_path ^ "?summary=1"
                 ; `POST, list_path
                 ; `GET, saved
                 ; `DELETE, saved
@@ -249,7 +313,8 @@ let%expect_test "Slice 3: Table Server /api/refine HTTP end-to-end lifecycle & o
                     http_req ~meth ~port ~path ~body:{|{"stage":1,"num_games":50}|} ()
                   in
                   assert (code = 401);
-                  assert (Poly.equal (member "sessions" body) `Null))
+                  assert (Poly.equal (member "sessions" body) `Null);
+                  assert (Poly.equal (member "active_session" body) `Null))
             in
             let%bind code, unchanged = owner_req ~meth:`GET ~port ~path:saved () in
             assert (code = 200 && Poly.equal j2 unchanged);
@@ -329,6 +394,7 @@ let%expect_test "Slice 3: Table Server /api/refine HTTP end-to-end lifecycle & o
                 ()
             in
             let v_after = j5 |> member "current_version" |> to_int in
+            let%bind () = check_list [ pod; txt; j5 ] in
             let rev1 = j5 |> member "revisions" |> index 1 in
             printf
               "apply: code=%d v=%d rev1_has_s0=%b\n"
@@ -347,6 +413,68 @@ let%expect_test "Slice 3: Table Server /api/refine HTTP end-to-end lifecycle & o
             let%bind c6, _ =
               owner_req ~meth:`DELETE ~port ~path:"/api/refine/sessions/prosper_api_test" ()
             in
+            (* A CLI write outside the server must also be visible on the next read. *)
+            Core_unix.unlink (Filename.concat store_dir "from_pod_preset.json");
+            let edited =
+              `Assoc (List.Assoc.add (to_assoc txt) "deck_name" (`String "Edited") ~equal:String.equal)
+            in
+            write "from_txt_preset.json" (Yojson.Safe.to_string edited);
+            let%bind () = check_list [ edited ] in
+            (* Only the legacy list includes renamed or non-addressable files. *)
+            write "z.json" (Yojson.Safe.to_string pod);
+            let bad_ids =
+              List.map [ ""; " a "; "a.b"; String.make 81 'b' ] ~f:(fun id ->
+                let fields = List.Assoc.add (to_assoc txt) "id" (`String id) ~equal:String.equal in
+                write (id ^ ".json") (Yojson.Safe.to_string (`Assoc fields));
+                `Assoc fields)
+            in
+            let%bind () = check_list ~eligible:[ edited ] (bad_ids @ [ pod; edited ]) in
+            (* A copy sharing the same ID must never mask the canonical deck. *)
+            let canonical =
+              `Assoc (List.Assoc.add (to_assoc pod) "deck_name" (`String "Canonical") ~equal:String.equal)
+            in
+            let file = "from_pod_preset.json" in
+            let path = list_path ^ "/from_pod_preset" in
+            write file (Yojson.Safe.to_string canonical);
+            (* A non-finite score, including overflow during float decoding,
+               must not make the whole index unreadable in the browser. *)
+            let replace obj key value =
+              `Assoc (List.Assoc.add (to_assoc obj) key value ~equal:String.equal)
+            in
+            let%bind () =
+              Deferred.List.iter
+                [ `Float Float.nan; `Intlit (String.make 310 '9') ]
+                ~how:`Sequential
+                ~f:(fun score ->
+                  let stage = member "stage_0" rev0 in
+                  let bracket = replace (member "bracket" stage) "power_score" score in
+                  let rev = replace rev0 "stage_0" (replace stage "bracket" bracket) in
+                  let broken = replace (replace j2 "id" (`String "a")) "revisions" (`List [ rev ]) in
+                  write "a.json" (Yojson.Safe.to_string broken);
+                  let%map code, index =
+                    owner_req ~meth:`GET ~port ~path:(list_path ^ "?summary=1") ()
+                  in
+                  assert (code = 200);
+                  assert (Yojson.Safe.equal (member "active_session" index) canonical);
+                  assert (List.length (member "sessions" index |> to_list) = 2))
+            in
+            Core_unix.unlink (Filename.concat store_dir "a.json");
+            let%bind _, detail = owner_req ~meth:`GET ~port ~path () in
+            assert (Yojson.Safe.equal detail canonical);
+            (* Refuse a replacement with another ID on select, edit and delete.
+               Neither the replacement nor its namesake may be changed. *)
+            write file (Yojson.Safe.to_string edited);
+            let%bind code, _ = owner_req ~meth:`GET ~port ~path () in
+            assert (code = 404);
+            let%bind code, _ =
+              owner_req ~meth:`POST ~port ~path:(path ^ "/config") ~body:{|{"target_bracket":4}|} ()
+            in
+            assert (code = 404);
+            let%bind code, _ = owner_req ~meth:`DELETE ~port ~path () in
+            assert (code = 404);
+            let%bind () = check_list ~eligible:[ edited ] (bad_ids @ [ pod; edited; edited ]) in
+            Core_unix.unlink (Filename.concat store_dir "from_txt_preset.json");
+            let%bind () = check_list ~eligible:[] (bad_ids @ [ pod; edited ]) in
             let%map c7, _ =
               owner_req ~meth:`GET ~port ~path:"/api/refine/sessions/prosper_api_test" ()
             in

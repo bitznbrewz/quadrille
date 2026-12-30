@@ -29,10 +29,21 @@ val create_session
   -> unit
   -> (Types.Session.t, string) Result.t
 
+(** Loading and deleting reject a file whose embedded ID differs from its name. *)
 val load : store_dir:string -> id:string -> (Types.Session.t, string) Result.t
+
+(** Reject noncanonical embedded IDs before touching the store. *)
 val save : store_dir:string -> Types.Session.t -> (unit, string) Result.t
 val delete : store_dir:string -> id:string -> (unit, string) Result.t
 val list : store_dir:string -> Types.Session.t list
+
+(** Project only sessions with a valid ID, matching filename and finite JSON
+    numbers. Return summaries in ID order and the first full session from that
+    same scan, if any. [list] retains its legacy behavior for other files. *)
+val list_summaries
+  :  store_dir:string
+  -> summarize:(Types.Session.t -> 'a)
+  -> 'a list * Types.Session.t option
 
 (** Replace the current revision using [f] and persist the updated session. *)
 val update_current_revision
